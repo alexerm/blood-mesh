@@ -13,22 +13,24 @@ you own. Give each one access to the services it needs, for as long as it needs 
 > **Source alpha** for Linux, macOS and Android. Use disposable test networks while the protocol and privileged helpers await independent review.
 > [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
-## Your laptop stays. The sandbox gets 15 minutes.
+## Give an AI agent 15 minutes to debug a slow query
 
-You ask a coding agent to investigate a slow query. It starts in a fresh
-Linux sandbox. Your test database is on a private server.
+Your dashboard takes ten seconds to load. You ask a coding agent to find
+the bottleneck, but the test database sits inside your private network.
 
-Give the sandbox a ticket that opens **one port on one machine** for 15 minutes.
-It can connect to Postgres. SSH stays blocked. Your laptop keeps its usual access.
+With Blood Mesh, you can give the agent’s Linux sandbox a **15-minute pass
+to Postgres**. The sandbox can reach the database port, while SSH and every
+other service on that server stay off limits.
 
 ![Your laptop keeps database access. The AI agent’s sandbox loses database access after 15 minutes. Remote login stays blocked throughout.](access.svg)
 
-**What if the agent crashes before cleanup?** The other devices enforce the
-ticket deadline themselves, even if the coordinator goes offline.
+When the ticket expires, the database server cuts off the sandbox’s connection.
+Your laptop keeps working. Even if the agent crashes or the coordinator goes
+offline, the server enforces the deadline on its own.
 
-Today you connect the sandbox with a shell script. Your agent platform handles
-startup and cleanup. The rule covers the whole sandbox, so use a dedicated
-environment and a read-only database account for this task.
+The ticket covers every process in the sandbox. Use a fresh sandbox and a
+read-only Postgres account for the investigation. Your agent platform starts
+the sandbox, and the shell script below connects it to Mesh.
 
 <details>
 <summary><strong>Give a Linux sandbox temporary access to Postgres</strong></summary>
