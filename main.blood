@@ -194,6 +194,8 @@ priv const USAGE: str = "usage:
   mesh fallback server TCP_PORT MESH_UDP_PORT
   mesh fallback client SERVER_IPV4 TCP_PORT MESH_UDP_PORT LOCAL_UDP_PORT
   mesh up DIR SERVER:PORT fd:N use a connected packet socket without root
+  mesh up-static DIR 127.0.0.1:PORT fd:N
+                               experimental frozen map, no automatic revocation or discovery
   mesh server DIR PORT         run the coordination server and relay
   mesh up DIR SERVER:PORT TUN  join the network (needs root to start, then continues as the owner of
                                DIR; TUN is utun on macOS)
@@ -292,8 +294,8 @@ pub fn main() -> u8 {
                 admin_revoke(a[1], a[2])?
             } else if a.len() == 3 && a[0] == "server" {
                 server(a[1], std.num.parse_u64(a[2])?.to_u16())?
-            } else if a.len() == 4 && a[0] == "up" {
-                node(a[1], std.sys.SocketAddr.parse(a[2])?, a[3])?
+            } else if a.len() == 4 && (a[0] == "up" || a[0] == "up-static") {
+                node(a[1], std.sys.SocketAddr.parse(a[2])?, a[3], a[0] == "up-static")?
             } else if a.len() == 1 && a[0] == "bench" {
                 bench()?
             } else { fail Error.Usage }

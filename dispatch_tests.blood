@@ -108,14 +108,16 @@ test "relay tracks authenticated endpoint changes" {
         d.rebuild(remotes)
         let fd = open_socket(0)?
         defer std.sys.Net.close_quiet(move fd)
-        let m: [u8; 8] = [0u8; 8]
-        put_u32_le(mut m[0..8], 4, 2)
-        assert d.relay(remotes, fd, old, mut m[0..8]) == .Some(to)
-        assert u32_le(m[0..8], 4) == 1
+        let m: [u8; 40] = [0u8; 40]
+        m[0] = 16
+        m[8] = 4
+        put_u32_le(mut m[0..40], 4, 2)
+        assert d.relay(remotes, fd, old, mut m[0..40]) == .Some(to)
+        assert u32_le(m[0..40], 4) == 1
         remotes[0].addr = .Some(new)
         d.update(remotes, 0)
-        put_u32_le(mut m[0..8], 4, 2)
-        assert d.relay(remotes, fd, old, mut m[0..8]).is_none()
-        assert d.relay(remotes, fd, new, mut m[0..8]) == .Some(to)
+        put_u32_le(mut m[0..40], 4, 2)
+        assert d.relay(remotes, fd, old, mut m[0..40]).is_none()
+        assert d.relay(remotes, fd, new, mut m[0..40]) == .Some(to)
     }
 }

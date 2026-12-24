@@ -15,13 +15,22 @@ addresses = []
 with ExitStack() as stack:
     for index, port in enumerate(clients):
         device = Path(root) / f"runner-{index}"
-        record = (device / "member").read_bytes()
-        offset = 33 + record[32]
-        addresses.append(record[offset:offset+4][::-1])
+        if (device / "member").exists():
+            mode = "up"
+            record = (device / "member").read_bytes()
+            offset = 33 + record[32]
+            addresses.append(record[offset:offset+4][::-1])
+        else:
+            mode = "up-static"
+            identity = subprocess.check_output([core, "identity", device], text=True, timeout=3)
+            ip, name = identity.split()
+            if name != device.name:
+                raise RuntimeError("unexpected signed device name")
+            addresses.append(socket.inet_pton(socket.AF_INET, ip))
         local, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         stack.enter_context(local)
         with child:
-            cmd = [core, "up", device, f"127.0.0.1:{port}", f"fd:{child.fileno()}"]
+            cmd = [core, mode, device, f"127.0.0.1:{port}", f"fd:{child.fileno()}"]
             proc = stack.enter_context(subprocess.Popen(cmd, pass_fds=(child.fileno(),),
                                                        stdout=subprocess.DEVNULL))
             stack.callback(proc.terminate)

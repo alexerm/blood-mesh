@@ -1,5 +1,6 @@
 node_modules/
 frame.wasm
+frame.native
 .wrangler/
 .dev.vars
 .env

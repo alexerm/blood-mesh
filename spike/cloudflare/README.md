@@ -1,8 +1,10 @@
 # Outbound relay experiment
 
-A coordinator behind NAT can accept Mesh ticket joins over a pair of outbound
-TLS WebSockets. The experiment runs entirely on loopback with Miniflare and
-workerd. There is no public deployment, Cloudflare account or billing step.
+The Durable Object can relay encrypted traffic between two permanently
+approved devices with the native coordinator offline. Dynamic ticket joins
+still use a native coordinator behind NAT over outbound TLS WebSockets.
+Both tests run on loopback with Miniflare and workerd. They require no
+Cloudflare account or deployment.
 
 ## Run locally
 
@@ -23,7 +25,32 @@ Set MESH_CLIENTS=2 for a faster check. The benchmark reuses the Wasm build.
 The standalone npm test command expects an existing native build and defaults
 to the normal native socket bindings. Prefer check.sh for loopback isolation.
 
-## Packet path
+## Fixed membership with the coordinator offline
+
+The owner approves devices locally and distributes the same full signed map
+and admin public key to each one. The map reserves an offline coordinator
+identity. Each device also gets a separate random relay credential bound to
+its assigned IPv4 address. The test supplies these bindings in memory to
+`startRelay({peers})`. A duplicate connection or unknown credential is refused.
+
+The native `up-static` command accepts a loopback adapter and a connected
+packet socket. It starts peer handshakes using the signed roster. It excludes
+ticket memberships, gateway routes and compact maps. The Durable Object
+associates the source address with the accepted socket. The shared
+[Blood relay code](../../relay_core.blood) checks the frame, extracts the
+destination and replaces it with the authenticated source. JavaScript sends
+the resulting bytes to the socket tagged with the destination address.
+Each relayed packet crosses the object once. Peers authenticate and decrypt
+their own traffic. The object sees mesh addresses and packet metadata.
+
+**Use only disposable networks.** The relay credential table is separate
+from the signed map. This mode has no automatic membership updates or
+revocation. Stop the experiment and reprovision all remaining peers with a
+fresh map and credentials after any removal. The next step is authenticated
+distribution of newer signed maps with observable adoption and revocation.
+The full native coordinator remains necessary for discovery and enrollment.
+
+## Dynamic membership with a native coordinator
 
 1. A local adapter on the client accepts datagrams from one Mesh process.
    Its outbound WSS connection reaches a Worker that checks a temporary
@@ -44,13 +71,17 @@ to the normal native socket bindings. Prefer check.sh for loopback isolation.
 
 The full Blood 0.0.19 coordinator build for wasm32-unknown-unknown reached
 a native pthread_self dependency. The standalone frame library has zero
-host imports and compiled to 3,993 bytes locally. This experiment uses the
+host imports and compiled to 5,096 bytes locally. This experiment uses the
 development Wasm build because the installed LLVM 22 linker rejected the
 release ThinLTO summary version. The native test engine uses release mode.
 
 ## Local observations
 
-A run with Wasm enabled admitted 100 unique native identities in 2.68 seconds
+The native and Wasm exports matched on 129 cases covering relay decisions
+and rewritten headers. The fixed-membership test started no coordinator.
+Two native clients exchanged exact 1,200-byte payloads in both directions.
+
+The dynamic test admitted 100 unique native identities in 2.89 seconds
 with a shared reusable test ticket. All received distinct addresses and the
 expected administrator key and map. Two native processes exchanged exact
 1,200-byte application payloads in both directions through packet sockets.
@@ -82,7 +113,7 @@ depends on message count. The local run incurred no Cloudflare usage.
 
 ## Decision
 
-Keep this as a fallback experiment. The coordinator observes loopback
+Keep both modes experimental. In dynamic mode the coordinator observes loopback
 addresses, so direct public UDP discovery needs a separate design. Model
 full relayed traffic until direct paths have been proven. The local adapter
 is separate from the installed CLI, Android, and the HTTPS enrollment service.

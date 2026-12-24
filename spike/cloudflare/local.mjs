@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export async function startRelay() {
+export async function startRelay({peers} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'relay-tls-'));
   const owner = randomBytes(32).toString('hex');
   const client = randomBytes(32).toString('hex');
@@ -26,7 +26,7 @@ export async function startRelay() {
         {type:'CompiledWasm', path:fileURLToPath(new URL('./frame.wasm', import.meta.url))}
       ],
       durableObjects: { RELAY: {className: 'Relay', useSQLite: true} },
-      bindings: { OWNER: owner, CLIENT: client }
+      bindings: peers ? { PEERS: JSON.stringify(peers) } : { OWNER: owner, CLIENT: client }
     }));
     const address = await mf.ready;
     return {url: 'wss://' + address.host, owner, client, ca, close: () => mf.dispose()};

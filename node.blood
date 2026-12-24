@@ -363,7 +363,6 @@ priv fn server(dir: str, port: u16) needs { Native, std.sys.Net, std.sys.Poll, s
 
 /// Readies a relay packet between two approved devices and returns the address it must go to.
 priv fn relay(fd: std.os.Fd, remotes: Vec<Remote>, from: std.sys.SocketAddr, mut m: [u8]) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
-    let to = u32_le(m, 4)
     let source: u32 = 0
     for r in remotes { if r.online && r.addr == .Some(from) { source = r.device.ip } }
     if source == 0 {
@@ -372,9 +371,10 @@ priv fn relay(fd: std.os.Fd, remotes: Vec<Remote>, from: std.sys.SocketAddr, mut
         xmit(fd, from, b.view_of())
         return .None
     }
+    let to = route_frame(source, mut m)
+    if to == 0 { return .None }
     for r in remotes {
         if r.device.ip != to || !r.online || r.addr.is_none() { continue }
-        put_u32_le(mut m, 4, source)
         return r.addr
     }
     .None
@@ -1180,11 +1180,17 @@ priv fn Node.forward(mut n: Node, fd: std.os.Fd, now: u64, mut b: Batch, mut out
 }
 
 /// Joins the network and moves packets between the TUN device and the other devices.
-priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
     need_owner(dir)?
     // The helper of a mesh that just ended keeps the device until it has put the settings back.
     let userspace = tun_name.starts_with("fd:")
     let android = tun_name.starts_with("fd:vpn:")
+    if fixed {
+        if !userspace || android { fail Error.Usage }
+        if server is .V4 { ip, port } {
+            if ip.addr != 0x7f000001 || port == 0 { fail Error.Usage }
+        } else { fail Error.Usage }
+    }
     let tun = if userspace { Native.packet_fd(std.bytes.of_str(tun_name).view_of()) } else { Native.tun_open(std.bytes.of_str(tun_name).view_of()) }
     if userspace && tun < 0 { refuse("expected a connected Unix datagram socket from an unprivileged process")? }
     for _ in 0..500u64 {
@@ -1230,6 +1236,12 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str) needs { Native
     let version = m.version
     let remotes: Vec<Remote> = []
     apply_map(mut remotes, roster(m, [], own), key, own, false)?
+    if fixed {
+        // Static peers start from the same complete, signed snapshot. No discovery service.
+        if m.compact || ticket.is_some() || m.tickets.len() > 0 || m.routes.len() > 0 { fail Error.Usage }
+        remotes.retain(|r| r.device.ip != server_ip)
+        for i in 0..remotes.len() { remotes[i].online = true }
+    }
 
     let pinned = setting("${dir}/alias")?
     let shim = Shim { aliases: [] }

@@ -139,8 +139,9 @@ pub fn Dispatch.relay(d: Dispatch, remotes: Vec<Remote>, fd: std.os.Fd, from: st
         xmit(fd, from, b.view_of())
         return .None
     }
-    let i = d.by_ip(u32_le(m, 4)) ?? return .None
+    let to = route_frame(source, mut m)
+    if to == 0 { return .None }
+    let i = d.by_ip(to) ?? return .None
     if i >= remotes.len() || !remotes[i].online || remotes[i].addr.is_none() { return .None }
-    put_u32_le(mut m, 4, source)
     remotes[i].addr
 }
