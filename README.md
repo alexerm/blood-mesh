@@ -1,44 +1,36 @@
 ![Blood Mesh · A courier in a red scarf overlooks a network of towers above the clouds.](art/cover.webp)
 
-## Private networking for humans, machines and AI agents
+## A private network for your devices, AI sandboxes and CI jobs
 
-Reach your staging app, open a production dashboard or drive a coding agent
-running in a remote sandbox. Keep those services off the public internet.
+Open the app your AI agent just built in a cloud sandbox. Run GitHub Actions
+against your private staging database. Check production from your phone on
+the train. **Keep all three services off the public internet.**
 
-**You run the network.** Devices connect directly when they can. Your own
-coordinator relays encrypted traffic when they can't.
+Blood Mesh is an open-source mesh VPN you host yourself. Enroll your devices
+once. Let sandboxes join at boot and GitHub jobs sign in with their own
+identity. Give each one access to exactly the services it needs, for as long
+as it needs them.
 
-[Try the demo](#try-a-local-network) · [Host a network](#start-a-network) · [Connect a device](#join-a-network) · [Set up GitHub Actions](ci/broker/README.md)
+[Try it locally with Docker](#try-a-local-network) · [Host your own mesh](#start-a-network) · [Join a mesh](#join-a-network) · [Connect GitHub Actions](ci/action/README.md)
 
 > [!IMPORTANT]
-> **Open source · Source alpha · Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
+> **Source alpha for Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
 > [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
-## Keep staging and production private
+## Open your agent in one tab and its work in the next
 
-Let the whole team try a new build on staging. Give the on-call engineer
-access to the production dashboard. Keep the database and SSH ports closed
-to everyone else.
+Ask a coding agent to fix the checkout page. Open its private dashboard at
+`agent.home.mesh:8080` to follow along. In the next tab, open
+`agent.home.mesh:3000` and try the fix yourself. Both services run in the
+cloud sandbox. Both stay off the public internet.
 
-[Port rules](OPERATIONS.md#open-single-ports-only) let you grant access to
-a single service. On your laptop, you can route just your browser through
-[Mesh's local proxy](rootless.md) and leave the rest of your traffic alone.
+**Set up the sandbox template once.** Include Mesh in the image and mount a
+ticket at boot. Every new sandbox joins with its own keys, name and private
+IP. Give the next agent a different name and you can try two fixes side by side.
 
-## Run the agent in a sandbox. Drive it from your laptop.
-
-Start a coding agent on a remote Linux machine. Open its web UI from your
-laptop, give it a task, then load the app it built in your browser. The agent
-and its preview server can both stay on private addresses.
-
-**Set up the template once. Every new sandbox joins at boot.** Put the
-Mesh binary in your Linux image and have the platform mount a reusable
-ticket as a secret. Each sandbox generates its own keys and gets its own
-private IP. Bind the agent's authenticated UI to that address.
-
-In a [local Docker test](nat-test/sandbox-start.sh), four sandboxes started
-together. **All four answered in under a second.** From each sandbox's first
-boot command to a TCP reply on the laptop, it took 96 to 146 ms. The peers
-shared one host, with Mesh and the ticket already in place.
+**Four sandboxes, all reachable in under a second.** In a [local Docker test](nat-test/sandbox-start.sh),
+the laptop received a TCP reply **96 to 146 ms** after each sandbox's first
+boot command. All four started together on one host with Mesh and the ticket ready.
 
 <details>
 <summary><strong>Set up a sandbox template or connect a running sandbox</strong></summary>
@@ -59,7 +51,7 @@ mesh setup publish
 
 **For a template**, mount `workspace-pass.ticket` at `/run/secrets/ticket`
 when the sandbox starts. Give each instance a unique `SANDBOX_NAME` and
-empty state directory. Keep tickets and device state out of snapshots.
+an empty state directory. Keep tickets and device state out of snapshots.
 Run this at first boot with root privileges, `NET_ADMIN` and `/dev/net/tun`.
 Substitute your coordinator's address and the UID and GID of a dedicated
 non-root user for `1000:1000`.
@@ -86,24 +78,24 @@ release/sandbox.sh .blood/mesh-linux-amd64 "$admin/workspace-pass.ticket" \
   192.0.2.10:51820 agent ssh user@sandbox
 ```
 
-For example, if the network is named `home` and your agent listens on its mesh
-IP at port 8080, open `http://agent.home.mesh:8080` in a browser configured
-to use [Mesh with proxy DNS](#join-a-network). Keep the ticket private.
+Bind the agent's authenticated dashboard and preview server to the sandbox's
+mesh IP. For a network named `home` and a sandbox named `agent`, open
+`http://agent.home.mesh:8080` and `http://agent.home.mesh:3000` in a browser
+configured to use [Mesh with proxy DNS](#join-a-network). Keep the ticket private.
 Anyone with a copy can join until it expires or you run `mesh remove workspace-pass`
 and publish the change.
 
 </details>
 
-## Let GitHub Actions prove which job is asking
+## Give GitHub Actions 15 minutes with Postgres
 
-Give the integration tests on your main branch **15 minutes to reach staging
-Postgres**. A different workflow in the same repository gets no access from
-that policy. Neither does a run from a different branch.
+Your integration tests need one port on one private database. Set a policy
+once and every matching run gets **staging Postgres on port 5432**. SSH and
+production stay out of reach.
 
-Tell Mesh **which repository, workflow and branch** you trust and **which
-ports** that workflow can reach. GitHub signs a fresh identity token for
-each run. Mesh verifies it and issues a short-lived ticket. You can keep
-reusable VPN keys out of your repository.
+GitHub signs the job's identity. Mesh checks the **repository, workflow and
+branch** before issuing a short-lived ticket. The only credential your
+workflow needs to join is the token GitHub creates for that run.
 
 ![A laptop keeps access to staging Postgres. A GitHub Actions runner gets 15 minutes of database access and no SSH access.](access.svg)
 
@@ -111,16 +103,16 @@ The [GitHub Action](ci/action/README.md) releases the ticket when the job
 finishes. If the runner crashes, peers enforce the deadline themselves,
 even when the coordinator is offline.
 
-**Get to the first test faster.** [Build Mesh once](OPERATIONS.md#linux-containers-and-ci-jobs)
-and skip compilation on every CI run. A fresh runner downloads just **5.3 MB
-on ARM64** or **5.8 MB on x86-64** from your artifact store. Bake the static
-Linux binary into your runner image to skip the download too.
+**Spend less of each run setting up the network.** [Build Mesh once](OPERATIONS.md#linux-containers-and-ci-jobs).
+Each fresh Linux runner fetches a single binary from your artifact store,
+**5.3 MB on ARM64** or **5.8 MB on x86-64**. Put it in the runner image
+to skip the download entirely.
 
 In [one GitHub Actions run](https://github.com/alexerm/blood-mesh/actions/runs/51654215010/job/159667447016),
-**four containers joined in 0.3 seconds**. The [demo](nat-test/tickets.sh)
-timed container startup through address assignment on one host, with the
-binary and a shared ticket ready. Download, GitHub identity verification
-and the first service connection are separate steps.
+**four containers joined in 0.3 seconds**. The [test](nat-test/tickets.sh)
+measured startup through address assignment on one host with a shared ticket
+and binary ready. Downloads, GitHub identity checks and the first service
+connection take additional time.
 
 <details>
 <summary><strong>Set up temporary database access for GitHub Actions</strong></summary>
@@ -147,24 +139,32 @@ mesh enrollment ci backend-tests \
 
 </details>
 
-## Choose where your traffic exits
+## Give the team staging and the on-call engineer production
 
-Scan a QR code on your Android phone or [enroll your laptop](#join-a-network).
-On the road, choose an approved Linux machine at home or in the office as your
-[exit gateway](OPERATIONS.md#send-internet-traffic-through-a-device).
-Public IPv4 traffic leaves through that machine's internet connection.
+Let everyone try the new checkout on staging. Give the on-call engineer
+access to the production dashboard from a laptop or phone. With
+[port rules](OPERATIONS.md#open-single-ports-only), you can share a dashboard
+while keeping SSH and the database private.
 
-Use **Exit gateway** in the [Android app](android/README.md) or
-`mesh exit DIR NAME` with the full tunnel on Linux or macOS.
-The app-specific SOCKS proxy is a separate option.
+On a laptop, point just your browser at the [Mesh proxy](rootless.md).
+Your other apps keep using their usual connection.
 
-## Bridge two meshes
+## Take your home or office IP with you
 
-Keep your lab and office under separate administration. When the lab needs
-an office service, [connect the two meshes](OPERATIONS.md#bridge-two-networks)
-through a Linux gateway approved by both owners. Reach the other side by
-name, such as `db.work.mesh`, even when the networks use overlapping address
-ranges. [Aliases](OPERATIONS.md#bridge-two-networks) handle the overlap.
+A service only accepts connections from your office IP. You're on hotel Wi-Fi.
+Pick the office Linux machine as your [exit gateway](OPERATIONS.md#send-internet-traffic-through-a-device)
+and your public IPv4 traffic leaves from the office. Switch to your home
+gateway when you want to browse from home.
+
+Scan an invitation on [Android](android/README.md) and tap **Exit gateway**.
+On [Linux or macOS](#join-a-network), use `mesh exit DIR NAME` with the full tunnel.
+
+## Connect two networks, even when their addresses overlap
+
+Your lab and office both use `10.77.0.0/16`. Keep both address ranges and
+both sets of admins. [Set up aliases on a Linux gateway](OPERATIONS.md#bridge-two-networks)
+and have both owners approve the routes. Now you can reach `db.work.mesh`
+from the lab, even if a lab machine has the same IP.
 
 ## Try a local network
 
