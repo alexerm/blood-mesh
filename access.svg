@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="354" viewBox="0 0 1000 354" role="img" aria-labelledby="title">
-  <title id="title">Access to a private server during a test run and after the 15-minute ticket expires</title>
+  <title id="title">Access to a private server during a sandbox session and after the 15-minute ticket expires</title>
   <rect width="1000" height="354" rx="20" fill="#10131c"/>
   <g font-family="Helvetica Neue,Arial,sans-serif" fill="#f3f5fa" font-size="26">
     <g fill="#bec5d8" font-size="21" font-weight="600">
       <text x="34" y="46">Private server</text>
-      <text x="449" y="46">During the test</text>
+      <text x="449" y="46">First 15 minutes</text>
       <text x="747" y="46">After 15 minutes</text>
     </g>
     <path d="M32 68H968 M32 162H968 M32 255H968" stroke="#313543"/>
@@ -28,7 +28,7 @@
       </g>
     </g>
     <g transform="translate(0 208)">
-      <text x="90" y="-3" font-weight="600" font-size="24">GitHub Actions test runner</text>
+      <text x="90" y="-3" font-weight="600" font-size="24">AI agent’s sandbox</text>
       <text x="90" y="26" fill="#b0b9ce" font-size="22">Postgres · database</text>
       <g transform="translate(455 0)" fill="#62e3bc">
         <circle r="16" fill-opacity=".12"/>
@@ -42,7 +42,7 @@
       </g>
     </g>
     <g transform="translate(0 301)">
-      <text x="90" y="-3" font-weight="600" font-size="24">GitHub Actions test runner</text>
+      <text x="90" y="-3" font-weight="600" font-size="24">AI agent’s sandbox</text>
       <text x="90" y="26" fill="#b0b9ce" font-size="22">SSH · remote login</text>
       <g transform="translate(455 0)" fill="#ff7688">
         <circle r="16" fill-opacity=".12"/>

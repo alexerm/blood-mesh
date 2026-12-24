@@ -1,26 +1,87 @@
 ![Blood Mesh · Self-hosted private networking](blood-mesh.svg)
 
-## Your laptop stays connected. Your tests get 15 minutes.
+## Private networking for humans, machines and AI agents
 
-Imagine you push a change to your app. GitHub Actions starts a temporary
-machine called a **test runner**. It needs to reach your private Postgres
-database to check that the app still works.
+Connect your laptop, phone, servers and disposable sandboxes to a network
+you own. Give each one access to the services it needs, for as long as it needs them.
 
-With **Blood Mesh**, you can give the runner a 15-minute pass to the
-database while keeping remote login blocked. Your laptop keeps its own access.
+**Self-hosted · Open source · Post-quantum cryptography**
 
-![Your laptop keeps database access. The GitHub Actions test runner loses database access after 15 minutes. Remote login stays blocked throughout.](access.svg)
+[Try the demo](#try-a-local-network) · [Host a network](#start-a-network) · [Join a network](#join-a-network) · [Enroll 100 devices](ENROLLMENT.md#managed-devices)
 
-**Even if the test runner crashes**, the other devices enforce the deadline
-themselves. The coordinator can be offline when the ticket expires.
+> [!IMPORTANT]
+> **Source alpha** for Linux, macOS and Android. Use disposable test networks while the protocol and privileged helpers await independent review.
+> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
-You host the network. GitHub signs a fresh identity token for each run,
-so you can keep the database private and reusable VPN keys out of your repository.
+## Your laptop stays. The sandbox gets 15 minutes.
+
+You ask a coding agent to investigate a slow query. It starts in a fresh
+Linux sandbox. Your test database is on a private server.
+
+Give the sandbox a ticket that opens **one port on one machine** for 15 minutes.
+It can connect to Postgres. SSH stays blocked. Your laptop keeps its usual access.
+
+![Your laptop keeps database access. The AI agent’s sandbox loses database access after 15 minutes. Remote login stays blocked throughout.](access.svg)
+
+**What if the agent crashes before cleanup?** The other devices enforce the
+ticket deadline themselves, even if the coordinator goes offline.
+
+Today you connect the sandbox with a shell script. Your agent platform handles
+startup and cleanup. The rule covers the whole sandbox, so use a dedicated
+environment and a read-only database account for this task.
+
+<details>
+<summary><strong>Give a Linux sandbox temporary access to Postgres</strong></summary>
+
+On the [network owner's machine](#start-a-network), start with an enrolled
+database server named `db` and a fresh segment named `query-check`. The first
+two commands isolate that segment and allow TCP connections to Postgres.
+The ticket's 15 minutes start when you issue it.
+
+```sh
+admin="${MESH_HOME:-$HOME/.config/blood-mesh}/admin"
+mesh isolate "$admin" query-check on
+mesh rule "$admin" query-check db tcp/5432
+mesh ticket "$admin" diagnosis 15m 0 query-check
+mesh setup publish
+```
+
+From the source checkout, use the [sandbox helper](release/sandbox.sh) to send
+the binary and ticket over SSH. Replace the example coordinator IP and SSH
+destination. The sandbox needs root or passwordless sudo and `/dev/net/tun`.
+Use `arm64` instead of `amd64` for an ARM sandbox.
+
+```sh
+release/sandbox.sh .blood/mesh-linux-amd64 "$admin/diagnosis.ticket" \
+  192.0.2.10:51820 query-agent ssh user@sandbox
+```
+
+Keep the ticket private. Anyone with a copy can join until it expires or
+you revoke it. Run `mesh remove diagnosis` on the owner to end access early.
+[How port rules work](OPERATIONS.md#open-single-ports-only)
+
+</details>
+
+## A private network you can run yourself
+
+- **Bring your own server.** Run `mesh setup --ssh user@server` after the
+  [owner install](#start-a-network). Your admin key stays with you. Devices
+  connect directly when possible and use your encrypted relay otherwise.
+- **Bring a whole team.** Scan a QR code on Android, sign in with
+  [SSO](ENROLLMENT.md#sso-and-workload-identity) on a laptop, or issue
+  [100 individual invitations](ENROLLMENT.md#managed-devices) in one command.
+- **Bring your build jobs.** Every GitHub Actions run can trade a fresh
+  identity token for a short-lived ticket. Keep reusable VPN keys out of
+  your repository.
+- **Run on small machines.** The [static Linux engine](OPERATIONS.md#linux-containers-and-ci-jobs)
+  is about 5 to 6 MB on ARM64 and x86-64, including on Alpine. The full CLI
+  and optional helpers ship separately.
 
 <details>
 <summary><strong>Set up temporary database access for GitHub Actions</strong></summary>
 
-In this example, the tests live in `.github/workflows/tests.yml` in the
+GitHub Actions starts a temporary machine called a test runner. In this example,
+the tests live in `.github/workflows/tests.yml` in the
 `acme/api` repository. Only runs of that workflow on the `main` branch
 qualify for this policy. The enrolled server is named `db`, and Postgres
 listens on TCP port 5432.
@@ -40,12 +101,6 @@ mesh enrollment ci backend-tests \
 [Configure the owner](ci/broker/README.md) · [Add the GitHub Action](ci/action/README.md)
 
 </details>
-
-[Try the demo](#try-a-local-network) · [Connect a device](#join-a-network) · [Host a network](#start-a-network) · [Enroll 100 devices](ENROLLMENT.md#managed-devices)
-
-> [!IMPORTANT]
-> **Source alpha** for Linux, macOS and Android. Use disposable test networks while the protocol and privileged helpers await independent review.
-> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
 ## Try a local network
 
@@ -202,7 +257,7 @@ rules. Each peer verifies that signature. The coordinator distributes the map
 and helps peers find each other. It sees endpoints and traffic patterns, while
 the tunneled packets stay encrypted between peers.
 
-Blood Mesh extends the WireGuard handshake with ML-KEM-1024 key exchange
+Written primarily in [Blood](https://github.com/anomalyco/blood), the engine extends the WireGuard handshake with ML-KEM-1024 key exchange
 and uses ML-DSA-87 device signatures. The [security model](SECURITY.md)
 covers the owner key, invitation handling and relay trust.
 
