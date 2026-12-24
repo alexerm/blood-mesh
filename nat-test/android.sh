@@ -32,7 +32,7 @@ touch "$work/created-by-android-pilot"
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 mesh() {
-  docker run --rm --network none -v "$bin:/mesh:ro" -v "$work:/w" "$image" /mesh "$@"
+  docker run --rm --user "$(id -u):$(id -g)" --network none -v "$bin:/mesh:ro" -v "$work:/w" "$image" /mesh "$@"
 }
 for node in server web; do mesh keygen "/w/$node" > "$work/$node.card"; done
 mesh init /w/admin pilot "$(cat "$work/server.card")" 10.77.0.0

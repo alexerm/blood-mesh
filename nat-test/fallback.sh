@@ -16,7 +16,7 @@ finish() {
   docker network rm "$p" >/dev/null 2>&1 || true
 }
 trap finish EXIT
-mesh() { docker run --rm --label "$p" --network "$p" -v "$bin":/mesh:ro -v "$work":/w "$img" /mesh "$@"; }
+mesh() { docker run --rm --user "$(id -u):$(id -g)" --label "$p" --network "$p" -v "$bin":/mesh:ro -v "$work":/w "$img" /mesh "$@"; }
 run() { docker run -d --label "$p" --cap-add NET_ADMIN --device /dev/net/tun --name "$p-$1" --network "$p" -v "$bin":/mesh:ro -v "$work/$1":/d "${@:2}" >/dev/null; }
 wait_log() {
   local end=$((SECONDS + $3))

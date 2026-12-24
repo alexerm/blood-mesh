@@ -15,7 +15,7 @@ clean
 check() { if [ "$1" = 0 ]; then echo "ok    $part: $2"; else echo "FAIL  $part: $2"; failed=1; fi; }
 now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
 since() { perl -e 'printf "%.1f", $ARGV[0]-$ARGV[1]' "$(now)" "$1"; }
-mesh() { docker run --rm --label $p --network $p -v "$bin":/mesh:ro -v "$work":/w $img /mesh "$@"; }
+mesh() { docker run --rm --user "$(id -u):$(id -g)" --label $p --network $p -v "$bin":/mesh:ro -v "$work":/w $img /mesh "$@"; }
 # wait_ping FROM IP up|down SECONDS: seconds until pings start or stop
 wait_ping() {
   local t s; t=$(now); s=$SECONDS

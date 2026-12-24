@@ -31,7 +31,7 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
-mesh() { docker run --rm --label "$label" --network "$tag" -v "$bin:/mesh:ro" -v "$work:/w" "$img" /mesh "$@"; }
+mesh() { docker run --rm --user "$(id -u):$(id -g)" --label "$label" --network "$tag" -v "$bin:/mesh:ro" -v "$work:/w" "$img" /mesh "$@"; }
 run() { local node=$1; shift; docker run -d --label "$label" --name "$tag-$node" --network "$tag" --cap-add NET_ADMIN --device /dev/net/tun -v "$bin:/mesh:ro" -v "$work/$node:/d" "$img" "$@" >/dev/null; }
 status() { docker exec "$tag-$1" /mesh status /m json; }
 connected() { status "$1" 2>/dev/null | perl -MJSON::PP -0777 -e '$j=eval {decode_json(<>)}; exit !($j && $j->{server_connected})'; }

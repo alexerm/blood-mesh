@@ -18,6 +18,10 @@ jobs:
       - name: Exercise ticket expiry and revocation
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: bash nat-test/tickets.sh rules .blood/demo/mesh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Test the action and Android renderer
         run: |
           ACTION_TEST_DIR="$(mktemp -d)" node --test ci/action-test/action.test.js ci/action/policy.test.js
@@ -41,6 +45,10 @@ jobs:
           go -C rootless build -mod=readonly -o ../.blood/mesh-rootless .
           go -C ci/broker build -mod=readonly -o ../../.blood/mesh-verify-oidc ./cmd/mesh-verify-oidc
           PREFIX="$PWD/.blood/testing" cli/install.sh --built
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Test enrollment policies, OIDC, transport and 100-device rollout
         run: |
           export MESH_CLI="$PWD/.blood/testing/bin/mesh"

@@ -20,7 +20,7 @@ on_failure() {
 }
 trap on_failure ERR
 docker network create "$p" >/dev/null
-mesh_admin() { docker run --rm --network "$p" -v "$mesh":/mesh:ro -v "$work":/w "$img" /mesh "$@"; }
+mesh_admin() { docker run --rm --user "$(id -u):$(id -g)" --network "$p" -v "$mesh":/mesh:ro -v "$work":/w "$img" /mesh "$@"; }
 for name in server client peer; do mesh_admin keygen "/w/$name" > "$work/$name.card"; done
 read -r server_card < "$work/server.card"
 read -r client_card < "$work/client.card"

@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd); docker build -q -t $img "$here" >/dev/null
 clean() { docker ps -aq --filter label=$p | xargs -r docker rm -f >/dev/null; docker network rm $p >/dev/null 2>&1 || true; }
 clean; [ -n "${KEEP:-}" ] || trap clean EXIT
 docker network create --label $p --subnet $net.0/24 $p >/dev/null
-m() { docker run --rm --label $p -v "$bin":/mesh:ro -v "$w":/w $img /mesh "$@"; }
+m() { docker run --rm --user "$(id -u):$(id -g)" --label $p -v "$bin":/mesh:ro -v "$w":/w $img /mesh "$@"; }
 mkdir "$w/s"; m keygen /w/s > "$w/card"; m init /w/admin home "$(cat "$w/card")" >/dev/null
 m ticket /w/admin ci 1h 30s all >/dev/null; cp "$w"/admin/{admin.pub,network.map} "$w/s/"
 docker run -d --label $p --name $p-server --network $p --ip $net.10 -v "$bin":/mesh:ro -v "$w/s":/d $img own /mesh server /m 51820 >/dev/null
