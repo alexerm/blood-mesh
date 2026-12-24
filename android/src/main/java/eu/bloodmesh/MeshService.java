@@ -21,10 +21,14 @@ public final class MeshService extends VpnService {
     private volatile ParcelFileDescriptor vpn;
     private volatile boolean stopping;
     private Thread worker;
-    private File dir;
+    private File dir, home;
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        prefs = getSharedPreferences("mesh", 0);
+        if (prefs == null) {
+            MeshProfiles profile = MeshProfiles.current(this);
+            prefs = profile.settings(this);
+            home = profile.home;
+        }
         String action = intent == null ? "restore" : intent.getAction();
         if ("disconnect".equals(action) || ("restore".equals(action) &&
                 !(prefs.getBoolean("joined",false) && prefs.getBoolean("wanted",false)))) {
@@ -40,7 +44,7 @@ public final class MeshService extends VpnService {
             return START_NOT_STICKY;
         }
         prefs.edit().putBoolean("wanted",true).apply();
-        dir = new File(getFilesDir(), prefs.getBoolean("personal",false) ? "personal" : "device");
+        dir = new File(home, prefs.getBoolean("personal",false) ? "personal" : "device");
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel("vpn", "VPN connection", NotificationManager.IMPORTANCE_LOW));
         notifyState("Connecting");
@@ -91,14 +95,14 @@ public final class MeshService extends VpnService {
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(getApplicationInfo().nativeLibraryDir + "/libmesh.so");
         java.util.Collections.addAll(cmd,args);
-        ProcessBuilder pb = new ProcessBuilder(cmd).directory(getFilesDir());
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(home);
         pb.redirectError(new File("/dev/null"));
         return engine = pb.start();
     }
 
     private String join(String server) throws Exception {
         if (prefs.getBoolean("joined",false)) return prefs.getString("address","");
-        File ticket = new File(getFilesDir(),"invite");
+        File ticket = new File(home,"invite");
         Process p = launch("join",dir.getPath(),server,ticket.getPath(),prefs.getString("name",""));
         String line;
         try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
@@ -234,7 +238,7 @@ public final class MeshService extends VpnService {
                 if (stopping) return;
                 SharedPreferences.Editor edit = prefs.edit();
                 if (online != ready || prefs.getBoolean("exitBlocked",false)!=blocked) {
-                    notifyState(!ready ? "Reconnecting" : blocked ? "Exit blocked" : "Connected · "+ip);
+                    notifyState(!ready ? "Reconnecting" : blocked ? "Exit blocked" : "Connected · " + status.getString("network") + " · " + ip);
                     if (ready && !online) edit.putLong("connectedAt",System.currentTimeMillis());
                     if (!ready) edit.remove("connectedAt");
                 }

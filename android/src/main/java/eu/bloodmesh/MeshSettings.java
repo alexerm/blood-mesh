@@ -55,7 +55,7 @@ public final class MeshSettings {
     private MeshSettings(Activity activity, Runnable onChanged) {
         this.activity = activity;
         this.onChanged = onChanged;
-        prefs = activity.getSharedPreferences("mesh", Context.MODE_PRIVATE);
+        prefs = MeshProfiles.current(activity).settings(activity);
         initialApps = new HashSet<>(prefs.getStringSet("excludedApps", Collections.emptySet()));
         apps = new HashSet<>(initialApps);
         initialExit = prefs.getString("exit", "");

@@ -19,6 +19,8 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     private static final int PAPER = 0xff110b0f, INK = 0xfffff4f3, MUTED = 0xffc9bcc2,
             RED = 0xffce1436, ROSE = Sheet.ROSE, LINE = 0xff826e78, PICK = 21, VPN = 22;
     private SharedPreferences prefs;
+    private MeshProfiles profile;
+    private TextView meshPicker;
     private LinearLayout form, fields, peers;
     private ScrollView scroll;
     private Button scan;
@@ -185,9 +187,10 @@ public final class MainActivity extends Activity implements SharedPreferences.On
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        prefs = getSharedPreferences("mesh", MODE_PRIVATE);
-        invite = new File(getFilesDir(), "invite");
-        enrollment = new Personal(getFilesDir(),getApplicationInfo().nativeLibraryDir + "/libmesh.so");
+        profile = MeshProfiles.current(this);
+        prefs = profile.settings(this);
+        invite = new File(profile.home, "invite");
+        enrollment = new Personal(profile.home,getApplicationInfo().nativeLibraryDir + "/libmesh.so");
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         LinearLayout screen = new LinearLayout(this);
@@ -219,9 +222,18 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         brand.setPaddingRelative(dp(10), 0, 0, 0);
         brand.setLetterSpacing(-0.035f);
         expand(brand);
+        meshPicker = brand;
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        brand.setMinHeight(dp(48));
+        brand.setSingleLine(true);
+        brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        brand.setCompoundDrawablePadding(dp(6));
+        brand.setOnClickListener(v -> showMeshes());
+        Sheet.touch(brand, 0, 14);
         more = icon(header, "More options", false);
         more.setOnClickListener(v -> {
             Sheet menu = new Sheet(this,"Blood Mesh");
+            if (joined()) menu.option("tile","Add mesh","",()->{menu.dismiss(); requestSwitch(null);});
             menu.option("settings","VPN settings","",()->{
                 menu.dismiss();
                 MeshSettings.show(this, () -> {
@@ -232,8 +244,8 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             menu.option("tile","Add Quick Settings tile","",()->{menu.dismiss(); MeshTile.offer(this);});
             if (!active() && joined() && !prefs.getBoolean("personal",false))
                 menu.option("phone","Permanent access","Replace this guest invitation",()->{menu.dismiss(); personalAccess();});
-            if (!active() && (joined() || invite.exists() || new File(getFilesDir(),"pending").exists()
-                    || new File(getFilesDir(),"personal").exists()))
+            if (!active() && (joined() || invite.exists() || new File(profile.home,"pending").exists()
+                    || new File(profile.home,"personal").exists()))
                 menu.option("forget","Forget network","",()->{menu.dismiss(); confirmForget();});
             menu.show();
         });
@@ -323,6 +335,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     @Override protected void onStart() {
         super.onStart();
         // Android can terminate the VPN process without calling Service.onDestroy().
+        if (!profile.id.equals(MeshProfiles.current(this).id)) { recreate(); return; }
         if (!MeshService.running && active()) {
             prefs.edit().putString("state", "offline").putString("detail", "")
                     .putString("peers", "[]").apply();
@@ -349,6 +362,17 @@ public final class MainActivity extends Activity implements SharedPreferences.On
 
     private void render() {
         boolean ready = joined(), running = active();
+        boolean hasMeshes = ready || running || invite.exists() || MeshProfiles.ids(this).size() > 1;
+        String label = hasMeshes ? MeshProfiles.label(prefs) : "Blood Mesh";
+        meshPicker.setText(label);
+        meshPicker.setContentDescription("Switch or add a mesh. Selected: " + label);
+        meshPicker.setEnabled(!importing && hasMeshes);
+        meshPicker.setCompoundDrawablesRelative(null, null, hasMeshes ? new Sheet.Mark(this,"next",ROSE,18) : null, null);
+        if (!running && afterDisconnect != null) {
+            Runnable next = afterDisconnect;
+            afterDisconnect = null;
+            meshPicker.post(next);
+        }
         graphic.setConnected(online());
         if (running) fields.clearFocus();
         form.setVisibility(ready || running ? View.GONE : View.VISIBLE);
@@ -358,10 +382,9 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         boolean retry = value("detail").startsWith("Retry") || value("detail").startsWith("Reconnect");
         title.setText(blocked ? "Exit blocked" : online() ? "Connected" : running ? (retry ? "Reconnecting…" : "Connecting…") :
                 ready ? "Disconnected" : first ? "Join a network" : "Your invitation");
-        String network = value("network").isEmpty() ? value("server") : value("network");
         description.setVisibility(ready || running || first ? View.VISIBLE : View.GONE);
-        description.setText(online() ? network : running ? value("server") :
-                ready ? value("name") + " · " + network :
+        description.setText(online() ? value("name") + " · " + value("address") : running ? value("server") :
+                ready ? value("name") + " · " + value("server") :
                 "Scan an invitation from your network admin.");
         fields.setVisibility(hasTicket ? View.VISIBLE : View.GONE);
         above.setVisibility(first || ready && !online() ? View.INVISIBLE : View.GONE);
@@ -406,6 +429,75 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                 device(peers, peer.optString("name"), peer.optString("address"), path);
             }
         } catch (JSONException ignored) { /* Keep this phone visible. */ }
+    }
+
+    private void showMeshes() {
+        Sheet sheet = new Sheet(this, "Meshes");
+        for (String id : MeshProfiles.ids(this)) {
+            SharedPreferences saved = new MeshProfiles(getFilesDir(), id).settings(this);
+            boolean selected = profile.id.equals(id);
+            String detail = saved.getString("name", "");
+            String address = saved.getString("server", "");
+            if (!address.isEmpty() && !saved.getString("network", "").isEmpty())
+                detail = detail.isEmpty() ? address : detail + " · " + address;
+            if (selected && online()) detail = "Connected · " + detail;
+            sheet.choice(MeshProfiles.label(saved), detail, selected, () -> {
+                sheet.dismiss();
+                if (!selected) requestSwitch(id);
+            });
+        }
+        if (joined() || invite.exists() || new File(profile.home, "pending").exists())
+            sheet.option("tile", "Add mesh", "", () -> {
+                sheet.dismiss();
+                requestSwitch(null);
+            });
+        sheet.show();
+    }
+
+    private Runnable afterDisconnect;
+
+    private void requestSwitch(String id) {
+        if (importing || afterDisconnect != null) return;
+        if (!active()) {
+            switchMesh(id);
+            return;
+        }
+        Sheet confirm = new Sheet(this, "Disconnect from " + MeshProfiles.label(prefs) + "?");
+        confirm.note("Android uses one VPN at a time. This mesh stays saved on your phone.");
+        confirm.actions("Disconnect", () -> {
+            if (!active()) { switchMesh(id); return; }
+            afterDisconnect = () -> switchMesh(id);
+            startService(new Intent(this, MeshService.class).setAction("disconnect"));
+        });
+        confirm.show();
+    }
+
+    private void switchMesh(String id) {
+        if (isDestroyed() || isFinishing() || importing) return;
+        if (active() || MeshService.running) {
+            message("Wait for the VPN to disconnect, then try again.");
+            return;
+        }
+        try {
+            if (!joined() && invite.exists()) saveFields();
+            boolean empty = !joined() && !invite.exists()
+                    && !new File(profile.home, "pending").exists()
+                    && !new File(profile.home, "personal").exists()
+                    && !new File(profile.home, "device").exists();
+            profile.select(this, empty, id);
+            recreate();
+        } catch (IOException e) {
+            message("Couldn’t open this mesh. Try again.");
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putString("meshId", profile.id);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override protected void onRestoreInstanceState(Bundle state) {
+        if (profile.id.equals(state.getString("meshId", ""))) super.onRestoreInstanceState(state);
     }
 
     private void pickTicket() {
@@ -497,7 +589,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                     message("Choose a device invitation to replace guest access.");
                     return;
                 }
-                File tmp = new File(getFilesDir(), "invite.tmp");
+                File tmp = new File(profile.home, "invite.tmp");
                 try {
                     Files.write(tmp.toPath(), qr.ticket);
                     if (!tmp.renameTo(invite)) throw new IOException();
@@ -539,7 +631,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
                     .putExtra(Intent.EXTRA_TITLE,"phone.card"),EXPORT_CARD);
         });
-        if (new File(getFilesDir(),"pending/device.key").isFile())
+        if (new File(profile.home,"pending/device.key").isFile())
             sheet.option("check","Import approved profile","Choose a .bloodmesh file",()->{
                 sheet.dismiss();
                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -662,7 +754,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         }
         try {
             delete(invite);
-            delete(new File(getFilesDir(),"device"));
+            delete(new File(profile.home,"device"));
         } catch (IOException e) {
             message("Profile saved. Forget this network to remove old guest files.");
             return;
@@ -676,7 +768,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         render();
         new Thread(() -> {
             boolean ok = false;
-            File temp = new File(getFilesDir(), "invite.tmp");
+            File temp = new File(profile.home, "invite.tmp");
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null || !"content".equals(uri.getScheme())) throw new IOException();
                 // The native join command accepts exactly 148 bytes. Read one extra to detect overflow.
@@ -704,14 +796,13 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         confirm.actions("Forget", () -> {
             if (active() || importing || MeshService.running) return;
             try {
-                delete(new File(getFilesDir(), "device"));
-                delete(new File(getFilesDir(), "pending"));
-                delete(new File(getFilesDir(), "personal"));
+                delete(new File(profile.home, "device"));
+                delete(new File(profile.home, "pending"));
+                delete(new File(profile.home, "personal"));
                 delete(invite);
-                prefs.edit().clear().apply();
-                server.setText("");
-                name.setText("android");
-                render();
+                if (!prefs.edit().clear().commit()) throw new IOException();
+                profile.select(this, true, null);
+                recreate();
             } catch (IOException e) { message("Couldn’t remove the saved keys. Try again."); }
         });
         confirm.show();

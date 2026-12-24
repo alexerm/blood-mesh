@@ -1,7 +1,6 @@
 # Blood Mesh for Android
 
-The pilot targets ARM64 phones running Android 9 or later and supports one
-network. Install the signed APK. Android's VPN prompt replaces any current VPN.
+The pilot targets ARM64 phones running Android 9 or later. Install the signed APK. Android's VPN prompt replaces any current VPN.
 
 ## Join with a device invitation
 
@@ -74,6 +73,14 @@ the same access. Each contains a reusable credential until expiry or revocation.
 The phone deletes its imported copy after enrollment. Membership ends with
 ticket expiry, revocation or the idle limit. **Forget network** removes local
 keys after disconnection. Revocation is an administrator action.
+
+## Switch meshes
+
+Tap the mesh name at the top and choose **Add mesh** to join another
+network. To return, tap the name, choose a saved mesh and tap **Connect**.
+Android runs one VPN at a time. Confirm disconnection before switching.
+Each mesh keeps its own keys, exit gateway, DNS and app exclusions.
+**Forget network** removes only the selected profile from this phone.
 
 ## VPN settings
 

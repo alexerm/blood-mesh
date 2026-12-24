@@ -33,18 +33,25 @@ public final class MeshTile extends TileService implements SharedPreferences.OnS
 
     @Override public void onStartListening() {
         super.onStartListening();
-        prefs = getSharedPreferences("mesh", MODE_PRIVATE);
+        prefs = MeshProfiles.current(this).settings(this);
         prefs.registerOnSharedPreferenceChangeListener(this);
+        MeshProfiles.index(this).registerOnSharedPreferenceChangeListener(this);
         updateTile();
     }
 
     @Override public void onStopListening() {
         if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(this);
+        MeshProfiles.index(this).unregisterOnSharedPreferenceChangeListener(this);
         super.onStopListening();
     }
 
     @Override public void onSharedPreferenceChanged(SharedPreferences preferences, String key) {
-        if ("state".equals(key) || "joined".equals(key)) updateTile();
+        if ("selected".equals(key)) {
+            prefs.unregisterOnSharedPreferenceChangeListener(this);
+            prefs = MeshProfiles.current(this).settings(this);
+            prefs.registerOnSharedPreferenceChangeListener(this);
+        }
+        updateTile();
     }
 
     private void updateTile() {
@@ -52,7 +59,7 @@ public final class MeshTile extends TileService implements SharedPreferences.OnS
         if (tile == null) return;
         String state = prefs.getString("state", "offline");
         boolean active = MeshService.running;
-        tile.setLabel("Blood Mesh");
+        tile.setLabel(prefs.getBoolean("joined",false) ? MeshProfiles.label(prefs) : "Blood Mesh");
         tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         if (Build.VERSION.SDK_INT >= 29) {
             tile.setSubtitle(active ? ("connected".equals(state) ? "Connected" : "Connecting") : "Disconnected");
@@ -64,7 +71,7 @@ public final class MeshTile extends TileService implements SharedPreferences.OnS
     @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     @Override public void onClick() {
         super.onClick();
-        SharedPreferences settings = getSharedPreferences("mesh", MODE_PRIVATE);
+        SharedPreferences settings = MeshProfiles.current(this).settings(this);
         if (MeshService.running) {
             settings.edit().putBoolean("wanted", false).apply();
             startService(new Intent(this, MeshService.class).setAction("disconnect"));

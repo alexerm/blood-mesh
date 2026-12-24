@@ -38,7 +38,7 @@ public final class Diagnostics {
 
     private Diagnostics(Activity activity) {
         this.activity = activity;
-        prefs = activity.getSharedPreferences("mesh", Context.MODE_PRIVATE);
+        prefs = MeshProfiles.current(activity).settings(activity);
         sheet = new Sheet(activity, "Connection details");
     }
 

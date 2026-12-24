@@ -10,7 +10,7 @@ import android.util.Log;
 public final class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
-        SharedPreferences prefs = context.getSharedPreferences("mesh", Context.MODE_PRIVATE);
+        SharedPreferences prefs = MeshProfiles.current(context).settings(context);
         if (!prefs.getBoolean("boot", false) || !prefs.getBoolean("wanted", false)
                 || !prefs.getBoolean("joined", false) || VpnService.prepare(context) != null) return;
         try {
