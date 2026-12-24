@@ -1,6 +1,12 @@
 # Join Blood Mesh from GitHub Actions
 
-The job requests a GitHub OIDC token, exchanges it at `POST /v1/join` for raw ticket bytes, joins the mesh, and checks a TCP port. The broker must validate the token and authorize its claims before returning a short-lived ticket. The broker URL is an HTTPS origin and redirects are not followed. The coordination server is a separate `IP:port`.
+Create a [CI policy](../broker/README.md) on the owner and copy the four printed
+inputs into the job. The post step releases the ticket through `/v1/leave`.
+If the runner stops before cleanup, the ticket remains reserved until expiry.
+
+The job requests a GitHub OIDC token and sends it to `POST /v1/join` with the signed policy name in `X-Mesh-Policy`. The [enrollment service](../../ENROLLMENT.md) verifies the token and authorizes the workflow before returning a short-lived ticket. The job joins the mesh and checks a TCP port.
+
+Set `broker-url` to the enrollment HTTPS origin, omitting the path. Set `cert-sha256` to the 64 hexadecimal digits from the owner for a self-signed service. The action verifies the leaf certificate digest, hostname and validity over TLS 1.3 before sending the token. Update the pin when the certificate rotates. Omitting the pin uses the runner's trusted certificate authorities. Redirects are rejected. The separate `server` input identifies the mesh coordinator. For the legacy standalone broker, omit `policy` and use the broker's own URL and audience.
 
 Use a Linux runner with passwordless `sudo`, `/dev/net/tun`, Node.js 24 support and a trusted local Linux mesh executable. Use a disposable runner: mesh configures routes and interfaces, and the post step stops its process and deletes its local private state. Server-side membership expires according to the ticket's lifetime and idle policy. A terminated runner may not execute post cleanup. Restrict the job to trusted code, because later steps can access the mesh and the runner's private state.
 
@@ -17,8 +23,10 @@ jobs:
       # Put a trusted mesh executable at this path before using the action.
       - uses: ./ci/action
         with:
-          broker-url: https://broker.example.com
-          audience: blood-mesh-ci
+          broker-url: https://enrollment.example.com:8443
+          policy: backend-tests
+          cert-sha256: ${{ vars.MESH_CERT_SHA256 }}
+          audience: blood-mesh:backend-tests
           mesh-path: /opt/blood-mesh/mesh
           server: 192.0.2.10:51820
           device-name: ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -29,8 +37,8 @@ jobs:
 
 `interface` defaults to `mesh0`; choose a unique Linux interface on a shared runner. `timeout-seconds` defaults to 30 and accepts 1-300. Device names must be unique among simultaneous jobs and valid mesh names. The TCP check confirms that the specified port accepts a connection; it does not authenticate the service.
 
-To run the local mocked tests, create a new empty directory and pass its absolute path as `ACTION_TEST_DIR`:
+The policy test uses OpenSSL and a local HTTPS server. For the mocked runner tests, create a new empty directory and pass its absolute path as `ACTION_TEST_DIR`.
 
 ```sh
-ACTION_TEST_DIR=/absolute/path/to/empty/directory node --test ci/action-test/action.test.js
+ACTION_TEST_DIR=/absolute/path/to/empty/directory node --test ci/action-test/action.test.js ci/action/policy.test.js
 ```

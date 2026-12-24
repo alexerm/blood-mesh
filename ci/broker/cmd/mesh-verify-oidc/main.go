@@ -20,17 +20,24 @@ import (
 //go:embed SKILL.md
 var skill []byte
 
+const githubIssuer = "https://token.actions.githubusercontent.com"
+
 type request struct {
-	Issuer     string `json:"issuer"`
-	Audience   string `json:"audience"`
-	Token      string `json:"token"`
-	Domain     string `json:"domain"`
-	Subject    string `json:"subject"`
-	Repository string `json:"repository"`
-	Ref        string `json:"ref"`
+	Kind         string `json:"kind"`
+	RepositoryID string `json:"repository_id"`
+	OwnerID      string `json:"owner_id"`
+	WorkflowRef  string `json:"workflow_ref"`
+	Issuer       string `json:"issuer"`
+	Audience     string `json:"audience"`
+	Token        string `json:"token"`
+	Domain       string `json:"domain"`
+	Subject      string `json:"subject"`
+	Repository   string `json:"repository"`
+	Ref          string `json:"ref"`
 }
 
 type identity struct {
+	token           *oidc.IDToken
 	Email           string `json:"email"`
 	Verified        bool   `json:"email_verified"`
 	Repository      string `json:"repository"`
@@ -39,12 +46,25 @@ type identity struct {
 	NotBefore       int64  `json:"nbf"`
 }
 
+func (p request) validKind() bool {
+	switch p.Kind {
+	case "":
+		return p.RepositoryID == "" && p.OwnerID == "" && p.WorkflowRef == ""
+	case "ci":
+		return p.Issuer == githubIssuer && p.Repository != "" && p.Ref != "" &&
+			p.RepositoryID != "" && p.OwnerID != "" && p.WorkflowRef != "" &&
+			p.Domain == "" && p.Subject == ""
+	default:
+		return false
+	}
+}
+
 func (p request) matches(subject string, c identity) bool {
 	if subject == "" {
 		return false
 	}
 	if p.Repository != "" || p.Ref != "" {
-		return p.Issuer == "https://token.actions.githubusercontent.com" && p.Domain == "" && p.Subject == "" &&
+		return p.Issuer == githubIssuer && p.Domain == "" && p.Subject == "" &&
 			p.Repository != "" && p.Ref != "" && c.Repository == p.Repository && c.Ref == p.Ref
 	}
 	if p.Subject != "" {
@@ -86,7 +106,7 @@ func issuerContext(ctx context.Context, client *http.Client) context.Context {
 
 func verify(in io.Reader, out io.Writer, client *http.Client) bool {
 	var p request
-	if !readInput(in, &p) || !httpsEndpoint(p.Issuer) || strings.Contains(p.Issuer, "?") || p.Audience == "" || p.Token == "" {
+	if !readInput(in, &p) || !p.validKind() || !httpsEndpoint(p.Issuer) || strings.Contains(p.Issuer, "?") || p.Audience == "" || p.Token == "" {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -104,7 +124,26 @@ func verify(in io.Reader, out io.Writer, client *http.Client) bool {
 	if !p.matches(subject, claims) {
 		return false
 	}
+	if p.Kind == "ci" {
+		return p.verifyJob(claims.token, out)
+	}
 	return json.NewEncoder(out).Encode(map[string]string{"subject": subject}) == nil
+}
+
+// Decode the job-specific claims only for CI. Other providers may use different types.
+func (p request) verifyJob(id *oidc.IDToken, out io.Writer) bool {
+	var c struct {
+		RepositoryID string `json:"repository_id"`
+		OwnerID      string `json:"repository_owner_id"`
+		WorkflowRef  string `json:"workflow_ref"`
+		JTI          string `json:"jti"`
+	}
+	if id.Claims(&c) != nil || c.RepositoryID != p.RepositoryID || c.OwnerID != p.OwnerID ||
+		c.WorkflowRef != p.WorkflowRef || c.JTI == "" || len(c.JTI) > 1024 ||
+		id.IssuedAt.Unix() <= 0 || !id.Expiry.After(id.IssuedAt) || id.Expiry.Sub(id.IssuedAt) > 10*time.Minute {
+		return false
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"subject": id.Subject, "jti": c.JTI, "expires": id.Expiry.Unix()}) == nil
 }
 
 // Both device login and enrollment require the same issuer, audience and time checks.
@@ -120,6 +159,7 @@ func verifiedIdentity(ctx context.Context, provider *oidc.Provider, issuer, audi
 		(c.AuthorizedParty != "" && c.AuthorizedParty != audience) {
 		return "", identity{}
 	}
+	c.token = id
 	return id.Subject, c
 }
 

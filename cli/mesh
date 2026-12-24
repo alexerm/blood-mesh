@@ -179,11 +179,13 @@ def manage(args):
                 if args.json
                 else "  ".join(str(v) for v in event.values() if v is not None)
             )
+    elif args.action == "ci":
+        store.issue_ci(args)
     elif args.action == "serve":
         store.serve(args.bind)
     elif args.action == "close":
         store.close(args.name)
-        print(f"{args.name} closed to new devices. Existing memberships remain active.")
+        print(f"{args.name} closed to new admissions. Existing memberships remain active.")
     elif args.action == "status":
         rows = store.status(args.devices)
         if args.json:
@@ -202,8 +204,9 @@ def manage(args):
                 else "open"
             )
             left = r["count"] - r["used"] if state == "open" else 0
+            unit = "tickets reserved" if r["kind"] == "ci" else "claimed"
             print(
-                f"{r['name']}  {r['segment']}  {state}  {r['used']}/{r['count']} claimed  {left} available"
+                f"{r['name']}  {r['segment']}  {state}  {r['used']}/{r['count']} {unit}  {left} available"
             )
             for d in r.get("devices", []):
                 print(f"  {d['name']}  {d['state']}")
@@ -268,6 +271,8 @@ def main():
             "sparse",
             "export",
             "policy-expire",
+            "policy-segment",
+            "policy-drop",
         }
         if (
             argv[0] in writers
@@ -315,6 +320,7 @@ def main():
     auth.add_argument("--login", nargs=2, metavar=("ISSUER", "CLIENT_ID"))
     service = sub.add_parser("enrollment", help="serve, inspect or close policies")
     actions = service.add_subparsers(dest="action", required=True)
+    policies.ci_options(actions.add_parser("ci", help="authorize short-lived GitHub Actions jobs"))
     actions.add_parser("serve").add_argument("--bind", default="127.0.0.1")
     actions.add_parser("close").add_argument("name")
     status = actions.add_parser("status")

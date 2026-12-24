@@ -1,5 +1,43 @@
 namespace mesh
 
+test "job policies create one isolated segment atomically and reject access drift" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let dir = "${root}/admin"
+        admin_add(dir, "db", own_card(load_key("${root}/phone")?)?, "office")?
+        admin_add(dir, "redis", own_card(load_key("${root}/other")?)?, "office")?
+        let before = admin_map(dir)?.version
+        let access = "db:tcp/5432,udp/53;redis:tcp/6379"
+        assert try { policy_segment(dir, "ci", access, false)?; false } catch { _ => true }
+        for bad in ["", "db", "server:tcp/1", "db:tcp/1;unknown:udp/1", "10.77.0.2:tcp/1", "db:tcp/1;db:tcp/2", "db:tcp/1,tcp/1", "db:tcp/1-3,tcp/3", "db:none", "db:tcp/0", "db:tcp/65536"] {
+            assert try { policy_segment(dir, "ci", bad, true)?; false } catch { _ => true }
+        }
+        for bad in ["all", "ci,office", "", "office"] {
+            assert try { policy_segment(dir, bad, access, true)?; false } catch { _ => true }
+        }
+        assert admin_map(dir)?.version == before && admin_map(dir)?.segment("ci").is_none()
+        policy_segment(dir, "ci", access, true)?
+        policy_segment(dir, "ci", access, true)?
+        policy_segment(dir, "ci", "redis:tcp/6379;db:udp/53,tcp/5432", false)?
+        assert admin_map(dir)?.version == before + 1 && admin_map(dir)?.rules.len() == 3
+        for wrong in ["db:tcp/5432,udp/53", "db:tcp/5432,udp/53;redis:udp/6379"] {
+            assert try { policy_segment(dir, "ci", wrong, true)?; false } catch { _ => true }
+        }
+        admin_isolate(dir, "ci", false)?
+        assert try { policy_segment(dir, "ci", access, false)?; false } catch { _ => true }
+        admin_isolate(dir, "ci", true)?
+        admin_rule(dir, "ci", "db", "tcp/22")?
+        assert try { policy_segment(dir, "ci", access, false)?; false } catch { _ => true }
+        policy_drop(dir, "db")?
+        policy_drop(dir, "old")?
+        policy_drop(dir, "old")?
+        assert admin_map(dir)?.has_name("db") && !admin_map(dir)?.has_name("old")
+    }
+}
+
 test "a detached policy needs the original bytes and both signatures from this admin" {
     provide { std.sys.Host, Native } {
         let t = std.r#test.TempDir.with_prefix("bm")?

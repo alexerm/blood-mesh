@@ -104,6 +104,94 @@ class Fleet(unittest.TestCase):
         ip, name = self.cli(home, "identity", device).split()
         return ip, name, self.cli(home, "card", device).strip()
 
+    def test_job_joins_and_releases(self):
+        # Replace only the external identity check in a private CLI copy. Signed
+        # discovery, token and GitHub claim checks run in the Go verifier tests.
+        import hashlib
+        import ssl
+        from http.client import HTTPSConnection
+
+        install = self.work / "install"
+        (install / "bin").mkdir(parents=True)
+        shutil.copy(self.mesh, install / "bin/mesh")
+        lib = install / "lib/blood-mesh"
+        shutil.copytree(self.mesh.parents[1] / "lib/blood-mesh", lib)
+        self.mesh = install / "bin/mesh"
+        helper = lib / "mesh-verify-oidc"
+        helper.write_text("""#!/usr/bin/env python3
+import json, sys, time
+r = json.load(sys.stdin)
+if r["kind"] != "ci" or r["workflow_ref"] != "owner/repo/.github/workflows/test.yml@refs/heads/main":
+    sys.exit(1)
+print(json.dumps(dict(subject="same", jti=r["token"], expires=int(time.time())+300)))
+""")
+        udp = available_port(socket.SOCK_DGRAM)
+        tcp = available_port(socket.SOCK_STREAM)
+        self.start((self.owner / "endpoint").exists, "setup", "--foreground", "--port", str(udp))
+        card = self.cli(self.owner, "keygen", self.work / "database").strip()
+        admin = self.owner / "admin"
+        self.cli(self.owner, "add", admin, "db", card, "main")
+        self.cli(
+            self.owner,
+            "enrollment",
+            "ci",
+            "build",
+            "--repository",
+            "owner/repo",
+            "--repository-id",
+            "123",
+            "--owner-id",
+            "456",
+            "--ref",
+            "refs/heads/main",
+            "--workflow",
+            "test.yml",
+            "--allow",
+            "db:5432",
+            "--max-concurrent",
+            "1",
+            "--url",
+            f"https://127.0.0.1:{tcp}",
+        )
+
+        def listening():
+            with socket.socket() as sock:
+                return sock.connect_ex(("127.0.0.1", tcp)) == 0
+
+        self.start(listening, "enrollment", "serve")
+        ctx = ssl.create_default_context(cafile=str(self.owner / "enrollment-tls/cert.pem"))
+
+        def post(action, key, expected=200):
+            conn = HTTPSConnection("127.0.0.1", tcp, context=ctx, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/" + action,
+                    headers={"X-Mesh-Policy": "build", "Authorization": "Bearer " + key},
+                )
+                response = conn.getresponse()
+                self.assertEqual(response.status, expected)
+                return response.read()
+            finally:
+                conn.close()
+
+        ticket = post("join", "job1")
+        path = self.work / "job.ticket"
+        path.write_bytes(ticket)
+        self.cli(self.owner, "join", self.work / "runner", f"127.0.0.1:{udp}", path, "runner")
+        self.assertTrue((self.work / "runner/member").exists())
+        post("join", "job2", 403)
+        post("leave", hashlib.sha256(ticket).hexdigest())
+        post("join", "job1", 403)
+        self.assertEqual(len(post("join", "job2")), 148)
+        [policy] = json.loads(self.cli(self.owner, "enrollment", "status", "--devices", "--json"))
+        self.cli(self.owner, "remove", policy["devices"][0]["name"])
+        self.assertNotIn("ticket ci", self.cli(self.owner, "list", admin))
+        self.assertEqual(
+            (self.owner / "server/network.map").read_bytes(), (admin / "network.map").read_bytes()
+        )
+        self.assertIn("job.revoked", self.cli(self.owner, "audit", "--json"))
+
     def test_one_policy_for_a_hundred_devices(self):
         udp = available_port(socket.SOCK_DGRAM)
         tcp = available_port(socket.SOCK_STREAM)

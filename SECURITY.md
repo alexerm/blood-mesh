@@ -16,7 +16,7 @@ issue using only the subject “Security contact request”.
 
 - The admin signing key controls membership, segments and routes. Keep it
   on a protected admin device with an offline backup. Running the optional
-  OIDC broker or the [enrollment service](ENROLLMENT.md) gives its host
+  [enrollment service](ENROLLMENT.md) for devices or jobs gives its host
   access to that authority. Limit enrollment connections to trusted networks.
   The service signs a new map for each approval. Scheduled membership removal
   needs an online owner and a successful publication.

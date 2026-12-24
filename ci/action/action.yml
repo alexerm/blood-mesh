@@ -4,6 +4,12 @@ inputs:
   broker-url:
     description: HTTPS origin of the ticket broker
     required: true
+  policy:
+    description: Signed CI policy name for the enrollment service
+    required: false
+  cert-sha256:
+    description: Hex SHA-256 digest of the enrollment TLS leaf certificate in DER format
+    required: false
   audience:
     description: Audience for the GitHub OIDC token
     required: true

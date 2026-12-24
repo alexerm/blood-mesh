@@ -13,6 +13,13 @@ per device and trusted distribution. Add --qr for Android. On the owner
 run mesh enrollment serve --bind IP. Run mesh enroll FILE on a client.
 Temporary memberships require the owner service online to expire them.
 
+For GitHub Actions use mesh enrollment ci build --repository OWNER/REPO
+--repository-id ID --owner-id ID --ref refs/heads/main --workflow test.yml
+--allow db:5432 --max-concurrent 20 --url https://HOST:8443. Use an existing
+device as the target. Copy the printed inputs to the GitHub Action and grant
+id-token: write. Run the same owner service for devices and jobs. The action
+releases each ticket at shutdown. The default ticket expires after 15 minutes.
+
 Check mesh enrollment status --devices --json and mesh audit --json.
 Close new admissions with mesh enrollment close NAME. On a device,
 mesh status reports enrollment and mesh doctor --check HOST:PORT tests

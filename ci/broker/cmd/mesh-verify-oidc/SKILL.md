@@ -16,6 +16,15 @@ arguments and logs. A successful call returns a JSON object with subject.
 Treat any nonzero exit as a denial. The caller enforces redemption limits
 and replay protection using the trusted issuer and verified subject.
 
+For a CI ticket, set kind to "ci" and issuer to
+https://token.actions.githubusercontent.com. Supply audience, repository,
+ref, repository_id, owner_id and workflow_ref from the signed policy.
+Use strings for both numeric IDs. The job token must match every field,
+including repository_owner_id for owner_id, and have a lifetime of at most
+ten minutes. The result includes subject, jti and expires (Unix seconds).
+Check expiry again at issuance and durably reserve the issuer and jti
+before minting the ticket. Each new job can reuse the same subject.
+
 For interactive login, the mesh client runs mesh-verify-oidc login with
 issuer and audience on stdin. The audience is the provider's public client
 ID. The provider must advertise OAuth device authorization and support

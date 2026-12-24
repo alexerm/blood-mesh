@@ -4,11 +4,41 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const https = require('node:https');
+const tls = require('node:tls');
 const net = require('node:net');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
-function request(url, options = {}) {
+// Authenticate the exact socket before the HTTP client can write the bearer token.
+// A pinned, self-signed leaf replaces CA validation only on this connection.
+function pinnedSocket(url, pin) {
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host, port: Number(url.port || 443), servername: net.isIP(host) ? undefined : host,
+      minVersion: 'TLSv1.3', rejectUnauthorized: false,
+    });
+    socket.setTimeout(15000, () => socket.destroy(new Error('TLS timeout')));
+    socket.once('error', reject);
+    socket.once('secureConnect', () => {
+      const cert = socket.getPeerX509Certificate();
+      const now = Date.now();
+      if (!cert || !(Date.parse(cert.validFrom) <= now && now < Date.parse(cert.validTo)) ||
+          tls.checkServerIdentity(host, socket.getPeerCertificate()) ||
+          !crypto.timingSafeEqual(crypto.createHash('sha256').update(cert.raw).digest(), Buffer.from(pin, 'hex'))) {
+        socket.destroy(Object.assign(new Error('Enrollment certificate mismatch'), { code: 'MESH_CERT_MISMATCH' }));
+        return;
+      }
+      resolve(socket);
+    });
+  });
+}
+
+async function request(url, { pin, ...options } = {}) {
+  if (pin) {
+    const socket = await pinnedSocket(url, pin);
+    options.createConnection = () => socket;
+  }
   return new Promise((resolve, reject) => {
     const req = https.request(url, { ...options, timeout: 15000 }, res => {
       const parts = [];
@@ -60,6 +90,7 @@ const input = (env, name) => (env[`INPUT_${name.toUpperCase()}`] ?? env[`INPUT_$
 function requestFailure(message, cause) {
   const detail = Number.isInteger(cause?.status) ? 'HTTP ' + cause.status
     : cause instanceof SyntaxError ? 'invalid JSON'
+    : cause?.code === 'MESH_CERT_MISMATCH' ? 'check cert-sha256, hostname and certificate expiry'
     : ['ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'].includes(cause?.code) ? cause.code : 'transport error';
   if (require.main === module) console.error(message + ' (' + detail + ')');
   return new Error(message);
@@ -71,6 +102,10 @@ async function main(env = process.env, overrides = {}) {
   if (io.platform !== 'linux') throw new Error('This action requires Linux');
   const broker = new URL(input(env, 'broker-url'));
   if (broker.protocol !== 'https:' || broker.username || broker.password || broker.search || broker.hash || !['', '/'].includes(broker.pathname)) throw new Error('broker-url must be an HTTPS origin');
+  const policy = input(env, 'policy');
+  const pin = input(env, 'cert-sha256');
+  if ((policy && !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,47}$/.test(policy)) ||
+      (pin && !/^[a-fA-F0-9]{64}$/.test(pin))) throw new Error('Invalid action inputs');
   const audience = input(env, 'audience');
   const mesh = path.resolve(input(env, 'mesh-path'));
   const server = input(env, 'server');
@@ -100,9 +135,16 @@ async function main(env = process.env, overrides = {}) {
     } catch (error) { throw requestFailure('Could not obtain GitHub OIDC token', error); }
     if (typeof response.value !== 'string' || !response.value || /[\r\n]/.test(response.value)) throw new Error('Invalid GitHub OIDC response');
     let ticket;
-    try { ticket = await io.request(new URL('/v1/join', broker), { method: 'POST', headers: { Authorization: `Bearer ${response.value}` } }); }
+    const headers = { Authorization: `Bearer ${response.value}` };
+    if (policy) headers['X-Mesh-Policy'] = policy;
+    try { ticket = await io.request(new URL('/v1/join', broker), { method: 'POST', headers, pin, minVersion: 'TLSv1.3' }); }
     catch (error) { throw requestFailure('Ticket broker request failed', error); }
     if (!ticket.length) throw new Error('Ticket broker returned an empty ticket');
+    if (policy && ticket.length !== 148) throw new Error('Ticket broker returned an invalid ticket');
+    if (policy) {
+      const secret = crypto.createHash('sha256').update(ticket).digest('hex');
+      fs.writeFileSync(path.join(dir, 'release'), JSON.stringify({ origin: broker.origin, policy, pin, secret }), { mode: 0o600, flag: 'wx' });
+    }
     fs.writeFileSync(ticketPath, ticket, { mode: 0o600, flag: 'wx' });
     try { io.command(mesh, ['join', data, server, ticketPath, name]); }
     catch { throw new Error('mesh join failed'); }
@@ -130,6 +172,18 @@ async function main(env = process.env, overrides = {}) {
 async function cleanup(dir, overrides = {}) {
   const io = { ...defaults, ...overrides };
   if (!dir || !fs.existsSync(dir)) return;
+  const release = path.join(dir, 'release');
+  if (fs.existsSync(release)) {
+    try {
+      const { origin, policy, pin, secret } = JSON.parse(fs.readFileSync(release, 'utf8'));
+      const url = new URL('/v1/leave', origin);
+      if (url.protocol !== 'https:' || !/^[a-f0-9]{64}$/.test(secret)) throw new Error();
+      await io.request(url, { method: 'POST', pin, minVersion: 'TLSv1.3',
+        headers: { Authorization: 'Bearer ' + secret, 'X-Mesh-Policy': policy } });
+    } catch {
+      console.warn('::warning::Could not confirm ticket release. The ticket expires at its configured deadline.');
+    }
+  }
   const pidFile = path.join(dir, 'pid');
   const launcherFile = path.join(dir, 'launcher');
   if (!fs.existsSync(pidFile) && fs.existsSync(launcherFile)) {
@@ -165,7 +219,7 @@ if (require.main === module) {
     'This action requires Linux', 'broker-url must be an HTTPS origin', 'Invalid action inputs',
     'GitHub OIDC and runner environment are required', 'OIDC URL must use HTTPS',
     'Could not obtain GitHub OIDC token', 'Invalid GitHub OIDC response', 'Ticket broker request failed',
-    'Ticket broker returned an empty ticket', 'mesh join failed', 'Could not start mesh',
+    'Ticket broker returned an empty ticket', 'Ticket broker returned an invalid ticket', 'mesh join failed', 'Could not start mesh',
     'mesh up did not start', 'Mesh target was not reachable before the timeout',
     'Invalid mesh process ID', 'Mesh process identity changed', 'Mesh process did not stop',
     'Invalid launcher process ID', 'Launcher process identity changed', 'Mesh launcher did not stop',
@@ -177,4 +231,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, cleanup };
+module.exports = { main, cleanup, request };

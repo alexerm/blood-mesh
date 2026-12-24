@@ -62,12 +62,19 @@ subject can enroll one device per policy. For a specific identity use
 with a private ID-token file. Keep the token out of command arguments and
 logs. For GitHub Actions use issuer https://token.actions.githubusercontent.com
 with both `--repository owner/repo` and `--ref refs/heads/main`. Each
-distinct subject still consumes one slot. For disposable jobs that share a
-subject, use the [short-lived CI broker](ci/broker/README.md).
+distinct subject still consumes one device slot.
 
 SSO gates enrollment. Disabling an identity at the provider leaves previously
 approved devices active. Revoke those devices explicitly. Android supports
 token invitations and manual approval. Interactive SSO runs in the CLI.
+
+## Disposable GitHub Actions jobs
+
+Use [CI policies](ci/broker/README.md) for repeated runs of a workflow.
+`mesh enrollment ci` sets the allowed workflow, destinations, ticket lifetime
+and concurrent ticket limit. The same owner service signs device and CI
+policies. Both appear in status and audit. The Action releases its ticket on
+completion, freeing the slot for the next job.
 
 ## Operations
 
@@ -80,7 +87,7 @@ mesh remove office-001
 
 Closing blocks further claims and profile retries. Existing memberships
 stay active. Revocation removes a device and publishes the change. Slots
-stay consumed after removal. If publication fails, run `mesh setup publish`
+for device policies stay consumed after removal. If publication fails, run `mesh setup publish`
 and check the coordinator before considering the revocation effective.
 
 Membership defaults to permanent. With `--membership 30d`, the owner

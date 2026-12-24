@@ -20,7 +20,7 @@ jobs:
         run: bash nat-test/tickets.sh rules .blood/demo/mesh
       - name: Test the action and Android renderer
         run: |
-          ACTION_TEST_DIR="$(mktemp -d)" node --test ci/action-test/action.test.js
+          ACTION_TEST_DIR="$(mktemp -d)" node --test ci/action-test/action.test.js ci/action/policy.test.js
           node android/liquid.test.cjs
   enrollment:
     runs-on: ubuntu-24.04

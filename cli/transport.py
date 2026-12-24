@@ -222,13 +222,35 @@ class _Request(BaseHTTPRequestHandler):
 
     def reply(self, status, data):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json" if status == 200 else "text/plain")
+        content = "application/octet-stream" if self.path == "/v1/join" else "application/json"
+        self.send_header("Content-Type", content if status == 200 else "text/plain")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
     def do_POST(self):
+        if self.path in ("/v1/join", "/v1/leave") and self.server.join_job:
+            auth = self.headers.get_all("Authorization", [])
+            policy = self.headers.get_all("X-Mesh-Policy", [])
+            if (
+                len(auth) != 1
+                or len(policy) != 1
+                or "Transfer-Encoding" in self.headers
+                or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                or not re.fullmatch(r"Bearer [!-~]{1,16384}", auth[0])
+            ):
+                return self.reply(400, b"Expected a policy and bearer token")
+            try:
+                if self.path == "/v1/leave":
+                    self.server.release_job(policy[0], auth[0][7:])
+                    return self.reply(200, b"{}")
+                ticket = self.server.join_job(policy[0], auth[0][7:])
+            except ValueError as exc:
+                return self.reply(403, str(exc).encode()[:256])
+            except Exception:
+                return self.reply(503, b"Ticket unavailable")
+            return self.reply(200, ticket)
         if self.path != _PATH:
             return self.reply(404, b"Unknown endpoint")
         lengths = self.headers.get_all("Content-Length", [])
@@ -286,7 +308,7 @@ class _Server(ThreadingHTTPServer):
         pass
 
 
-def _server(home, bind, port, handler):
+def _server(home, bind, port, handler, join_job=None, release_job=None):
     root = home / "enrollment-tls"
     context = _context(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "cert.pem", root / "key.pem")
@@ -300,11 +322,13 @@ def _server(home, bind, port, handler):
     server.context = context
     server.slots = threading.BoundedSemaphore(128)
     server.enroll = handler
+    server.join_job = join_job
+    server.release_job = release_job
     return server
 
 
-def serve(home: Path, bind: str, handler):
+def serve(home: Path, bind: str, handler, join_job=None, release_job=None):
     url = endpoint(home)["url"]
-    with _server(home, bind, urlsplit(url).port or 443, handler) as server:
+    with _server(home, bind, urlsplit(url).port or 443, handler, join_job, release_job) as server:
         print(f"Enrollment listening on {bind}:{server.server_port} for {url}", flush=True)
         server.serve_forever()

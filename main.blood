@@ -240,6 +240,10 @@ pub fn main() -> u8 {
                 show_card(a[1])?
             } else if a.len() == 2 && a[0] == "identity" {
                 show_identity(a[1])?
+            } else if a.len() == 4 && (a[0] == "policy-segment" || a[0] == "policy-check") {
+                policy_segment(a[1], a[2], a[3], a[0] == "policy-segment")?
+            } else if a.len() == 3 && a[0] == "policy-drop" {
+                policy_drop(a[1], a[2])?
             } else if a.len() == 3 && a[0] == "policy-sign" {
                 policy_sign(a[1], a[2])?
             } else if a.len() == 3 && a[0] == "policy-verify" {

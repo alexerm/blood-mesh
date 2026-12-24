@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the standalone clients and ticket broker into an existing output directory.
+# Build the standalone clients and identity verifier into an existing output directory.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=$(cd "${1:?usage: helpers.sh OUTPUT_DIR}" && pwd)
@@ -14,7 +14,7 @@ pids=()
 for arch in arm64 amd64; do
   build_helper rootless linux "$arch" mesh-rootless . & pids+=("$!")
   build_helper scale linux "$arch" mesh-scale ./cmd/mesh-scale & pids+=("$!")
-  build_helper ci/broker linux "$arch" mesh-broker . & pids+=("$!")
+  build_helper ci/broker linux "$arch" mesh-verify-oidc ./cmd/mesh-verify-oidc & pids+=("$!")
 done
 build_helper rootless darwin arm64 mesh-rootless . & pids+=("$!")
 result=0

@@ -153,8 +153,8 @@ through any remote shell, such as `ssh user@host` or `docker exec -i CONTAINER s
 
 - [TCP fallback](fallback.md) carries the existing encrypted packets over raw TCP/443 when UDP is blocked.
 - [Rootless access](rootless.md) provides SOCKS5 and loopback TCP forwarding using a separate Go helper.
-- [GitHub Actions](ci/action/README.md) exchanges a job identity for a short-lived ticket from
-  the [OIDC broker](ci/broker/README.md). The broker needs the network's private admin directory.
+- [GitHub Actions](ci/action/README.md) uses a [signed CI policy](ci/broker/README.md)
+  on the same enrollment service as devices. Each job gets a short-lived ticket.
 - [Local proxy](rootless.md) connects individual apps through SOCKS5 on macOS and Linux.
 - [On-demand discovery](SCALE.md) is built into `mesh`. The IPv6 prototype in `scale/` uses a separate protocol.
   It supports signed lookups, shared segments and direct IPv6 tunnels. The Blood client handles
@@ -162,7 +162,8 @@ through any remote shell, such as `ssh user@host` or `docker exec -i CONTAINER s
 
 ## Open single ports only
 
-CI jobs that may use one database and nothing else, not even each other:
+For GitHub Actions, use `mesh enrollment ci` with `--allow db:5432`.
+For a manually distributed guest ticket, isolate the segment first.
 
     mesh isolate ADMIN_DIR ci on             # devices in ci do not reach each other
     mesh rule ADMIN_DIR ci db tcp/5432       # but may open this port on db

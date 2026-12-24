@@ -4,6 +4,64 @@ namespace mesh
 
 priv const POLICY_CONTEXT: [u8] = b"blood-mesh enrollment policy v1"
 
+/// Resolve each target to an approved device. Reject duplicate targets and overlapping ports.
+priv fn policy_rules(m: NetMap, from: u32, access: str) -> Vec<Rule> fails { Error } {
+    let rules: Vec<Rule> = []
+    for item in access.split(";") {
+        let pair = item.split(":")
+        if pair.len() != 2 || !valid_name(pair[0]) { fail .Usage }
+        let ip = 0u32
+        for i in 1..m.devices.len() {
+            if m.devices[i].name == pair[0] { ip = m.devices[i].ip }
+        }
+        if ip == 0 { fail .Usage }
+        for r in rules { if r.to.net == ip { fail .Usage } }
+        for r in parse_ports(pair[1], from, Range.of(ip, 32))? {
+            for other in rules {
+                if r.to == other.to && r.kind == other.kind && r.first <= other.last && other.first <= r.last { fail .Usage }
+            }
+            rules.push(r)
+        }
+    }
+    if rules.len() == 0 { fail .Usage }
+    rules
+}
+
+/// A new segment and its rules share one signed map update. Existing rules must match exactly.
+priv fn policy_segment(dir: str, segment: str, access: str, create: bool) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if !valid_name(segment) || segment == "all" { fail Error.Usage }
+    let m = admin_map(dir)?
+    let fresh = m.segment(segment).is_none()
+    if fresh && !create { fail Error.Usage }
+    let bit = parse_segments(mut m, segment)?
+    let from = m.segment(segment) ?? fail Error.Usage
+    let expected = policy_rules(m, from, access)?
+    if fresh {
+        m.isolated = m.isolated | bit
+        for r in expected { m.rules.push(r) }
+        m.version += 1
+        save_map(dir, m)?
+        return
+    }
+    if m.isolated & bit == 0 { fail Error.Auth }
+    for r in m.rules {
+        if r.from != from { continue }
+        if !expected.contains(r) { fail Error.Auth }
+        expected.retain(|e| e != r)
+    }
+    if expected.len() != 0 { fail Error.Auth }
+}
+
+/// Recovery can run again after a crash, even if a device now uses the old ticket name.
+priv fn policy_drop(dir: str, name: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let before = m.tickets.len()
+    m.tickets.retain(|t| t.name != name)
+    if m.tickets.len() == before { return }
+    m.version += 1
+    save_map(dir, m)?
+}
+
 priv fn policy_message(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let policy = load(path)?
     if policy.len() == 0 { fail Error.Usage }

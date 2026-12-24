@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import subprocess as sp
@@ -31,6 +32,69 @@ def options(parser):
     for arg in ("domain", "subject", "repository"):
         selector.add_argument("--" + arg)
     parser.add_argument("--ref")
+
+
+def ci_options(parser):
+    parser.add_argument("name")
+    parser.add_argument("--repository", required=True, metavar="OWNER/REPO")
+    parser.add_argument("--repository-id", required=True)
+    parser.add_argument("--owner-id", required=True)
+    parser.add_argument("--ref", required=True, help="exact Git ref, e.g. refs/heads/main")
+    parser.add_argument("--workflow", required=True, metavar="FILE.yml")
+    parser.add_argument("--audience", help="default blood-mesh:POLICY")
+    parser.add_argument("--allow", action="append", required=True, metavar="DEVICE:PORT")
+    parser.add_argument("--max-concurrent", type=int, default=20)
+    parser.add_argument("--lifetime", default="15m")
+    parser.add_argument("--idle", default="60s")
+    parser.add_argument("--expires", help="optional admission window, e.g. 30d")
+    parser.add_argument("--url", help="shared owner HTTPS enrollment origin")
+
+
+def job_policy(args):
+    name = label(args.name)
+    lifetime, idle = duration(args.lifetime), duration(args.idle)
+    if not 30 <= idle <= lifetime <= 3600 or not 1 <= args.max_concurrent <= 10000:
+        raise ValueError("use 30s <= idle <= lifetime <= 1h and 1-10000 concurrent tickets")
+    if not (
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository)
+        and all(re.fullmatch("[1-9][0-9]*", v) for v in (args.owner_id, args.repository_id))
+        and re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", args.workflow)
+        and args.ref.startswith("refs/")
+        and args.ref.isprintable()
+        and "@" not in args.ref
+    ):
+        raise ValueError("use OWNER/REPO, numeric IDs, an exact ref and a workflow filename")
+    targets = {}
+    for value in args.allow:
+        device, _, port = value.partition(":")
+        if (
+            not re.fullmatch(r"(tcp/|udp/)?[1-9][0-9]{0,4}", port)
+            or int(port.split("/")[-1]) > 65535
+        ):
+            raise ValueError("use --allow DEVICE:5432 or DEVICE:udp/53")
+        targets.setdefault(label(device), set()).add(port if "/" in port else "tcp/" + port)
+    access = ";".join(k + ":" + ",".join(sorted(v)) for k, v in sorted(targets.items()))
+    oidc = dict(
+        kind="ci",
+        issuer="https://token.actions.githubusercontent.com",
+        repository=args.repository,
+        repository_id=args.repository_id,
+        owner_id=args.owner_id,
+        ref=args.ref,
+        workflow_ref=f"{args.repository}/.github/workflows/{args.workflow}@{args.ref}",
+        audience=args.audience or "blood-mesh:" + name,
+    )
+    return dict(
+        name=name,
+        segment="ci-" + name,
+        kind="ci",
+        count=args.max_concurrent,
+        expires=int(time.time()) + duration(args.expires) if args.expires else None,
+        lifetime=lifetime,
+        idle=idle,
+        access=access,
+        oidc=oidc,
+    )
 
 
 def duration(value):
@@ -113,6 +177,10 @@ class Store:
                     event TEXT, policy TEXT, device TEXT, actor TEXT);
                 CREATE TABLE IF NOT EXISTS policies(name TEXT PRIMARY KEY COLLATE NOCASE,
                     closed INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, policy TEXT, claimed INTEGER,
+                    deadline INTEGER, state TEXT, release_hash TEXT UNIQUE);
+                CREATE INDEX IF NOT EXISTS jobs_policy ON jobs(policy);
+                CREATE TABLE IF NOT EXISTS replays(hash TEXT PRIMARY KEY, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, policy TEXT, slot INTEGER);
                 CREATE TABLE IF NOT EXISTS claims(policy TEXT, slot INTEGER, holder TEXT, card TEXT UNIQUE,
                     name TEXT UNIQUE COLLATE NOCASE, claimed INTEGER, deadline INTEGER,
@@ -146,6 +214,11 @@ class Store:
 
     def removed(self, name):
         with self.db() as db:
+            job = db.execute("SELECT policy FROM jobs WHERE name=?", (name,)).fetchone()
+            if job:
+                db.execute("DELETE FROM jobs WHERE name=?", (name,))
+                self.event(db, "job.revoked", job["policy"], name)
+                return
             row = db.execute("SELECT policy FROM claims WHERE name=?", (name,)).fetchone()
             db.execute("UPDATE claims SET state='revoked' WHERE name=?", (name,))
             self.event(db, "device.revoked", row["policy"] if row else None, name)
@@ -155,6 +228,33 @@ class Store:
             sp.run([self.core, *args], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15).returncode
             == 0
         )
+
+    def register(self, db, rule):
+        name = rule["name"]
+        path = self.root / (name + ".json")
+        if path.exists() or db.execute("SELECT 1 FROM policies WHERE name=?", (name,)).fetchone():
+            raise ValueError("choose a new policy name")
+        path.write_text(json.dumps(rule, sort_keys=True))
+        if not self.native("policy-sign", self.admin, path):
+            path.unlink()
+            raise ValueError("could not sign enrollment policy")
+        db.execute("INSERT INTO policies(name) VALUES(?)", (name,))
+        self.event(db, "policy.created", name)
+
+    def issue_ci(self, args):
+        rule = job_policy(args)
+        with locked(self.home), self.db() as db:
+            if db.execute("SELECT 1 FROM policies WHERE name=?", (rule["name"],)).fetchone():
+                raise ValueError("choose a new policy name")
+            if not self.native("policy-segment", self.admin, rule["segment"], rule["access"]):
+                raise ValueError("check target devices and choose an unused isolated CI segment")
+            rule.update(transport.endpoint(self.home, args.url))
+            self.register(db, rule)
+        print(f"broker-url: {rule['url'].removesuffix('/v1/enroll')}")
+        print(f"policy: {rule['name']}")
+        print(f"audience: {rule['oidc']['audience']}")
+        print(f"cert-sha256: {rule['pin']}")
+        print("Run mesh enrollment serve on the owner. The first job publishes the segment.")
 
     def issue(self, args):
         name = label(args.name or args.segment)
@@ -206,16 +306,11 @@ class Store:
                     sp.run(
                         ["uv", "run", self.core.parent / "invite.py", "--batch", batch], check=True
                     )
-                path.write_text(json.dumps(rule, sort_keys=True))
-                if not self.native("policy-sign", self.admin, path):
-                    path.unlink()
-                    raise ValueError("could not sign enrollment policy")
-                db.execute("INSERT INTO policies(name) VALUES(?)", (name,))
+                self.register(db, rule)
                 db.executemany(
                     "INSERT INTO tokens VALUES(?,?,?)",
                     [(h, name, i) for i, h in enumerate(hashes, 1)],
                 )
-                self.event(db, "policy.created", name)
                 batch.rename(out)
         print(
             f"{name}: up to {count} devices in {segment}, claim within {args.expires}, membership {args.membership}."
@@ -265,8 +360,25 @@ class Store:
                 info.update(
                     used=len(devices),
                     closed=bool(row["closed"]),
-                    expired=time.time() >= rule["expires"],
+                    expired=rule["expires"] is not None and time.time() >= rule["expires"],
+                    kind=rule.get("kind", "device"),
                 )
+                if info["kind"] == "ci":
+                    devices = [
+                        dict(d)
+                        for d in db.execute(
+                            "SELECT name,claimed,deadline,state FROM jobs WHERE policy=? ORDER BY claimed",
+                            (row["name"],),
+                        )
+                    ]
+                    info.update(
+                        used=len(devices),
+                        idle=rule["idle"],
+                        access=rule["access"],
+                        oidc=rule["oidc"],
+                        url=rule["url"],
+                        pin=rule["pin"],
+                    )
                 if details:
                     info["devices"] = devices
                 result.append(info)
@@ -296,9 +408,13 @@ class Store:
         if not row:
             raise denied
         rule = self.rule(row["name"])
-        if not rule["oidc"] or time.time() >= rule["expires"]:
+        if rule.get("kind") == "ci" or not rule["oidc"] or time.time() >= rule["expires"]:
             raise denied
-        request = dict(rule["oidc"], token=body["identity"])
+        subject = self.verify(rule, body["identity"])["subject"]
+        return rule, None, digest(rule["oidc"]["issuer"] + "\0" + subject)
+
+    def verify(self, rule, token):
+        request = dict(rule["oidc"], token=token)
         proc = sp.run(
             [self.core.parent / "mesh-verify-oidc"],
             input=json.dumps(request).encode(),
@@ -306,9 +422,128 @@ class Store:
             timeout=15,
         )
         if proc.returncode:
-            raise denied
-        subject = json.loads(proc.stdout)["subject"]
-        return rule, None, digest(rule["oidc"]["issuer"] + "\0" + subject)
+            raise ValueError("Identity rejected")
+        return json.loads(proc.stdout)
+
+    def join(self, policy, token):
+        actor = "client"
+        known = None
+        try:
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT name FROM policies WHERE name=? AND closed=0", (label(policy),)
+                ).fetchone()
+            if not row:
+                raise ValueError("Unknown or closed policy")
+            rule = self.rule(row["name"])
+            if rule.get("kind") != "ci" or (rule["expires"] and rule["expires"] <= time.time()):
+                raise ValueError("Expected an open CI policy")
+            known = rule["name"]
+            identity = self.verify(rule, token)
+            issuer = rule["oidc"]["issuer"] + "\0"
+            actor = "oidc:" + digest(issuer + identity["subject"])
+            replay = digest(issuer + identity["jti"])
+            with locked(self.home), self.db() as db:
+                self.clean_jobs(db)
+                now = time.time()
+                if (
+                    now >= identity["expires"]
+                    or (rule["expires"] and now >= rule["expires"])
+                    or not db.execute(
+                        "SELECT 1 FROM policies WHERE name=? AND closed=0", (known,)
+                    ).fetchone()
+                ):
+                    raise ValueError("Policy closed or identity expired")
+                if (
+                    db.execute("SELECT count(*) FROM jobs WHERE policy=?", (known,)).fetchone()[0]
+                    >= rule["count"]
+                ):
+                    raise ValueError("Concurrent ticket limit reached")
+                if not self.native("policy-check", self.admin, rule["segment"], rule["access"]):
+                    raise ValueError("CI segment or access rules changed")
+                if time.time() >= identity["expires"]:
+                    raise ValueError("Identity expired")
+                name = "ci" + secrets.token_hex(12)
+                if not db.execute(
+                    "INSERT OR IGNORE INTO replays VALUES(?,?)", (replay, identity["expires"])
+                ).rowcount:
+                    raise ValueError("Identity already used")
+                db.execute(
+                    "INSERT INTO jobs VALUES(?,?,?,NULL,'reserved',NULL)", (name, known, int(now))
+                )
+                self.event(db, "job.reserved", known, name, actor)
+                db.commit()
+                path = self.admin / (name + ".ticket")
+                try:
+                    if not self.native(
+                        "ticket",
+                        self.admin,
+                        name,
+                        f"{rule['lifetime']}s",
+                        f"{rule['idle']}s",
+                        rule["segment"],
+                    ):
+                        raise RuntimeError("Could not issue ticket")
+                    ticket = path.read_bytes()
+                    if len(ticket) != 148:
+                        raise RuntimeError("Invalid ticket")
+                    deadline = int.from_bytes(ticket[140:], "little") / 1e9
+                    self.publish()
+                    if time.time() >= deadline:
+                        raise RuntimeError("Ticket expired during publication")
+                except Exception:
+                    self.event(db, "job.failed", known, name, actor)
+                    db.commit()
+                    raise
+                finally:
+                    path.unlink(missing_ok=True)
+                release_hash = digest(hashlib.sha256(ticket).hexdigest())
+                db.execute(
+                    "UPDATE jobs SET state='issued',deadline=?,release_hash=? WHERE name=?",
+                    (deadline, release_hash, name),
+                )
+                self.event(db, "job.issued", known, name, actor)
+                return ticket
+        except ValueError:
+            with self.db() as db:
+                self.event(db, "job.denied", known, actor=actor)
+            raise
+
+    def release(self, policy, secret):
+        with locked(self.home), self.db() as db:
+            row = db.execute(
+                "SELECT name FROM jobs WHERE policy=? AND release_hash=?", (policy, digest(secret))
+            ).fetchone()
+            if not row:
+                raise ValueError("Unknown job")
+            db.execute("UPDATE jobs SET state='releasing' WHERE name=?", (row["name"],))
+            db.commit()
+            self.clean_jobs(db)
+
+    def clean_jobs(self, db):
+        now = time.time()
+        rows = db.execute(
+            "SELECT * FROM jobs WHERE state!='issued' OR deadline<=?", (now,)
+        ).fetchall()
+        db.execute("DELETE FROM replays WHERE expires<=?", (now,))
+        db.commit()
+        if not rows:
+            return
+        for row in rows:
+            name = row["name"]
+            (self.admin / (name + ".ticket")).unlink(missing_ok=True)
+            if not self.native("policy-drop", self.admin, name):
+                raise RuntimeError("Could not revoke ticket")
+        self.publish()
+        for row in rows:
+            event = {
+                "issued": "job.expired",
+                "releasing": "job.released",
+                "reserved": "job.recovered",
+            }[row["state"]]
+            self.event(db, event, row["policy"], row["name"], "service")
+            db.execute("DELETE FROM jobs WHERE name=?", (row["name"],))
+        db.commit()
 
     def claim(self, body):
         try:
@@ -392,6 +627,7 @@ class Store:
 
     def sweep(self):
         with locked(self.home), self.db() as db:
+            self.clean_jobs(db)
             rows = db.execute(
                 """SELECT * FROM claims WHERE
                 (deadline<=? AND state IN ('approved','reserved')) OR state='removing'""",
@@ -423,4 +659,4 @@ class Store:
                 time.sleep(2)
 
         threading.Thread(target=cleanup, daemon=True).start()
-        transport.serve(self.home, bind, self.claim)
+        transport.serve(self.home, bind, self.claim, self.join, self.release)
