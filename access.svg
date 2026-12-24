@@ -1,57 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="354" viewBox="0 0 1000 354" role="img" aria-labelledby="title">
   <title id="title">Access to a private server during a sandbox session and after the 15-minute ticket expires</title>
-  <rect width="1000" height="354" rx="20" fill="#10131c"/>
-  <g font-family="Helvetica Neue,Arial,sans-serif" fill="#f3f5fa" font-size="26">
-    <g fill="#bec5d8" font-size="21" font-weight="600">
-      <text x="34" y="46">Private server</text>
+  <rect width="1000" height="354" fill="#131523"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" fill="#ffe5bf" font-size="26">
+    <g fill="#ffdfb3" font-size="24" font-weight="600">
+      <text x="52" y="46">Private server</text>
       <text x="449" y="46">First 15 minutes</text>
       <text x="747" y="46">After 15 minutes</text>
     </g>
-    <path d="M32 68H968 M32 162H968 M32 255H968" stroke="#313543"/>
+    <path d="M32 68H968 M32 162H968 M32 255H968" stroke="#565264"/>
+    <path fill="#ff4029" d="M0 0h28L10 68H0zm36 0h9L27 68h-9zM1000 354h-28l18-68h10zm-36 0h-9l18-68h9z"/>
     <path d="M692 68V335" stroke="#697087" stroke-width="2" stroke-dasharray="5 6"/>
-    <g fill="none" stroke="#bec5d8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <g fill="none" stroke="#ffdfb3" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
       <rect x="36" y="101" width="30" height="21" rx="2"/><path d="M32 128h38"/>
       <path d="M36 199l10 9-10 9m18 0h12 M36 292l10 9-10 9m18 0h12"/>
     </g>
     <g transform="translate(0 115)">
-      <text x="90" y="-3" font-weight="600" font-size="24">Your laptop</text>
-      <text x="90" y="26" fill="#b0b9ce" font-size="22">Postgres · database</text>
-      <g transform="translate(455 0)" fill="#62e3bc">
+      <text x="90" y="-3" font-weight="600" font-size="27">Your laptop</text>
+      <text x="90" y="26" fill="#c3c4cf" font-size="24">Postgres · database</text>
+      <g transform="translate(455 0)" fill="#ffe5bf">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#62e3bc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#ffe5bf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Allowed</text>
       </g>
-      <g transform="translate(756 0)" fill="#62e3bc">
+      <g transform="translate(756 0)" fill="#ffe5bf">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#62e3bc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#ffe5bf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Allowed</text>
       </g>
     </g>
     <g transform="translate(0 208)">
-      <text x="90" y="-3" font-weight="600" font-size="24">AI agent’s sandbox</text>
-      <text x="90" y="26" fill="#b0b9ce" font-size="22">Postgres · database</text>
-      <g transform="translate(455 0)" fill="#62e3bc">
+      <text x="90" y="-3" font-weight="600" font-size="27">AI agent’s sandbox</text>
+      <text x="90" y="26" fill="#c3c4cf" font-size="24">Postgres · database</text>
+      <g transform="translate(455 0)" fill="#ffe5bf">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#62e3bc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-7 0l5 5 10-11" fill="none" stroke="currentColor" color="#ffe5bf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Allowed</text>
       </g>
-      <g transform="translate(756 0)" fill="#ff7688">
+      <g transform="translate(756 0)" fill="#ff6550">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff7688" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff6550" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Expired</text>
       </g>
     </g>
     <g transform="translate(0 301)">
-      <text x="90" y="-3" font-weight="600" font-size="24">AI agent’s sandbox</text>
-      <text x="90" y="26" fill="#b0b9ce" font-size="22">SSH · remote login</text>
-      <g transform="translate(455 0)" fill="#ff7688">
+      <text x="90" y="-3" font-weight="600" font-size="27">AI agent’s sandbox</text>
+      <text x="90" y="26" fill="#c3c4cf" font-size="24">SSH · remote login</text>
+      <g transform="translate(455 0)" fill="#ff6550">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff7688" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff6550" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Blocked</text>
       </g>
-      <g transform="translate(756 0)" fill="#ff7688">
+      <g transform="translate(756 0)" fill="#ff6550">
         <circle r="16" fill-opacity=".12"/>
-        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff7688" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M-6 -6l12 12m0-12-12 12" fill="none" stroke="currentColor" color="#ff6550" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
         <text x="30" y="9">Blocked</text>
       </g>
     </g>

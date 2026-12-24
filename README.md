@@ -1,4 +1,4 @@
-![Blood Mesh · Self-hosted private networking](blood-mesh.svg)
+![Blood Mesh · A courier in a red scarf overlooks a network of towers above the clouds.](art/cover.webp)
 
 ## Private networking for humans, machines and AI agents
 
@@ -103,6 +103,8 @@ mesh enrollment ci backend-tests \
 </details>
 
 ## Try a local network
+
+![A scout drone connects, takes flight and loses its link as the ticket expires.](art/strip.webp)
 
 **Watch a ticket expire with the coordinator paused.** The Docker demo uses
 a 25-second ticket so you can see the cutoff. It also starts four jobs at
@@ -247,6 +249,8 @@ retries pending removals. [Verify that access has ended](SECURITY.md#revocation)
 before treating a removal as complete.
 
 ## How it works
+
+![A courier with a laptop watches red cables span two mountaintop relay stations.](art/relay.webp)
 
 Peers connect directly whenever their networks allow it. Otherwise your
 coordinator relays the encrypted traffic. You can run the whole network
