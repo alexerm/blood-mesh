@@ -4,7 +4,7 @@ Create a [CI policy](../broker/README.md) on the owner and copy the four printed
 inputs into the job. The post step releases the ticket through `/v1/leave`.
 If the runner stops before cleanup, the ticket remains reserved until expiry.
 
-The job requests a GitHub OIDC token and sends it to `POST /v1/join` with the signed policy name in `X-Mesh-Policy`. The [enrollment service](../../ENROLLMENT.md) verifies the token and authorizes the workflow before returning a short-lived ticket. The job joins the mesh and checks a TCP port.
+The job requests a GitHub OIDC token and sends it to `POST /v1/join` with the signed policy name in `X-Mesh-Policy`. The [enrollment service](../../docs/ENROLLMENT.md) verifies the token and authorizes the workflow before returning a short-lived ticket. The job joins the mesh and checks a TCP port.
 
 Set `broker-url` to the enrollment HTTPS origin, omitting the path. Set `cert-sha256` to the 64 hexadecimal digits from the owner for a self-signed service. The action verifies the leaf certificate digest, hostname and validity over TLS 1.3 before sending the token. Update the pin when the certificate rotates. Omitting the pin uses the runner's trusted certificate authorities. Redirects are rejected. The separate `server` input identifies the mesh coordinator. For the legacy standalone broker, omit `policy` and use the broker's own URL and audience.
 

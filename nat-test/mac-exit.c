@@ -9,7 +9,7 @@ static pid_t fake_waitpid(pid_t, int *, int);
 #define sysctl fake_sysctl
 #define posix_spawn fake_spawn
 #define waitpid fake_waitpid
-#include "../system.c"
+#include "../src/native/system.c"
 #undef sysctl
 #undef posix_spawn
 #undef waitpid

@@ -6,7 +6,7 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd); out=$(cd "$1" && pwd); arch=${2:-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')}
 case $arch in arm64) cpu=aarch64;; amd64) cpu=x86_64;; *) echo "expected arm64 or amd64"; exit 2;; esac
 docker build -q --build-arg "ARCH=$arch" -t "blood-mesh-release:$arch" "$src/release" >/dev/null
-(cd "$src" && COPYFILE_DISABLE=1 tar cf - --no-xattrs *.blood *.c *.h) | docker run --rm -i -e "cpu=$cpu" -v "$out":/out "blood-mesh-release:$arch" bash -ec '
+(cd "$src" && COPYFILE_DISABLE=1 tar cf - --no-xattrs package.blood src/*.blood src/native/*.c src/native/*.h) | docker run --rm -i -e "cpu=$cpu" -v "$out":/out "blood-mesh-release:$arch" bash -ec '
   mkdir /build; cd /build; tar xf -; chown -R 1000:1000 .; export HOME=/build
   setpriv --reuid 1000 --regid 1000 --clear-groups blood build --release --target "$cpu-unknown-linux-musl" -o mesh
   ! objdump -p mesh | grep NEEDED || { echo "mesh is not static"; exit 1; }

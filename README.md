@@ -98,13 +98,13 @@ GitHub signs the job's identity. Mesh checks the **repository, workflow and
 branch** before issuing a short-lived ticket. The only credential your
 workflow needs to join is the token GitHub creates for that run.
 
-![A laptop keeps access to staging Postgres. A GitHub Actions runner gets 15 minutes of database access and no SSH access.](access.svg)
+![A laptop keeps access to staging Postgres. A GitHub Actions runner gets 15 minutes of database access and no SSH access.](art/access.svg)
 
 The [GitHub Action](ci/action/README.md) releases the ticket when the job
 finishes. If the runner crashes, peers enforce the deadline themselves,
 even when the coordinator is offline.
 
-**Spend less of each run setting up the network.** [Build Mesh once](OPERATIONS.md#linux-containers-and-ci-jobs).
+**Spend less of each run setting up the network.** [Build Mesh once](docs/OPERATIONS.md#linux-containers-and-ci-jobs).
 Each fresh Linux runner fetches a single binary from your artifact store,
 **5.3 MB on ARM64** or **5.8 MB on x86-64**. Put it in the runner image
 to skip the download entirely.
@@ -144,18 +144,18 @@ mesh enrollment ci backend-tests \
 
 Let everyone try the new checkout on staging. Give the on-call engineer
 access to the production dashboard from a laptop or phone. With
-[port rules](OPERATIONS.md#open-single-ports-only), you can share a dashboard
+[port rules](docs/OPERATIONS.md#open-single-ports-only), you can share a dashboard
 while keeping SSH and the database private.
 
 ![Everyone can open staging. Only the on-call engineer can open the production dashboard.](art/permissions.svg)
 
-On a laptop, point just your browser at the [Mesh proxy](rootless.md).
+On a laptop, point just your browser at the [Mesh proxy](docs/rootless.md).
 Your other apps keep using their usual connection.
 
 ## Take your home or office IP with you
 
 A service only accepts connections from your office IP. You're on hotel Wi-Fi.
-Pick the office Linux machine as your [exit gateway](OPERATIONS.md#send-internet-traffic-through-a-device)
+Pick the office Linux machine as your [exit gateway](docs/OPERATIONS.md#send-internet-traffic-through-a-device)
 and your public IPv4 traffic leaves from the office. Switch to your home
 gateway when you want to browse from home.
 
@@ -167,7 +167,7 @@ On [Linux or macOS](#join-a-network), use `mesh exit DIR NAME` with the full tun
 ## Connect two networks, even when their addresses overlap
 
 Your lab and office both use `10.77.0.0/16`. Keep both address ranges and
-both sets of admins. [Set up aliases on a Linux gateway](OPERATIONS.md#bridge-two-networks)
+both sets of admins. [Set up aliases on a Linux gateway](docs/OPERATIONS.md#bridge-two-networks)
 and have both owners approve the routes. Now you can reach `db.work.mesh`
 from the lab, even if a lab machine has the same IP.
 
@@ -286,7 +286,7 @@ Once approved, the laptop stays enrolled until you remove it.
 
 For a second device, keep the service running and use another terminal.
 Devices in the same open segment can reach every port on each other.
-Use [port rules](OPERATIONS.md#open-single-ports-only) for narrower access.
+Use [port rules](docs/OPERATIONS.md#open-single-ports-only) for narrower access.
 
 ```sh
 mesh invite phone --qr --expires 5m --segment office
@@ -294,7 +294,7 @@ mesh invite phone --qr --expires 5m --segment office
 
 QR generation requires [uv](https://docs.astral.sh/uv/). For a larger rollout,
 use `mesh invite office --count 100 --expires 24h --segment office` and
-[distribute one file per device](ENROLLMENT.md#managed-devices).
+[distribute one file per device](docs/ENROLLMENT.md#managed-devices).
 
 ### 3. Manage access
 
@@ -332,12 +332,12 @@ covers the owner key, invitation handling and relay trust.
 ## Limits
 
 - The coordinator needs a reachable IPv4 endpoint. It runs outside the mesh.
-- The Blood client carries IPv4. [TCP fallback](fallback.md) is available on restrictive networks.
+- The Blood client carries IPv4. [TCP fallback](docs/fallback.md) is available on restrictive networks.
 - Gateways and exits run on Linux and require permanent membership. Local DNS can still use the LAN with an exit enabled.
-- [SSO](ENROLLMENT.md#sso-and-workload-identity) checks identity at enrollment. Remove existing devices separately when someone leaves.
+- [SSO](docs/ENROLLMENT.md#sso-and-workload-identity) checks identity at enrollment. Remove existing devices separately when someone leaves.
 
 ## Go deeper
 
-[Operator guide](OPERATIONS.md) · [Offline approval and guests](OPERATIONS.md#manual-approval-and-guest-access) ·
-[Enrollment policies](ENROLLMENT.md) · [On-demand discovery](SCALE.md) ·
-[Experiments](OPERATIONS.md#experiments) · [Contributing](CONTRIBUTING.md)
+[Operator guide](docs/OPERATIONS.md) · [Offline approval and guests](docs/OPERATIONS.md#manual-approval-and-guest-access) ·
+[Enrollment policies](docs/ENROLLMENT.md) · [On-demand discovery](docs/SCALE.md) ·
+[Experiments](docs/OPERATIONS.md#experiments) · [Contributing](CONTRIBUTING.md)

@@ -70,7 +70,7 @@ token invitations and manual approval. Interactive SSO runs in the CLI.
 
 ## Disposable GitHub Actions jobs
 
-Use [CI policies](ci/broker/README.md) for repeated runs of a workflow.
+Use [CI policies](../ci/broker/README.md) for repeated runs of a workflow.
 `mesh enrollment ci` sets the allowed workflow, destinations, ticket lifetime
 and concurrent ticket limit. The same owner service signs device and CI
 policies. Both appear in status and audit. The Action releases its ticket on

@@ -1,5 +1,6 @@
 /// `mesh`: a private network over WireGuard with post-quantum keys. Protocol code is Blood; primitives come from OpenSSL.
 Package {
+    src: "src"
     name: "mesh"
     version: "0.1.0"
     entry: "mesh.main"
@@ -7,13 +8,13 @@ Package {
     ffi: Ffi {
         symbols: ["bm_*"]
         macos: Link {
-            c_sources: ["crypto_shim.c", "tun_shim.c", "io_mac.c", "system.c", "control.c", "fallback.c"]
+            c_sources: ["src/native/crypto_shim.c", "src/native/tun_shim.c", "src/native/io_mac.c", "src/native/system.c", "src/native/control.c", "src/native/fallback.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include"]
             libs: ["crypto"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
         linux: Link {
-            c_sources: ["crypto_shim.c", "tun_shim.c", "tun_linux.c", "udp_linux.c", "system.c", "control.c", "fallback.c"]
+            c_sources: ["src/native/crypto_shim.c", "src/native/tun_shim.c", "src/native/tun_linux.c", "src/native/udp_linux.c", "src/native/system.c", "src/native/control.c", "src/native/fallback.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
             libs: ["crypto"]
         }

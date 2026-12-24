@@ -29,7 +29,7 @@ Reconcile from the latest trusted signed state before making further changes.
 
 - The admin signing key controls membership, segments and routes. Keep it
   on a protected admin device with an offline backup. Running the optional
-  [enrollment service](ENROLLMENT.md) for devices or jobs gives its host
+  [enrollment service](docs/ENROLLMENT.md) for devices or jobs gives its host
   access to that authority. Limit enrollment connections to trusted networks.
   The service signs a new map for each approval. Scheduled membership removal
   needs an online owner and a successful publication.
@@ -48,4 +48,4 @@ Reconcile from the latest trusted signed state before making further changes.
   dedicated account or isolated environment on shared hosts.
 - An exit handles public IPv4 traffic. Local DNS can still use the LAN.
   Test routing and recovery on disposable machines before changing a default
-  route. See the [limits](README.md#limits) and [proxy scope](rootless.md).
+  route. See the [limits](README.md#limits) and [proxy scope](docs/rootless.md).

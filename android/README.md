@@ -83,7 +83,7 @@ Saving a routing change reconnects the tunnel. A manual disconnect preserves
 the identity and cancels automatic reconnect until the next connection.
 
 - **Automatic** uses the coordinator's UDP port with raw TCP on 443 as backup.
-  Start [the fallback listener](../fallback.md) on the coordinator for this
+  Start [the fallback listener](../docs/fallback.md) on the coordinator for this
   to work. A network that requires HTTPS may reject the TCP connection.
   UDP and TCP settings constrain the coordinator path. Direct peer links
   can still use UDP.

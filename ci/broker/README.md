@@ -1,6 +1,6 @@
 # CI enrollment policies
 
-The owner runs one [enrollment service](../../ENROLLMENT.md) for both devices and
+The owner runs one [enrollment service](../../docs/ENROLLMENT.md) for both devices and
 GitHub Actions. A signed CI policy authorizes repeat jobs from one workflow.
 Each exchange requires a fresh GitHub OIDC token. The runner needs access to
 the HTTPS service and the UDP coordinator.

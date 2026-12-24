@@ -6,7 +6,7 @@ set -euo pipefail
 if [ -z "${INSIDE:-}" ]; then
   dir=$(cd "$(dirname "$0")" && pwd)
   exec docker run --rm --label bmt-service --network none -e INSIDE=1 -v "$(realpath "$1")":/mesh:ro \
-    -v "$dir/service.sh":/service.sh:ro -v "$(dirname "$dir")/control.c":/control.c:ro blood-mesh-build bash /service.sh
+    -v "$dir/service.sh":/service.sh:ro -v "$(dirname "$dir")/src/native/control.c":/control.c:ro blood-mesh-build bash /service.sh
 fi
 failed=0
 check() { if [ "$1" = 0 ]; then echo "ok    service: $2"; else echo "FAIL  service: $2"; failed=1; fi; }

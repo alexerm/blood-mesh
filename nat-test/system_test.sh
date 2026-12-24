@@ -7,7 +7,7 @@ if [ -z "${INSIDE:-}" ]; then
   logs=$(mktemp -d)
   for part in "$@"; do
     # systempaths=unconfined makes /proc/sys writable; the settings belong to the container's network.
-    { COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$src" system.c system.h -C "$here" nat-test/system_test.sh | docker run --rm -i --name "bmr-system-$part-$$" --label bmt-system --network none \
+    { COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$src/src/native" system.c system.h -C "$here" nat-test/system_test.sh | docker run --rm -i --name "bmr-system-$part-$$" --label bmt-system --network none \
       --cap-add NET_ADMIN --security-opt systempaths=unconfined --device /dev/net/tun -e INSIDE="$part" -e SANITIZE="${SANITIZE:-}" blood-mesh-build \
       bash -c 'mkdir /t; cd /t; tar xf -; exec bash nat-test/system_test.sh < /dev/null' > "$logs/$part" 2>&1; echo $? > "$logs/$part.code"; } &
   done

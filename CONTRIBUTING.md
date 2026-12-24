@@ -5,6 +5,14 @@ fresh directory for each test network. Network tests manipulate routes and
 interfaces in containers. Run them on a disposable Docker host. Run native
 unit tests as an ordinary user.
 
+## Repository layout
+
+- [src](src/) contains the Blood engine and its tests. [src/native](src/native/) holds the C code that connects it to the OS and OpenSSL.
+- [cli](cli/), [android](android/) and [rootless](rootless/) contain the command-line client, Android app and local proxy.
+- [setup](setup/) installs the coordinator. [release](release/) builds the Linux binaries.
+- [ci](ci/) contains the GitHub Action and identity broker. [nat-test](nat-test/) runs network integration tests.
+- [docs](docs/) contains operator guides. [art](art/) contains the README illustrations.
+
 ## Local checks
 
 With Blood 0.0.19, a C compiler and OpenSSL 3.5 or later installed, run
@@ -32,7 +40,7 @@ security issues.
 
 ## Enrollment and installation
 
-The engine at the repository root, CLI in `cli/`, coordinator installer
+The engine in `src/`, CLI in `cli/`, coordinator installer
 in `setup/` and Android app in `android/` share the device card and profile
 format. Keep changes to that contract and its cross-client tests together.
 

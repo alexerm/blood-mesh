@@ -33,7 +33,7 @@ android {
 
 tasks.register('buildEngine', Exec) {
     workingDir '..'
-    inputs.files(fileTree('..') { include '*.blood', '*.c', '*.h', 'release/build.sh', 'release/Dockerfile' })
+    inputs.files(fileTree('..') { include 'package.blood', 'src/*.blood', 'src/native/*.c', 'src/native/*.h', 'release/build.sh', 'release/Dockerfile' })
     outputs.file('build/native/arm64-v8a/libmesh.so')
     commandLine 'bash', '-ec', 'mkdir -p android/build/engine android/build/native/arm64-v8a; release/build.sh android/build/engine arm64; cp android/build/engine/mesh-linux-arm64 android/build/native/arm64-v8a/libmesh.so'
 }

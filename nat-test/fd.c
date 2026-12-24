@@ -4,7 +4,7 @@
 #include <sys/socket.h>
 #include <stdio.h>
 #include <unistd.h>
-#include "../io.h"
+#include "../src/native/io.h"
 int bm_packet_fd(const uint8_t *, size_t);
 int main(void) {
   int s[2];

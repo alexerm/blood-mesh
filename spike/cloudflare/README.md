@@ -37,7 +37,7 @@ The native `up-static` command accepts a loopback adapter and a connected
 packet socket. It starts peer handshakes using the signed roster. It excludes
 ticket memberships, gateway routes and compact maps. The Durable Object
 associates the source address with the accepted socket. The shared
-[Blood relay code](../../relay_core.blood) checks the frame, extracts the
+[Blood relay code](../../src/relay_core.blood) checks the frame, extracts the
 destination and replaces it with the authenticated source. JavaScript sends
 the resulting bytes to the socket tagged with the destination address.
 Each relayed packet crosses the object once. Peers authenticate and decrypt

@@ -48,7 +48,7 @@ Use a release Mac executable and the Linux executable from that build.
 
 ### Go prototype results, 23 December 2026
 
-The [stage 1 implementation](scale/USAGE.md) runs as `mesh-scale`, a separate Go program.
+The [stage 1 implementation](../scale/USAGE.md) runs as `mesh-scale`, a separate Go program.
 Its protocol and keys differ from those of the Blood executable. It uses signed membership
 proofs, hashed lookups by name and IPv6, direct tunnels on first use and a two-minute idle timeout.
 Each side checks the peer's key, proof and shared segment. The directory uses Ed25519 plus

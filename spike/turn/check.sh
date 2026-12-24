@@ -4,10 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-cp ../../*.blood ../../*.c ../../*.h "$tmp/"
+mkdir -p "$tmp/src/native"
+cp ../../package.blood "$tmp/"
+cp ../../src/*.blood "$tmp/src/"
+cp ../../src/native/*.[ch] "$tmp/src/native/"
 (
   cd "$tmp"
-  patch -s node.blood <<'PATCH'
+  patch -s src/node.blood <<'PATCH'
 --- node.blood
 +++ node.blood
 @@ -131,1 +131,1 @@

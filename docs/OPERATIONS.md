@@ -1,10 +1,10 @@
 # Blood Mesh operator guide
 
-[Quick start](README.md) · [Device enrollment](ENROLLMENT.md) · [Security model](SECURITY.md)
+[Quick start](../README.md) · [Device enrollment](ENROLLMENT.md) · [Security model](../SECURITY.md)
 
 ## Manual approval and guest access
 
-**Offline approval.** In [Android](android/README.md) choose **Permanent
+**Offline approval.** In [Android](../android/README.md) choose **Permanent
 access → Save device card**. On a Mac or Linux client install with
 `cli/install.sh` and run `mesh request phone.card`. Send the public card
 to the owner. On the owner's machine, outside the checkout, run
@@ -28,7 +28,7 @@ Grant a service with a rule or select an existing group with `--segment NAME`.
 **Revoke.** Run `mesh remove phone` or `mesh remove visitor` on the owner.
 If publishing fails, retry `mesh setup publish`. The owner service also
 retries pending removals. A coordinator using an older signed map continues
-to enforce its previous permissions. Check [revocation status](SECURITY.md#revocation)
+to enforce its previous permissions. Check [revocation status](../SECURITY.md#revocation)
 before treating access as closed.
 
 ## Manual network setup
@@ -75,7 +75,7 @@ through any remote shell, such as `ssh user@host` or `docker exec -i CONTAINER s
 
 - [TCP fallback](fallback.md) carries the existing encrypted packets over raw TCP/443 when UDP is blocked.
 - [Rootless access](rootless.md) provides SOCKS5 and loopback TCP forwarding using a separate Go helper.
-- [GitHub Actions](ci/action/README.md) uses a [signed CI policy](ci/broker/README.md)
+- [GitHub Actions](../ci/action/README.md) uses a [signed CI policy](../ci/broker/README.md)
   on the same enrollment service as devices. Each job gets a short-lived ticket.
 - [On-demand discovery](SCALE.md) is built into `mesh`. The IPv6 prototype in `scale/` uses a separate protocol.
   It supports signed lookups, shared segments and direct IPv6 tunnels. The Blood client handles
@@ -152,7 +152,7 @@ of the machine, traffic is open until `mesh` has started.
 
 ## Experiments
 
-[TURN fallback](spike/turn/README.md) and [Cloudflare relay](spike/cloudflare/README.md)
+[TURN fallback](../spike/turn/README.md) and [Cloudflare relay](../spike/cloudflare/README.md)
 are local experiments. The standard installation uses the self-hosted coordinator
 for relayed traffic. Plan for a reachable coordinator.
 

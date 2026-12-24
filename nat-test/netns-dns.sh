@@ -2,7 +2,7 @@
 # A private network namespace may still share the system bus with PID 1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - system.c system.h |
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C src/native system.c system.h |
   docker run --rm -i --privileged --network none blood-mesh-build bash -ec '
     mkdir /check; cd /check; tar xf -
     cat > check.c <<CODE
