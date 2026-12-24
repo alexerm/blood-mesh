@@ -59,6 +59,40 @@ class PolicyTest(unittest.TestCase):
             for p in sorted(self.args.output.glob("*.enroll"))
         ]
 
+    def test_removal_retry(self):
+        for kind in ("device", "job"):
+            if kind == "device":
+                first, _ = self.issue()
+                self.store.claim(dict(token=first["token"], card=self.card("one")))
+                name = "office-001"
+            else:
+                self.jobs()
+                with patch.object(self.store, "verify", side_effect=self.verify_job):
+                    self.store.join("build", "first")
+                name = self.store.status(True)[0]["devices"][0]["name"]
+            with patch.object(self.store, "publish", side_effect=RuntimeError):
+                with self.assertRaises(RuntimeError):
+                    self.store.remove(name)
+            self.assertNotIn(name, self.core("list", self.admin))
+            self.assertEqual(self.store.history(1)[0]["event"], "removal.pending")
+            self.core("add", self.admin, name, self.card("replacement-" + kind), "main")
+            transfers = []
+            self.store = policies.Store(self.home, CORE, lambda: transfers.append(name))
+            self.store.sweep()
+            self.store.sweep()
+            self.assertEqual(transfers, [name])
+            self.assertIn(name, self.core("list", self.admin))
+            self.assertEqual(self.store.history(1)[0]["event"], kind + ".revoked")
+
+    def test_removal_before_signing(self):
+        self.core("add", self.admin, "phone", self.card("manual"), "main")
+        with patch.object(self.store, "native", return_value=False):
+            with self.assertRaises(RuntimeError):
+                self.store.remove("phone")
+        self.assertIn("phone", self.core("list", self.admin))
+        policies.Store(self.home, CORE, lambda: None).sweep()
+        self.assertNotIn("phone", self.core("list", self.admin))
+
     def test_interruption_and_replay(self):
         first, second = self.issue()
         body = dict(token=first["token"], card=self.card("one"))

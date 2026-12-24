@@ -192,6 +192,26 @@ print(json.dumps(dict(subject="same", jti=r["token"], expires=int(time.time())+3
         )
         self.assertIn("job.revoked", self.cli(self.owner, "audit", "--json"))
 
+    def test_failed_publication_recovers_on_explicit_retry(self):
+        import fcntl
+
+        udp = available_port(socket.SOCK_DGRAM)
+        self.start((self.owner / "endpoint").exists, "setup", "--foreground", "--port", str(udp))
+        admin, server = self.owner / "admin", self.owner / "server"
+        self.cli(self.owner, "ticket", admin, "visitor", "1h", "5m", "main")
+        self.cli(self.owner, "setup", "publish")
+        with (self.owner / ".setup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.cli(self.owner, "remove", "visitor", reject=True)
+        self.assertIn("ticket visitor", self.cli(self.owner, "list", server))
+        self.assertNotIn("ticket visitor", self.cli(self.owner, "list", admin))
+        def latest():
+            return json.loads(self.cli(self.owner, "audit", "--json", "--limit", "1"))
+        self.assertEqual(latest()["event"], "removal.pending")
+        self.cli(self.owner, "setup", "publish")
+        self.assertEqual((admin / "network.map").read_bytes(), (server / "network.map").read_bytes())
+        self.assertEqual(latest()["event"], "device.revoked")
+
     def test_one_policy_for_a_hundred_devices(self):
         udp = available_port(socket.SOCK_DGRAM)
         tcp = available_port(socket.SOCK_STREAM)

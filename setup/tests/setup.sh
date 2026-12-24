@@ -29,6 +29,7 @@ cmp "$MESH_HOME/admin/admin.pub" "$MESH_HOME/server/admin.pub"
 test ! -e "$MESH_HOME/server/admin.key"
 cp "$MESH_HOME/admin/admin.key" "$work/admin.backup"
 cp "$MESH_HOME/server/device.key" "$work/server.backup"
+cp -R "$MESH_HOME/admin" "$work/backup"
 "$MESH_BIN" ticket "$MESH_HOME/admin" phone 1h 5m main
 "$setup" publish
 wait_for 'map version 2'
@@ -52,10 +53,17 @@ printf 'invalid map' > "$MESH_HOME/admin/network.map"
 reject "$setup" publish
 cmp "$work/current.map" "$MESH_HOME/server/network.map"
 cp "$work/current.map" "$MESH_HOME/admin/network.map"
-mkdir "$MESH_HOME/.setup-lock"
+# A restored owner can produce a valid signature over an old or divergent map.
+cp "$work/backup/network.map" "$MESH_HOME/admin/network.map"
 reject "$setup" publish
-rmdir "$MESH_HOME/.setup-lock"
-echo 'ok local setup, publish, native join, restart, invalid map and lock'
+cmp "$work/current.map" "$MESH_HOME/server/network.map"
+"$MESH_BIN" ticket "$MESH_HOME/admin" divergent 1h 5m main
+reject "$setup" publish
+cmp "$work/current.map" "$MESH_HOME/server/network.map"
+cp "$work/current.map" "$MESH_HOME/admin/network.map"
+"$setup" publish
+python3 "$MESH_LIBEXEC/tests/locks.py"
+echo 'ok local setup, publish, native join, restart, map rollback protection and locks'
 
 # Exercise the exact SSH command and tar streams against an isolated HOME.
 mkdir "$work/bin" "$work/remote"

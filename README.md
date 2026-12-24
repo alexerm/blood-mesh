@@ -4,11 +4,28 @@
 Use disposable test networks while the protocol and privileged helpers await
 independent review. [Security model](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Apache 2.0](LICENSE)
 
+## Install a client
+
+From the extracted source directory on macOS or Linux, install Blood
+0.0.19, Go 1.27.3, a C compiler, OpenSSL 3.5+, Bash and Python 3.10+.
+The macOS build expects Homebrew under `/opt/homebrew`.
+
+```sh
+cli/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+mesh help
+```
+
+With a private invitation from the network owner, run `mesh enroll FILE.enroll`
+and then `mesh proxy`. Set the application's SOCKS5 proxy to `127.0.0.1:1080`.
+For Android, follow the [app build and enrollment instructions](android/README.md).
+
 ## Start a network
 
-From a checkout on the owner's Mac or Linux machine, install the CLI and
-both Linux coordinator builds. This source build uses Blood 0.0.19, Go
-1.27.3, a C compiler, OpenSSL 3.5+, Docker, Bash and Python 3.10+.
+On the owner's machine, use the same prerequisites plus Docker. This
+command builds the CLI and both Linux coordinator architectures together.
+Use a fresh coordinator for this alpha. The publisher requires a matching
+coordinator binary with signed map version checks.
 
 ```sh
 cli/install.sh --servers
@@ -77,8 +94,10 @@ expiry or revocation. Guests default to the isolated `mesh-guests` segment.
 Grant a service with a rule or select an existing group with `--segment NAME`.
 
 **Revoke.** Run `mesh remove phone` or `mesh remove visitor` on the owner.
-If publishing fails, retry `mesh setup publish`. A coordinator with an
-older signed map continues to use its previous permissions until updated.
+If publishing fails, retry `mesh setup publish`. The owner service also
+retries pending removals. A coordinator using an older signed map continues
+to enforce its previous permissions. Check [revocation status](SECURITY.md#revocation)
+before treating access as closed.
 
 ## Try a local network
 
@@ -237,6 +256,12 @@ of the machine, traffic is open until `mesh` has started.
 - With an exit on, DNS queries to a resolver in the local network still go there directly.
 - The coordination server is not a device: nothing can connect to it, or from it, through the mesh.
 - Nobody outside this project has reviewed the code yet.
+
+## Experiments
+
+[TURN fallback](spike/turn/README.md) and [Cloudflare relay](spike/cloudflare/README.md)
+are local experiments. The standard installation uses the self-hosted coordinator
+for relayed traffic. Plan for a reachable coordinator.
 
 ## Tests
 

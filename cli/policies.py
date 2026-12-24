@@ -180,6 +180,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, policy TEXT, claimed INTEGER,
                     deadline INTEGER, state TEXT, release_hash TEXT UNIQUE);
                 CREATE INDEX IF NOT EXISTS jobs_policy ON jobs(policy);
+                CREATE TABLE IF NOT EXISTS removals(name TEXT PRIMARY KEY, target TEXT, kind TEXT, policy TEXT);
                 CREATE TABLE IF NOT EXISTS replays(hash TEXT PRIMARY KEY, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, policy TEXT, slot INTEGER);
                 CREATE TABLE IF NOT EXISTS claims(policy TEXT, slot INTEGER, holder TEXT, card TEXT UNIQUE,
@@ -212,16 +213,49 @@ class Store:
                 )
             ]
 
-    def removed(self, name):
+    def target(self, name):
+        return sp.check_output(
+            [self.core, "policy-target", self.admin, name], text=True, timeout=15
+        ).strip()
+
+    def remove(self, name):
+        # Caller holds the owner lock across selection, signing and publication.
         with self.db() as db:
-            job = db.execute("SELECT policy FROM jobs WHERE name=?", (name,)).fetchone()
-            if job:
+            if not db.execute("SELECT 1 FROM removals WHERE name=?", (name,)).fetchone():
+                target = self.target(name)
+                if not target:
+                    raise ValueError("unknown device or ticket")
+                job = db.execute("SELECT policy FROM jobs WHERE name=?", (name,)).fetchone()
+                row = job or db.execute("SELECT policy FROM claims WHERE name=?", (name,)).fetchone()
+                kind = "job" if job else "device"
+                policy = row["policy"] if row else None
+                db.execute("INSERT INTO removals VALUES(?,?,?,?)", (name, target, kind, policy))
+                if job:
+                    db.execute("UPDATE jobs SET state='revoking' WHERE name=?", (name,))
+                else:
+                    db.execute("UPDATE claims SET state='revoking' WHERE name=?", (name,))
+                self.event(db, "removal.pending", policy, name)
+                db.commit()
+            self.retry_removals(db)
+
+    def retry_removals(self, db, force=False):
+        rows = db.execute("SELECT * FROM removals").fetchall()
+        if not rows and not force:
+            return
+        for row in rows:
+            name = row["name"]
+            if self.target(name) == row["target"] and not self.native("revoke", self.admin, name):
+                raise RuntimeError("Could not sign removal. Retry mesh setup publish.")
+        self.publish()
+        for row in rows:
+            name = row["name"]
+            if row["kind"] == "job":
                 db.execute("DELETE FROM jobs WHERE name=?", (name,))
-                self.event(db, "job.revoked", job["policy"], name)
-                return
-            row = db.execute("SELECT policy FROM claims WHERE name=?", (name,)).fetchone()
-            db.execute("UPDATE claims SET state='revoked' WHERE name=?", (name,))
-            self.event(db, "device.revoked", row["policy"] if row else None, name)
+            else:
+                db.execute("UPDATE claims SET state='revoked' WHERE name=?", (name,))
+            self.event(db, row["kind"] + ".revoked", row["policy"], name)
+            db.execute("DELETE FROM removals WHERE name=?", (name,))
+        db.commit()
 
     def native(self, *args):
         return (
@@ -516,11 +550,12 @@ class Store:
             ).fetchone()
             if not row:
                 raise ValueError("Unknown job")
-            db.execute("UPDATE jobs SET state='releasing' WHERE name=?", (row["name"],))
+            db.execute("UPDATE jobs SET state='releasing' WHERE name=? AND state!='revoking'", (row["name"],))
             db.commit()
             self.clean_jobs(db)
 
     def clean_jobs(self, db):
+        self.retry_removals(db)
         now = time.time()
         rows = db.execute(
             "SELECT * FROM jobs WHERE state!='issued' OR deadline<=?", (now,)

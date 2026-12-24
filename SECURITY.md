@@ -12,6 +12,19 @@ Keep credentials, network maps and vulnerability details out of public issues.
 If private reporting is unavailable, request a private contact in a public
 issue using only the subject “Security contact request”.
 
+## Revocation
+
+`mesh remove` records `removal.pending` before signing. An interrupted removal
+can resume with `mesh setup publish` or the enrollment service's next sweep.
+Retries check the original public keys so a replacement under the same name
+survives. Keep the owner ledger and signed map together when backing up.
+
+The audit events `device.revoked` and `job.revoked` record successful map
+publication to coordinator storage. Live adoption by the coordinator and
+peers requires separate verification. Confirm the affected connection is
+denied. A restored older map or different map at the same revision is refused.
+Reconcile from the latest trusted signed state before making further changes.
+
 ## Trust boundaries
 
 - The admin signing key controls membership, segments and routes. Keep it

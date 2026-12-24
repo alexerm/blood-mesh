@@ -21,8 +21,14 @@ else
 fi
 server=$root/server
 mesh=$root/bin/mesh
-mkdir "$root/.install-lock" || die "another installation is in progress, check $root/.install-lock"
-tmp=$root/.install-lock
+# Local foreground setup shares the owner's directory, so use a separate inode.
+exec 9>>"$root/.install.lock"
+if command -v flock >/dev/null; then
+  flock -n 9
+else
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+fi || die 'cannot lock coordinator directory, another installation may be in progress'
+tmp=$(mktemp -d "$root/.install-run.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 [[ ! -L $root/bin && ! -L $server && ! -L $mesh ]] || die 'unexpected symlink in coordinator paths'
 if [[ $mode == service && -e $root/bin ]]; then
@@ -34,13 +40,13 @@ as_owner() {
   if [[ $mode == service ]]; then runuser -u blood-mesh -- "$@"; else "$@"; fi
 }
 same_admin() {
-  as_owner cat "$server/admin.pub" | cmp -s - "$stage/admin.pub"
+  as_owner cat "$server/admin.pub" | cmp -s - "$1/admin.pub"
 }
 if [[ $step == prepare ]]; then
   if [[ -d $server ]]; then
     [[ -s $server/device.key && -s $server/server.card && -x $mesh ]] || die 'unmanaged or incomplete coordinator directory'
     if [[ -e $server/admin.pub ]]; then
-      if [[ ! -e $stage/admin.pub ]] || ! same_admin; then
+      if [[ ! -e $stage/admin.pub ]] || ! same_admin "$stage"; then
         die 'coordinator already belongs to a different admin'
       fi
     fi
@@ -69,14 +75,29 @@ if [[ $step == prepare ]]; then
   exit 0
 fi
 [[ -s $server/device.key && -s $server/server.card && -x $mesh ]] || die 'missing coordinator, run mesh setup first'
+# Validate exactly the bytes to be installed while holding the coordinator lock.
+install -m 600 "$stage/admin.pub" "$stage/network.map" "$tmp/"
 if [[ -f $server/admin.pub ]]; then
-  same_admin || die 'admin public key mismatch'
+  same_admin "$tmp" || die 'admin public key mismatch'
 elif [[ $step != setup ]]; then
   die 'coordinator has not been initialized'
 fi
-"$mesh" list "$stage" >/dev/null
+incoming=$(exec 9>&-; "$mesh" map-version "$tmp")
+[[ $incoming =~ ^[0-9]+$ ]] || die 'invalid incoming map version'
+if [[ -e $server/network.map ]]; then
+  current=$(exec 9>&-; as_owner "$mesh" map-version "$server")
+  [[ $current =~ ^[0-9]+$ ]] || die 'invalid coordinator map version'
+  # Native revisions span u64. Compare decimal lengths and digits without signed arithmetic.
+  export LC_ALL=C
+  if [[ $incoming == "$current" ]]; then
+    as_owner cat "$server/network.map" | cmp -s - "$tmp/network.map" || die "conflicting map at version $current"
+  elif (( ${#incoming} < ${#current} )) || [[ ${#incoming} == "${#current}" && $incoming < $current ]]; then
+    die "refusing stale map version $incoming, coordinator has version $current"
+  fi
+elif [[ $step != setup ]]; then
+  die 'missing coordinator map, restore the current signed map before publishing'
+fi
 for file in admin.pub network.map; do
-  install -m 600 "$stage/$file" "$tmp/$file"
   if [[ $mode == service ]]; then
     chown blood-mesh:blood-mesh "$tmp/$file"
     mv -fT "$tmp/$file" "$server/$file"

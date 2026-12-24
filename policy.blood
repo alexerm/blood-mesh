@@ -52,6 +52,24 @@ priv fn policy_segment(dir: str, segment: str, access: str, create: bool) needs 
     if expected.len() != 0 { fail Error.Auth }
 }
 
+/// Durable removal retries follow the original public keys across name reuse.
+priv fn policy_target(dir: str, name: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    for i in 1..m.devices.len() {
+        let d = m.devices[i]
+        if d.name == name {
+            std.sys.Stdio.write_out("device ${std.enc.hex_32(d.wg)}${std.enc.hex_32(d.id)}\n")?
+            return
+        }
+    }
+    for t in m.tickets {
+        if t.name == name {
+            std.sys.Stdio.write_out("ticket ${std.enc.hex_32(t.wg)}${std.enc.hex_32(t.id)}\n")?
+            return
+        }
+    }
+}
+
 /// Recovery can run again after a crash, even if a device now uses the old ticket name.
 priv fn policy_drop(dir: str, name: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let m = admin_map(dir)?

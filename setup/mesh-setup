@@ -71,9 +71,15 @@ done
 
 mkdir -p "$home"
 [[ -O $home && -z $(find "$home" -prune \( -perm -020 -o -perm -002 \) -print) ]] || die "expected a private directory owned by the current user: $home"
-mkdir "$home/.setup-lock" || die 'another setup is in progress, check .setup-lock'
-work=$(mktemp -d "$home/.setup-lock/run.XXXXXXXX")
-cleanup() { rm -rf -- "$work"; rmdir "$home/.setup-lock"; }
+# Keep the inode stable. The kernel releases the lock on the last close.
+exec 9>>"$home/.setup.lock"
+if command -v flock >/dev/null; then
+  flock -n 9
+else
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+fi || die 'cannot lock owner directory, another setup may be in progress'
+work=$(mktemp -d "$home/.setup-run.XXXXXXXX")
+cleanup() { rm -rf -- "$work"; exec 9>&-; }
 trap cleanup EXIT
 printf '%s\n' "$mode" "$name" "$port" "$address" "$target" > "$work/profile"
 if [[ -e $profile ]]; then
@@ -142,7 +148,7 @@ if [[ $action == setup ]]; then
 fi
 [[ -s $admin/admin.key && -s $admin/admin.pub && -s $admin/network.map ]] || die 'incomplete admin state'
 cp "$admin/admin.pub" "$admin/network.map" "$work/"
-"$MESH_BIN" list "$work" >/dev/null
+"$MESH_BIN" list "$work" 9>&- >/dev/null
 send "$action" admin.pub network.map
 if [[ $action == publish ]]; then echo 'Published signed network map.'; exit 0; fi
 printf '%s:%s\n' "$address" "$port" > "$work/endpoint"

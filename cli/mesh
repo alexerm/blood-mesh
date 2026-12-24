@@ -219,7 +219,9 @@ def main():
     if argv == ["skill"]:
         sys.stdout.buffer.write(SKILL)
         return
-    if argv[:1] == ["setup"]:
+    if argv == ["help"]:
+        argv = ["--help"]
+    if argv[:1] == ["setup"] and argv != ["setup", "publish"]:
         os.execv(SETUP, [SETUP, *argv[1:]])
     if argv[:1] == ["proxy"]:
         helper = LIB / "mesh-rootless"
@@ -239,6 +241,13 @@ def main():
     import transport
     import device_status
 
+    if argv == ["setup", "publish"]:
+        with policies.locked(HOME):
+            store = policies.Store(HOME, CORE, publish)
+            with store.db() as db:
+                store.retry_removals(db, force=True)
+        print("Published signed network map.")
+        return
     if argv[:1] == ["doctor"] or (
         argv[:1] == ["status"] and (len(argv) == 1 or argv[1].startswith("-"))
     ):
@@ -358,10 +367,7 @@ def main():
             return enroll(args)
     with policies.locked(HOME):
         if args.command == "remove":
-            core("revoke", ADMIN, args.name)
-            if (HOME / "policies/ledger.sqlite").exists():
-                policies.Store(HOME, CORE, publish).removed(args.name)
-            publish()
+            policies.Store(HOME, CORE, publish).remove(args.name)
         elif args.command in ("request", "connect", "invite"):
             {"request": request, "connect": connect, "invite": invite}[args.command](args)
         else:

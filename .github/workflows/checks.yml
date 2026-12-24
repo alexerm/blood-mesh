@@ -44,6 +44,9 @@ jobs:
       - name: Test enrollment policies, OIDC, transport and 100-device rollout
         run: |
           export MESH_CLI="$PWD/.blood/testing/bin/mesh"
+          "$MESH_CLI" help | cmp - <("$MESH_CLI" --help)
+          "$MESH_CLI" skill | cmp - cli/SKILL.md
+          bash setup/tests/setup.sh "$PWD/.blood/mesh-core" "$PWD/.blood/setup-test"
           python3 cli/test_transport.py
           python3 cli/test_device_status.py
           python3 cli/test_policy.py .blood/mesh-core
