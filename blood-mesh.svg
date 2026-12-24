@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title">
+  <title id="title">Blood Mesh · Self-hosted private networking</title>
+  <defs>
+    <radialGradient id="sky" cx="80%" cy="52%" r="70%">
+      <stop stop-color="#411523"/><stop offset=".6" stop-color="#19101c"/><stop offset="1" stop-color="#0e1018"/>
+    </radialGradient>
+    <linearGradient id="pulse">
+      <stop stop-color="#ff344d" stop-opacity="0"/><stop offset=".43" stop-color="#fa264b"/>
+      <stop offset=".68" stop-color="#ff9780"/><stop offset="1" stop-color="#fa224d"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#ffc7b8" opacity=".16"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="320" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="320" fill="url(#sky)"/>
+    <rect width="1200" height="320" fill="url(#grid)"/>
+    <g fill="none" stroke="url(#pulse)" stroke-width="1.6">
+      <path d="M470 290 C720 345 740 -100 900 166 S1115 340 1280 -80" opacity="0.50"/>
+      <path d="M470 294 C720 329 740 -78 900 166 S1115 323 1280 -65" opacity="0.55"/>
+      <path d="M470 298 C720 313 740 -56 900 166 S1115 306 1280 -50" opacity="0.61"/>
+      <path d="M470 302 C720 297 740 -34 900 166 S1115 289 1280 -35" opacity="0.66"/>
+      <path d="M470 306 C720 281 740 -12 900 166 S1115 272 1280 -20" opacity="0.71"/>
+      <path d="M470 310 C720 265 740 10 900 166 S1115 255 1280 -5" opacity="0.76"/>
+      <path d="M470 314 C720 249 740 32 900 166 S1115 238 1280 10" opacity="0.80"/>
+      <path d="M470 318 C720 233 740 54 900 166 S1115 221 1280 25" opacity="0.84"/>
+      <path d="M470 322 C720 217 740 76 900 166 S1115 204 1280 40" opacity="0.87"/>
+      <path d="M470 326 C720 201 740 98 900 166 S1115 187 1280 55" opacity="0.90"/>
+      <path d="M470 330 C720 185 740 120 900 166 S1115 170 1280 70" opacity="0.92"/>
+      <path d="M470 334 C720 169 740 142 900 166 S1115 153 1280 85" opacity="0.94"/>
+      <path d="M470 338 C720 153 740 164 900 166 S1115 136 1280 100" opacity="0.95"/>
+      <path d="M470 342 C720 137 740 186 900 166 S1115 119 1280 115" opacity="0.95"/>
+      <path d="M470 346 C720 121 740 208 900 166 S1115 102 1280 130" opacity="0.95"/>
+      <path d="M470 350 C720 105 740 230 900 166 S1115 85 1280 145" opacity="0.94"/>
+      <path d="M470 354 C720 89 740 252 900 166 S1115 68 1280 160" opacity="0.92"/>
+      <path d="M470 358 C720 73 740 274 900 166 S1115 51 1280 175" opacity="0.90"/>
+      <path d="M470 362 C720 57 740 296 900 166 S1115 34 1280 190" opacity="0.87"/>
+      <path d="M470 366 C720 41 740 318 900 166 S1115 17 1280 205" opacity="0.84"/>
+      <path d="M470 370 C720 25 740 340 900 166 S1115 0 1280 220" opacity="0.80"/>
+      <path d="M470 374 C720 9 740 362 900 166 S1115 -17 1280 235" opacity="0.76"/>
+      <path d="M470 378 C720 -7 740 384 900 166 S1115 -34 1280 250" opacity="0.71"/>
+      <path d="M470 382 C720 -23 740 406 900 166 S1115 -51 1280 265" opacity="0.66"/>
+      <path d="M470 386 C720 -39 740 428 900 166 S1115 -68 1280 280" opacity="0.61"/>
+      <path d="M470 390 C720 -55 740 450 900 166 S1115 -85 1280 295" opacity="0.55"/>
+      <path d="M470 394 C720 -71 740 472 900 166 S1115 -102 1280 310" opacity="0.50"/>
+    </g>
+    <path d="M704 194 818 66 1013 63 1102 183 1000 263 813 254Z M818 66 900 166 1013 63 1000 263 900 166 704 194 M813 254 900 166 1102 183" fill="none" stroke="#ff877b" stroke-opacity=".62" stroke-width="1.6"/>
+    <g transform="translate(704 194)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(818 66)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(1013 63)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(1102 183)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(1000 263)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(813 254)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <g transform="translate(900 166)"><circle r="17" fill="#ff435e" opacity=".22"/><circle r="8" fill="#fff5ed" stroke="#ff3e53" stroke-width="4"/></g>
+    <text x="64" y="169" font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" font-size="96" letter-spacing="-5" fill="#fff7f2">Blood <tspan fill="#ff5264">Mesh</tspan></text>
+    <text x="69" y="222" font-family="Helvetica Neue,Arial,sans-serif" font-size="32" fill="#f3dfe1">Self-hosted private networking</text>
+  </g>
+</svg>
