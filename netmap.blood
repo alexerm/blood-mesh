@@ -243,10 +243,7 @@ priv fn create_key(dir: str) needs { Native, std.sys.Fs } fails { Error, std.sys
 /// Creates this device's keys and prints its card: the two public values an admin approves.
 priv fn keygen(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     create_key(dir)?
-    let key = load_key(dir)?
-    let public = public_key(key.wg)?
-    let id = device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
-    std.sys.Stdio.write_out("${std.enc.hex_32(public)}${std.enc.hex_32(id)}\n")?
+    show_card(dir)?
 }
 
 priv fn parse_card(name: str, ip: u32, card: str) -> Device fails { Error } {

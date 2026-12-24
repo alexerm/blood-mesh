@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Owner-side entry point. Only the two public trust files travel to the coordinator.
+set -euo pipefail
+umask 077
+die() { echo "mesh setup: $*" >&2; exit 1; }
+usage() {
+  cat <<'HELP'
+mesh setup [--ssh USER@HOST] [--address IPv4] [--port 51820] [--name home]
+           [--binary PATH] [--foreground]
+mesh setup publish
+
+Default: install a Linux systemd coordinator as root or through sudo.
+SSH uses your usual host verification and requires root or non-interactive sudo.
+--address is the IPv4 clients use. Supply it when behind NAT or using an SSH alias.
+--binary selects a trusted Linux mesh executable for the server architecture.
+--foreground runs an unprivileged coordinator for testing until interrupted.
+publish copies the signed map to the previously configured coordinator.
+Use a separate MESH_HOME for each network.
+HELP
+}
+: "${MESH_BIN:?native mesh executable}" "${MESH_LIBEXEC:?setup helper directory}"
+home=${MESH_HOME:-"$HOME/.config/blood-mesh"}
+admin=$home/admin
+target='' address='' port=51820 name=home mode=service binary='' action=setup
+if [[ ${1:-} == publish ]]; then action=publish; shift; [[ $# == 0 ]] || die 'publish takes no arguments'; fi
+while (( $# )); do
+  case $1 in
+    --help|-h) usage; exit 0 ;;
+    --foreground) mode=foreground; shift; continue ;;
+    --ssh|--address|--port|--name|--binary)
+      [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"
+      case $1 in
+        --ssh) target=$2 ;;
+        --address) address=$2 ;;
+        --port) port=$2 ;;
+        --name) name=$2 ;;
+        --binary) binary=$2 ;;
+      esac ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift 2
+done
+[[ $home == /* && $home != / && ! -L $home ]] || die 'MESH_HOME must be an absolute private directory'
+profile=$home/setup.conf
+if [[ $action == publish ]]; then
+  [[ -f $profile && -f $home/endpoint ]] || die 'run mesh setup first'
+  { read -r mode; read -r name; read -r port; read -r address; read -r target; } < "$profile"
+fi
+[[ $mode == service || $mode == foreground ]] || die 'invalid coordinator mode'
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$ ]] || die 'invalid network name'
+[[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || die 'expected a UDP port from 1 to 65535'
+[[ -z $target || $target =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'expected an SSH destination such as user@host'
+if [[ -z $address ]]; then
+  if [[ -n $target ]]; then
+    address=${target##*@}
+    if [[ ! $address =~ ^[0-9.]+$ ]]; then
+      # SSH_CONNECTION gives the remote address even for an SSH config alias.
+      address=$(ssh -T -- "$target" 'set -- $SSH_CONNECTION; echo "$3"')
+    fi
+  elif [[ $mode == foreground ]]; then address=127.0.0.1
+  else
+    address=$(hostname -I 2>/dev/null | awk '{print $1}') || die 'provide the coordinator IPv4 with --address'
+  fi
+fi
+[[ $address =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && $address != 0.0.0.0 ]] || die 'provide the coordinator IPv4 with --address'
+IFS=. read -r -a octets <<<"$address"
+for octet in "${octets[@]}"; do
+  [[ $octet == 0 || $octet != 0* ]] || die 'invalid IPv4 address'
+  (( 10#$octet < 256 )) || die 'invalid IPv4 address'
+done
+
+mkdir -p "$home"
+[[ -O $home && -z $(find "$home" -prune \( -perm -020 -o -perm -002 \) -print) ]] || die "expected a private directory owned by the current user: $home"
+mkdir "$home/.setup-lock" || die 'another setup is in progress, check .setup-lock'
+work=$(mktemp -d "$home/.setup-lock/run.XXXXXXXX")
+cleanup() { rm -rf -- "$work"; rmdir "$home/.setup-lock"; }
+trap cleanup EXIT
+printf '%s\n' "$mode" "$name" "$port" "$address" "$target" > "$work/profile"
+if [[ -e $profile ]]; then
+  cmp -s "$work/profile" "$profile" || die 'different setup already exists here, choose another MESH_HOME'
+elif [[ -e $admin || -e $home/endpoint || -e $home/server.card ]]; then
+  die 'unmanaged files here, choose another MESH_HOME'
+else
+  mv "$work/profile" "$profile"
+fi
+# All arguments inserted into the remote shell are validated literals. The
+# archive is built from a new directory, never from the admin directory.
+send() {
+  local step=$1 command
+  shift
+  if [[ -z $target ]]; then
+    bash "$MESH_LIBEXEC/mesh-server" "$mode" "$step" "$port" "$work" "$home"
+  else
+    cp "$MESH_LIBEXEC/mesh-server" "$work/mesh-server"
+    # The remote shell owns stage and HOME.
+    # shellcheck disable=SC2016
+    command='set -eu; umask 077; stage=$(mktemp -d); trap '\''rm -rf -- "$stage"'\'' EXIT; tar -xf - -C "$stage"; bash "$stage/mesh-server"'
+    # shellcheck disable=SC2016
+    command="$command $mode $step $port "'"$stage" "$HOME/.local/state/blood-mesh"'
+    COPYFILE_DISABLE=1 tar -cf - -C "$work" mesh-server "$@" | ssh -T -- "$target" "$command"
+  fi
+}
+if [[ $action == setup ]]; then
+  if [[ -e $home/server.card && ! -s $admin/admin.pub && -e $home/endpoint ]]; then
+    die 'restore the original admin directory from backup'
+  fi
+  if [[ -n $target ]]; then
+    case "$(ssh -T -- "$target" 'uname -sm')" in
+      'Linux aarch64'|'Linux arm64') arch=arm64 ;;
+      'Linux x86_64') arch=amd64 ;;
+      *) die 'expected an ARM64 or x86-64 Linux server' ;;
+    esac
+    if [[ -z $binary ]]; then
+      binary=$MESH_LIBEXEC/mesh-linux-$arch
+      if [[ ! -f $binary && -x $MESH_LIBEXEC/../release/build.sh ]]; then
+        echo "Building Linux $arch coordinator..." >&2
+        "$MESH_LIBEXEC/../release/build.sh" "$work" "$arch"
+        binary=$work/mesh-linux-$arch
+      fi
+    fi
+  else
+    binary=${binary:-$MESH_BIN}
+  fi
+  [[ -f $binary ]] || die "provide --binary PATH for the coordinator, missing $binary"
+  install -m 700 "$binary" "$work/mesh"
+  if [[ -s $admin/admin.pub ]]; then
+    cp "$admin/admin.pub" "$work/"
+    card=$(send prepare mesh admin.pub)
+  else
+    card=$(send prepare mesh)
+  fi
+  [[ $card =~ ^[0-9a-fA-F]{128}$ ]] || die 'unexpected server card'
+  if [[ -e $home/server.card ]]; then
+    [[ $(cat "$home/server.card") == "$card" ]] || die 'server identity has changed'
+  else
+    printf '%s\n' "$card" > "$home/server.card"
+  fi
+  if [[ ! -d $admin ]]; then
+    "$MESH_BIN" init "$work/admin" "$name" "$card"
+    mv "$work/admin" "$admin"
+  fi
+fi
+[[ -s $admin/admin.key && -s $admin/admin.pub && -s $admin/network.map ]] || die 'incomplete admin state'
+cp "$admin/admin.pub" "$admin/network.map" "$work/"
+"$MESH_BIN" list "$work" >/dev/null
+send "$action" admin.pub network.map
+if [[ $action == publish ]]; then echo 'Published signed network map.'; exit 0; fi
+printf '%s:%s\n' "$address" "$port" > "$work/endpoint"
+mv "$work/endpoint" "$home/endpoint"
+echo "Coordinator: $address:$port. Allow inbound UDP $port. Back up $admin securely."
+if [[ $mode == foreground ]]; then
+  cleanup
+  trap - EXIT
+  if [[ -n $target ]]; then
+    exec ssh -T -- "$target" 'exec "$HOME/.local/state/blood-mesh/bin/mesh" server "$HOME/.local/state/blood-mesh/server" '"$port"
+  fi
+  exec "$home/bin/mesh" server "$home/server" "$port"
+fi

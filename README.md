@@ -4,6 +4,51 @@
 Use disposable test networks while the protocol and privileged helpers await
 independent review. [Security model](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Apache 2.0](LICENSE)
 
+## Start a network
+
+From a checkout on the owner's Mac or Linux machine, install the CLI and
+both Linux coordinator builds. This source build uses Blood 0.0.19, Go
+1.27.3, a C compiler, OpenSSL 3.5+, Docker, Bash and Python 3.10+.
+
+```sh
+cli/install.sh --servers
+export PATH="$HOME/.local/bin:$PATH"
+mesh setup --ssh user@server
+```
+
+Use a Linux systemd server with SSH and root or passwordless sudo. Allow
+inbound UDP 51820. Behind NAT, add `--address` with the reachable IPv4.
+The admin key stays on the owner's machine. Back up `~/.config/blood-mesh`
+securely. For a local Linux service run `mesh setup` on the server instead.
+Use a separate absolute `MESH_HOME` per network.
+
+## Join a device
+
+**Personal device.** In [Android](android/README.md) choose **Permanent
+access → Save device card**. On a Mac or Linux client install with
+`cli/install.sh` and run `mesh request phone.card`. Send the public card
+to the owner. On the owner's machine, outside the checkout, run
+
+```sh
+mesh invite phone --card phone.card
+```
+
+Enter the code from the device over a second trusted channel. Return
+`phone.bloodmesh` privately and confirm its code with the owner. On Android,
+import the profile and approve the VPN prompt. On the CLI, run
+`mesh connect phone.bloodmesh`, then `mesh proxy` for SOCKS5 on 127.0.0.1:1080.
+Stop the proxy with Ctrl+C. Repeat with a second name and device to reach
+services between peers. The coordinator itself is outside the mesh.
+
+**Guest.** Run `mesh invite visitor --guest 1h` with uv installed. Scan
+the resulting private QR on Android. Anyone with a copy can join until
+expiry or revocation. Both workflows use the main segment by default.
+Choose a narrower group with `--segment NAME`.
+
+**Revoke.** Run `mesh remove phone` or `mesh remove visitor` on the owner.
+If publishing fails, retry `mesh setup publish`. A coordinator with an
+older signed map continues to use its previous permissions until updated.
+
 ## Try a local network
 
 Run these commands from a fresh checkout with Bash and Docker on Linux or
@@ -33,9 +78,7 @@ between devices whenever their routers allow it. The server only relays packets 
 One device holds the admin key. It signs the list of devices, segments, rules, routes and tickets, and
 every device checks that signature, so the server cannot add a device or a route.
 
-The [Android pilot](android/README.md) joins with a ticket and connects through Android's VPN service.
-
-## Create a network
+## Manual network setup
 
 Use `mesh add` for long-lived devices. A ticket is a reusable credential.
 Its expiry or revocation ends access for every device enrolled with it.

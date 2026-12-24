@@ -40,7 +40,7 @@ public final class MeshService extends VpnService {
             return START_NOT_STICKY;
         }
         prefs.edit().putBoolean("wanted",true).apply();
-        dir = new File(getFilesDir(), "device");
+        dir = new File(getFilesDir(), prefs.getBoolean("personal",false) ? "personal" : "device");
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel("vpn", "VPN connection", NotificationManager.IMPORTANCE_LOW));
         notifyState("Connecting");

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Coordinator half of mesh setup. Receives the native binary, admin.pub and network.map.
+set -euo pipefail
+umask 077
+die() { echo "mesh setup: $*" >&2; exit 1; }
+mode=$1 step=$2 port=$3 stage=$4 root=$5
+if [[ $mode == service ]]; then
+  [[ $(uname -s) == Linux && -d /run/systemd/system ]] || die 'use a Linux systemd host or --foreground'
+  if (( EUID != 0 )); then
+    if [[ -t 0 ]]; then exec sudo bash "$0" "$@"; fi
+    exec sudo -n bash "$0" "$@"
+  fi
+  root=/var/lib/blood-mesh
+  if [[ ! -e $root ]]; then
+    mkdir -m 755 "$root"
+  fi
+  [[ ! -L $root && $(stat -c '%u:%a' "$root") == 0:755 ]] || die "expected a root-owned 0755 $root"
+else
+  (( EUID != 0 )) || die 'run --foreground as an ordinary user'
+  mkdir -p "$root"
+fi
+server=$root/server
+mesh=$root/bin/mesh
+mkdir "$root/.install-lock" || die "another installation is in progress, check $root/.install-lock"
+tmp=$root/.install-lock
+trap 'rm -rf -- "$tmp"' EXIT
+[[ ! -L $root/bin && ! -L $server && ! -L $mesh ]] || die 'unexpected symlink in coordinator paths'
+if [[ $mode == service && -e $root/bin ]]; then
+  [[ $(stat -c '%u:%a' "$root/bin") == 0:755 ]] || die 'expected a root-owned 0755 bin directory'
+fi
+# Files below the service data directory belong to the unprivileged account.
+# Read them with only its permissions, even during a root installation.
+as_owner() {
+  if [[ $mode == service ]]; then runuser -u blood-mesh -- "$@"; else "$@"; fi
+}
+same_admin() {
+  as_owner cat "$server/admin.pub" | cmp -s - "$stage/admin.pub"
+}
+if [[ $step == prepare ]]; then
+  if [[ -d $server ]]; then
+    [[ -s $server/device.key && -s $server/server.card && -x $mesh ]] || die 'unmanaged or incomplete coordinator directory'
+    if [[ -e $server/admin.pub ]]; then
+      if [[ ! -e $stage/admin.pub ]] || ! same_admin; then
+        die 'coordinator already belongs to a different admin'
+      fi
+    fi
+    cmp -s "$mesh" "$stage/mesh" || die 'coordinator already installed with a different binary'
+    as_owner cat "$server/server.card"
+    exit 0
+  fi
+  [[ ! -e $server && ! -e $mesh ]] || die 'refusing to overwrite an unmanaged installation'
+  [[ ! -e $stage/admin.pub ]] || die 'coordinator identity missing, restore the original server directory'
+  if [[ $mode == service ]]; then
+    [[ ! -e /etc/systemd/system/mesh-server.service ]] || die 'mesh-server.service already exists'
+    if ! id blood-mesh >/dev/null 2>&1; then
+      useradd --system --user-group --no-create-home --home-dir "$server" --shell /usr/sbin/nologin blood-mesh
+    fi
+    [[ $(id -u blood-mesh) != 0 ]] || die 'invalid service account'
+  fi
+  mkdir -p "$root/bin"
+  chmod 755 "$root/bin"
+  install -m 755 "$stage/mesh" "$tmp/mesh"
+  mkdir "$tmp/identity"
+  "$tmp/mesh" keygen "$tmp/identity" > "$tmp/identity/server.card"
+  if [[ $mode == service ]]; then chown -R blood-mesh:blood-mesh "$tmp/identity"; fi
+  mv "$tmp/mesh" "$mesh"
+  mv "$tmp/identity" "$server"
+  as_owner cat "$server/server.card"
+  exit 0
+fi
+[[ -s $server/device.key && -s $server/server.card && -x $mesh ]] || die 'missing coordinator, run mesh setup first'
+if [[ -f $server/admin.pub ]]; then
+  same_admin || die 'admin public key mismatch'
+elif [[ $step != setup ]]; then
+  die 'coordinator has not been initialized'
+fi
+"$mesh" list "$stage" >/dev/null
+for file in admin.pub network.map; do
+  install -m 600 "$stage/$file" "$tmp/$file"
+  if [[ $mode == service ]]; then
+    chown blood-mesh:blood-mesh "$tmp/$file"
+    mv -fT "$tmp/$file" "$server/$file"
+  else
+    mv -f "$tmp/$file" "$server/$file"
+  fi
+done
+if [[ $step == setup && $mode == service ]]; then
+  if ! systemctl is-active --quiet mesh-server.service; then
+    "$mesh" install server "$server" "$port"
+  fi
+  invocation=$(systemctl show mesh-server.service -p InvocationID --value)
+  for _ in {1..30}; do
+    if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep '^server ready,' >/dev/null; then
+      systemctl is-active --quiet mesh-server.service && exit 0
+    fi
+    sleep .2
+  done
+  die 'coordinator did not report readiness, check journalctl -u mesh-server'
+fi

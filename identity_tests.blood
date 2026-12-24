@@ -1,0 +1,174 @@
+/// Tests of permanent approval, on folders like those that `mesh keygen`, `init` and `add` leave.
+namespace mesh
+
+/// Replaces DIR/`name` with the same bytes, except that one bit at `at` differs.
+priv fn flip(path: str, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = load(path)?
+    let s = b.slice_mut(at, at + 1)
+    s[0] = s[0] ^ 1
+    replace_file(path, b.view_of())?
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_file(to, load(from)?.view_of())?
+}
+
+/// The device's name, or why `mesh identity` gives none.
+priv fn outcome(dir: str) -> str needs { Native, std.sys.Fs } {
+    try { identity(dir)?.name } catch {
+        Error.UnknownPeer => "not approved"
+        Error.Auth => "wrong key"
+        Error.BadPacket => "bad list"
+        _ => "other failure"
+    }
+}
+
+/// An admin folder with a server and a ticket that ended long ago, and a phone with keys only.
+priv fn test_folders(root: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    for name in ["server", "phone", "other"] { create_key("${root}/${name}")? }
+    admin_init("${root}/admin", "home", own_card(load_key("${root}/server")?)?, "10.77.0.0")?
+    let m = admin_map("${root}/admin")?
+    m.tickets.push(Ticket { name: "old", wg: random_key()?, id: random_key()?, ed: random_key()?, expires: 1, idle: 0, segments: 1 })
+    save_map("${root}/admin", m)?
+}
+
+/// Gives a device folder the admin's public key and the list `map`.
+priv fn give(root: str, name: str, map: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_file("${root}/admin/admin.pub", "${root}/${name}/admin.pub")?
+    copy_file("${root}/admin/${map}", "${root}/${name}/network.map")?
+}
+
+test "the card comes from the existing key, which stays as it is" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.join("phone")?
+        let none: Option<DeviceKey> = try load_key(dir)
+        assert none.is_none() && !std.sys.Fs.exists(dir)?
+        create_key(dir)?
+        let before = load("${dir}/device.key")?
+        let key = load_key(dir)?
+        let card = own_card(key)?
+        show_card(dir)?
+        assert card.len() == 128 && own_card(load_key(dir)?)? == card
+        assert load("${dir}/device.key")?.view_of().eq(before.view_of())
+        let d = parse_card("phone", 1, card)?
+        assert d.wg == public_key(key.wg)? && d.id == device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
+    }
+}
+
+test "an approved device is itself in full and compact lists, whatever became of a ticket, until it is revoked" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let admin = "${root}/admin"
+        let phone = "${root}/phone"
+        give(root, "phone", "network.map")?
+        assert outcome(phone) == "not approved"
+        admin_add(admin, "phone", own_card(load_key(phone)?)?, "main")?
+        give(root, "phone", "network.map")?
+        let d = identity(phone)?
+        assert d.name == "phone" && d.ip == 0x0a4d0002
+        show_identity(phone)?
+        // The same device in a signed directory, whole and with only its own proof.
+        enable_sparse(admin)?
+        give(root, "phone", "network.map")?
+        assert identity(phone)? == d
+        export_sparse(admin, "phone")?
+        give(root, "phone", "phone.map")?
+        assert NetMap.open(load("${phone}/admin.pub")?.view_of(), load("${phone}/network.map")?.view_of())?.compact
+        assert identity(phone)? == d
+        // A compact list made for one device approves no other.
+        give(root, "other", "phone.map")?
+        assert outcome("${root}/other") == "not approved"
+        admin_revoke(admin, "phone")?
+        give(root, "phone", "network.map")?
+        assert outcome(phone) == "not approved"
+    }
+}
+
+test "a changed list or another admin's key gives no identity" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let phone = "${root}/phone"
+        admin_add("${root}/admin", "phone", own_card(load_key(phone)?)?, "main")?
+        let small = load("${root}/admin/network.map")?
+        enable_sparse("${root}/admin")?
+        export_sparse("${root}/admin", "phone")?
+        replace_file("${root}/admin/small.map", small.view_of())?
+        for map in ["small.map", "network.map", "phone.map"] {
+            give(root, "phone", map)?
+            assert identity(phone)?.name == "phone"
+            let len = load("${phone}/network.map")?.len()
+            for at in [0u64, 20, len / 2, len - 1] {
+                give(root, "phone", map)?
+                flip("${phone}/network.map", at)?
+                let why = outcome(phone)
+                assert why == "wrong key" || why == "bad list"
+            }
+            // Each half of the admin's key is needed.
+            for at in [0u64, ADMIN_PUBLIC_LEN - 1] {
+                give(root, "phone", map)?
+                flip("${phone}/admin.pub", at)?
+                let why = outcome(phone)
+                assert why == "wrong key" || why == "bad list"
+            }
+        }
+    }
+}
+
+test "both keys must be in one entry that is not the coordination server's" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        give(root, "server", "network.map")?
+        assert outcome("${root}/server") == "wrong key"
+        let net = test_net()?
+        let a = DeviceKey { wg: random_key()?, sign: random_key()? }
+        let b = DeviceKey { wg: random_key()?, sign: random_key()? }
+        net.m.devices.push(parse_card("a", 0x0a4d0004, own_card(a)?)?)
+        net.m.devices.push(parse_card("b", 0x0a4d0005, own_card(b)?)?)
+        assert net.m.approved(a)?.name == "a" && net.m.approved(b)?.name == "b"
+        for mixed in [DeviceKey { wg: a.wg, sign: b.sign }, DeviceKey { wg: a.wg, sign: random_key()? }, DeviceKey { wg: random_key()?, sign: a.sign }] {
+            assert (try net.m.approved(mixed)).err() == .Some(Error.Auth)
+        }
+    }
+}
+
+test "a ticket never gives a permanent identity" {
+    provide { std.sys.Host, Native } {
+        let net = test_net()?
+        let key = DeviceKey { wg: random_key()?, sign: random_key()? }
+        let d = parse_card("job", 0x0a4d8001, own_card(key)?)?
+        // The record is valid, and the device is still not in the admin's list.
+        assert Member.open(net.m, Member.sign(net.k, d)?.view_of(), 1, 0)?.device.same(d)
+        assert (try net.m.approved(key)).err() == .Some(Error.UnknownPeer)
+        // Nor do the ticket's own keys count.
+        assert (try net.m.approved(DeviceKey { wg: net.k.wg, sign: net.k.dsa })).err() == .Some(Error.UnknownPeer)
+    }
+}
+
+test "an ended ticket stops only the device that joined with it" {
+    provide { std.sys.Host, Native } {
+        for joined in [false, true] {
+            let net = test_net()?
+            let own = test_device("phone", 0x0a4d0004)?
+            let ticket = net.m.tickets[0].wg
+            net.m.devices.push(own.clone())
+            let n = test_node("/nonexistent", net.m, own, -1)?
+            n.wall = 0xffffffffffffffff
+            if joined { n.ticket = .Some(ticket) }
+            // An approval in the list does not turn a running ticket device into a permanent one.
+            let kept = try { n.check_members(0)?; true } catch { Error.Expired => false, _ => ? }
+            assert kept != joined
+            assert n.ticket.is_some() == joined
+        }
+    }
+}

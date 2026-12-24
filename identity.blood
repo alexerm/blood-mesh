@@ -1,0 +1,46 @@
+/// What this device is to its network: its card, and whether the admin approved it for good.
+namespace mesh
+
+/// The two public values an admin approves, derived from the key in DIR.
+priv fn own_card(key: DeviceKey) -> str needs { Native } fails { Error } {
+    let public = public_key(key.wg)?
+    let id = device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
+    "${std.enc.hex_32(public)}${std.enc.hex_32(id)}"
+}
+
+/// Prints the card of the key that DIR already has. It only reads.
+priv fn show_card(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("${own_card(load_key(dir)?)?}\n")?
+}
+
+/// The admin's entry for this key. Both the WireGuard key and the signing key must be in the same
+/// entry, and it must not be the coordination server's. Tickets give no approval, whatever their state.
+pub fn NetMap.approved(m: NetMap, key: DeviceKey) -> Device needs { Native } fails { Error } {
+    let own = parse_card("own", 0, own_card(key)?)?
+    let found: Option<Device> = .None
+    for i in 0..m.devices.len() {
+        let d = m.devices[i]
+        if d.wg != own.wg && d.id != own.id { continue }
+        if i == 0 || d.ip == m.devices[0].ip || d.wg != own.wg || d.id != own.id || found.is_some() { fail .Auth }
+        found = .Some(d.clone())
+    }
+    found ?? fail .UnknownPeer
+}
+
+priv fn identity(dir: str) -> Device needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let admin = load("${dir}/admin.pub")?
+    let map = load("${dir}/network.map")?
+    NetMap.open(admin.view_of(), map.view_of())?.approved(load_key(dir)?)?
+}
+
+/// Prints `IPv4 NAME` when the signed list in DIR approves the keys in DIR.
+priv fn show_identity(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let d = try { identity(dir)? } catch {
+        Error.UnknownPeer => {
+            std.sys.Stdio.eprintln("the admin has not approved this device")
+            fail Error.Reported
+        }
+        e => fail e
+    }
+    std.sys.Stdio.write_out("${std.sys.Ipv4Addr.from_bits(d.ip).text()} ${d.name}\n")?
+}

@@ -7,7 +7,28 @@ tap **Join network** and approve Android's VPN prompt. This replaces any
 current VPN. Manual setup accepts a 148-byte ticket and an IPv4 address with
 a UDP port.
 
-## Create an invitation
+## Permanent access
+
+1. Tap **Permanent access** and **Save device card**. For an existing guest
+   connection, disconnect first and choose **Permanent access** from the
+   three-dot menu. The phone generates a separate private key and exports
+   only its public card. Repeat the export to recover the same card.
+2. Send `phone.card` to the admin. On the machine where the network was
+   set up, run `mesh invite phone --card phone.card` with an unused name.
+   Enter the card code shown on the phone over a second trusted channel.
+3. Transfer `phone.bloodmesh` privately to the phone. Choose **Permanent
+   access** and **Import approved profile**. Compare the profile code and
+   server with the admin over a second channel. If both match, tap **Join**
+   and grant Android VPN permission.
+
+The phone checks the signed device list against its local keys. The profile
+code authenticates the admin key and server address when compared with the
+admin. The new connection replaces local guest credentials. The admin can
+revoke the old ticket separately, which also removes other guests using it.
+The new device remains approved until revoked. Forgetting the network
+removes both the local keys and any pending request.
+
+## Create a guest invitation
 
 The administrator of an existing network can run the following from the
 repository root. Replace the example address with the reachable coordinator
@@ -73,6 +94,14 @@ The signed output is `android/build/BloodMesh-arm64.apk`. The local pilot signin
 key and password live in `~/.android/blood-mesh-development/`. Keep both private and
 back them up together for compatible updates. Use separate production signing
 credentials for distribution. Android APK signing uses platform-supported RSA.
+
+## Enrollment checks
+
+From the Android directory, set `MESH_BIN` to the absolute path of the host
+`mesh-core` binary and `MESH_CLI` to the installed `mesh` launcher. Run
+`gradle testDebugUnitTest`. With both paths set, the tests exercise the
+native key and signature checks, a disposable foreground coordinator and
+the owner CLI. Without them, the corresponding integration checks are skipped.
 
 ## Local acceptance test
 

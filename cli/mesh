@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Blood Mesh owner and device commands. Native networking runs in mesh-core."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+LIB = Path(__file__).resolve().parents[1] / 'lib' / 'blood-mesh'
+CORE = LIB / 'mesh-core'
+HOME = Path(os.environ.get('MESH_HOME', Path.home()/'.config/blood-mesh'))
+ADMIN = HOME/'admin'
+DEVICE = HOME/'device'
+PENDING = HOME/'pending'
+SETUP = LIB/'mesh-setup'
+
+
+def core(*args):
+    return sp.check_output([CORE, *args])
+
+
+def endpoint(value):
+    host, sep, port = value.partition(':')
+    if not sep or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError('invalid server port')
+    return f'{ipaddress.IPv4Address(host)}:{int(port)}'
+
+
+def fingerprint(data):
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def verify(data, expected, label):
+    code = fingerprint(data)
+    if expected is None:
+        expected = input(f'Check the {label} code on the other device. Enter it here: ')
+    if expected.strip().lower() != code:
+        raise ValueError(f'{label} code mismatch')
+
+
+def output(path, data):
+    with path.open('xb') as f:
+        f.write(data)
+    print(f'{path}   Verification code {fingerprint(data)}')
+
+
+def request(args):
+    if DEVICE.exists():
+        raise ValueError('already enrolled, choose a fresh MESH_HOME')
+    card = core('card' if PENDING.exists() else 'keygen', PENDING)
+    output(args.output, card)
+
+
+def publish():
+    try:
+        sp.run([SETUP, 'publish'], check=True)
+    except sp.CalledProcessError:
+        sys.exit('Signed map saved locally. Retry with mesh setup publish before using it.')
+
+
+def invite(args):
+    server = endpoint((HOME/'endpoint').read_text().strip())
+    name = args.name
+    if not name.isascii() or not name.replace('-', '').isalnum() or name.lower() == 'network':
+        raise ValueError('choose a device name with letters, digits and hyphens')
+    path = args.output or (HOME/(name+'.guest.png') if args.guest else Path(name+'.bloodmesh'))
+    if path.exists() or path.is_symlink() or not path.parent.is_dir():
+        raise ValueError(f'choose a new output file: {path}')
+    if args.guest:
+
+        if not shutil.which('uv'):
+            raise ValueError('guest QR generation requires uv')
+        core('ticket', ADMIN, name, args.guest, '0', args.segment)
+        ticket = ADMIN/(name+'.ticket')
+        sp.run(['uv', 'run', LIB/'invite.py', server, ticket, path], check=True)
+        publish()
+        print(f'{path} grants reusable access for {args.guest}. Keep it private.')
+        return
+    card = args.card.read_bytes()
+    verify(card, args.verify, 'device')
+    if len(card) != 129 or not card.endswith(b'\n') or len(bytes.fromhex(card.decode())) != 64:
+        raise ValueError('invalid device card')
+    used = HOME/'approved-cards'
+    used.mkdir(exist_ok=True)
+    receipt = used/hashlib.sha256(bytes.fromhex(card.decode())).hexdigest()
+    if receipt.exists():
+        raise ValueError('already approved this card, create fresh device keys')
+    core('add', ADMIN, name, card.decode().strip(), args.segment)
+    receipt.touch(exist_ok=False)
+    signed = (ADMIN/'network.map').read_bytes()
+    if signed.startswith(b'BMDIR5!!'):
+        core('export', ADMIN, name)
+        signed = (ADMIN/(name+'.map')).read_bytes()
+    profile = dict(version=1, server=server,
+                   admin=base64.b64encode((ADMIN/'admin.pub').read_bytes()).decode(),
+                   map=base64.b64encode(signed).decode())
+    output(path, json.dumps(profile, separators=(',', ':')).encode())
+    publish()
+
+
+def connect(args):
+    if DEVICE.exists() or not (PENDING/'device.key').is_file():
+        raise ValueError('need an unused device request from mesh request')
+    with args.profile.open('rb') as f:
+        data = f.read(2**20 + 1)
+    if len(data) > 2**20:
+        raise ValueError('profile exceeds 1 MiB')
+    verify(data, args.verify, 'profile')
+    obj = json.loads(data)
+    if not isinstance(obj, dict) or obj.get('version') != 1:
+        raise ValueError('unsupported profile')
+    server = endpoint(obj['server'])
+    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+        stage = Path(tmp)/'device'
+        stage.mkdir()
+        shutil.copyfile(PENDING/'device.key', stage/'device.key')
+        for field, filename in [('admin', 'admin.pub'), ('map', 'network.map')]:
+            (stage/filename).write_bytes(base64.b64decode(obj[field], validate=True))
+        (stage/'endpoint').write_text(server+'\n')
+        identity = core('identity', stage).decode().strip()
+        stage.rename(DEVICE)
+    (PENDING/'device.key').unlink()
+    PENDING.rmdir()
+    print(f'Enrolled {identity} via {server}. Run mesh proxy to connect.')
+
+
+def main():
+    os.umask(0o077)
+    argv = sys.argv[1:]
+    os.environ.update(MESH_HOME=str(HOME), MESH_BIN=str(CORE), MESH_LIBEXEC=str(LIB))
+    if argv == ['skill']:
+        sys.stdout.buffer.write(SKILL)
+        return
+    if argv[:1] == ['setup']:
+        os.execv(SETUP, [SETUP, *argv[1:]])
+    if argv[:1] == ['proxy']:
+        server = endpoint((DEVICE/'endpoint').read_text().strip())
+        helper = LIB/'mesh-rootless'
+        p = argparse.ArgumentParser(prog='mesh proxy')
+        p.add_argument('--listen', default='127.0.0.1:1080')
+        os.execv(helper, [helper, '-mesh', CORE, '-dir', DEVICE, '-server', server,
+                          '-listen', p.parse_args(argv[1:]).listen])
+    advanced = ['setup','skill','proxy','request','invite','connect','remove']
+    if argv == ['native-help']:
+        os.execv(CORE, [CORE, '--help'])
+    if argv and argv[0] not in advanced + ['-h','--help']:
+        os.execv(CORE, [CORE, *argv])
+    if argv == ['invite']:
+        name = input('Device name: ').strip()
+        card = input('Device card path (leave empty for a temporary guest QR): ').strip()
+        if card:
+            argv = ['invite', name, '--card', str(Path(card).expanduser())]
+        else:
+            argv = ['invite', name, '--guest', input('Guest lifetime [1h]: ').strip() or '1h']
+    p = argparse.ArgumentParser(prog='mesh', epilog='Run mesh native-help for native networking commands.')
+    sub = p.add_subparsers(dest='command', required=True)
+    for name in advanced[:3]:
+        sub.add_parser(name)
+    sub.add_parser('request').add_argument('output', type=Path)
+    i = sub.add_parser('invite')
+    i.add_argument('name')
+    mode = i.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--card', type=Path)
+    mode.add_argument('--guest', metavar='DURATION')
+    i.add_argument('--segment', default='main')
+    i.add_argument('--output', type=Path)
+    c = sub.add_parser('connect')
+    c.add_argument('profile', type=Path)
+    for cmd in [i, c]:
+        cmd.add_argument('--verify', metavar='CODE')
+    sub.add_parser('remove').add_argument('name')
+    args = p.parse_args(argv)
+    if not HOME.is_absolute() or HOME == Path('/') or HOME.is_symlink():
+        raise ValueError('set MESH_HOME to an absolute private directory')
+    HOME.mkdir(parents=True, exist_ok=True)
+    if HOME.stat().st_uid != os.getuid() or HOME.stat().st_mode & 0o022:
+        raise ValueError('MESH_HOME must be private and owned by you')
+    with (HOME/'.enrollment-lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == 'remove':
+            core('revoke', ADMIN, args.name)
+            publish()
+        elif args.command in ('request', 'connect', 'invite'):
+            {'request': request, 'connect': connect, 'invite': invite}[args.command](args)
+        else:
+            p.error('see mesh --help')
+
+
+SKILL = None  # Populated by cli/install.sh.
+if SKILL is None:
+    SKILL = Path(__file__).with_name('SKILL.md').read_bytes()
+
+if __name__ == '__main__':
+    try:
+        main()
+    except sp.CalledProcessError as e:
+        sys.exit(e.returncode)
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as e:
+        sys.exit(f'mesh: {e}')

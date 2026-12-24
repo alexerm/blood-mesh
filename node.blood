@@ -210,7 +210,8 @@ priv fn send_peers(mut remotes: Vec<Remote>, m: NetMap, to: u64, now: u64) needs
             b.push_byte(PEERS)
         }
     }
-    if b.len() > 1 { remotes[to].t.send_service(now, b.view_of())? }
+    // A lone device also needs a heartbeat to distinguish isolation from disconnection.
+    remotes[to].t.send_service(now, b.view_of())?
 }
 
 
@@ -900,7 +901,8 @@ pub fn Node.status(n: Node, now: u64) -> Status {
     for r in n.remotes {
         let up = r.t.ready(now) && (r.online || r.addr.is_some())
         if r.device.ip == n.server_ip {
-            s.server = r.t.ready(now)
+            // A session key can outlive the coordinator's last authenticated report.
+            s.server = r.t.ready(now) && n.named != 0 && now - n.named < UNNAMED_LIMIT
             continue
         }
         let path = if !up { "offline" } else { match r.addr { .Some(a) => "direct ${a.text()}", .None => "relay" } }
@@ -953,7 +955,7 @@ priv fn Node.on_member_part(mut n: Node, now: u64, b: [u8]) needs { Native, std.
 }
 
 /// Follows a new map or the passing of time. Fails when this device's own ticket has ended.
-priv fn Node.check_members(mut n: Node, now: u64) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+pub fn Node.check_members(mut n: Node, now: u64) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let segments = n.own.segments
     match n.ticket {
         .Some(t) => {

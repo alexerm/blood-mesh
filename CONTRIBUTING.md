@@ -30,6 +30,25 @@ in the pull request. For access rules, test both a permitted and a denied
 connection to live services. Use [private reporting](SECURITY.md) for
 security issues.
 
+## Enrollment and installation
+
+The engine at the repository root, CLI in `cli/`, coordinator installer
+in `setup/` and Android app in `android/` share the device card and profile
+format. Keep changes to that contract and its cross-client tests together.
+
+```sh
+PREFIX="$PWD/.blood/testing" cli/install.sh
+export MESH_CLI="$PWD/.blood/testing/bin/mesh" MESH_BIN="$PWD/.blood/mesh-core"
+uv run --no-project python cli/test_enrollment.py "$MESH_CLI"
+bash setup/tests/setup.sh "$MESH_BIN" "$PWD/.blood/setup-test"
+(cd android && gradle testDebugUnitTest --rerun)
+```
+
+Use a fresh setup-test directory. Android integration tests need both
+environment variables. The optional privileged Docker test uses the image
+from nat-test/systemd.sh. Run `bash setup/tests/systemd.sh /absolute/path/to/linux/mesh --ssh`
+on a disposable Docker host for the real SSH and systemd path.
+
 ## Distribution
 
 Project code uses the [Apache License 2.0](LICENSE). Dependencies retain

@@ -3,6 +3,8 @@ plugins { id 'com.android.application' version '9.4.1' }
 dependencies {
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
     implementation 'androidx.core:core:1.15.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
 }
 
 android {
@@ -33,6 +35,6 @@ tasks.register('buildEngine', Exec) {
     workingDir '..'
     inputs.files(fileTree('..') { include '*.blood', '*.c', '*.h', 'release/build.sh', 'release/Dockerfile' })
     outputs.file('build/native/arm64-v8a/libmesh.so')
-    commandLine 'bash', '-ec', 'mkdir -p .blood/android android/build/native/arm64-v8a; release/build.sh .blood/android arm64; cp .blood/android/mesh-linux-arm64 android/build/native/arm64-v8a/libmesh.so'
+    commandLine 'bash', '-ec', 'mkdir -p android/build/engine android/build/native/arm64-v8a; release/build.sh android/build/engine arm64; cp android/build/engine/mesh-linux-arm64 android/build/native/arm64-v8a/libmesh.so'
 }
 tasks.named('preBuild').configure { dependsOn 'buildEngine' }

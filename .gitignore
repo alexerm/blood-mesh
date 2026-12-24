@@ -19,6 +19,8 @@
 *.jks
 *.apk
 *.card
+*.bloodmesh
+*.guest.png
 admin.pub
 member
 .DS_Store

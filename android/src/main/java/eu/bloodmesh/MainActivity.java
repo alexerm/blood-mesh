@@ -25,7 +25,9 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     private View above, below;
     private EditText server, name;
     private TextView title, description, error;
-    private Button ticket, action;
+    private static final int EXPORT_CARD = 23, IMPORT_PROFILE = 24;
+    private Button ticket, action, personal;
+    private Personal enrollment;
     private ImageButton more;
     private File invite;
     private boolean importing;
@@ -185,6 +187,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         super.onCreate(saved);
         prefs = getSharedPreferences("mesh", MODE_PRIVATE);
         invite = new File(getFilesDir(), "invite");
+        enrollment = new Personal(getFilesDir(),getApplicationInfo().nativeLibraryDir + "/libmesh.so");
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         LinearLayout screen = new LinearLayout(this);
@@ -227,7 +230,10 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             });
             menu.option("stats","Diagnostics","",()->{menu.dismiss(); Diagnostics.show(this);});
             menu.option("tile","Add Quick Settings tile","",()->{menu.dismiss(); MeshTile.offer(this);});
-            if (!active() && (joined() || invite.exists()))
+            if (!active() && joined() && !prefs.getBoolean("personal",false))
+                menu.option("phone","Permanent access","Replace this guest invitation",()->{menu.dismiss(); personalAccess();});
+            if (!active() && (joined() || invite.exists() || new File(getFilesDir(),"pending").exists()
+                    || new File(getFilesDir(),"personal").exists()))
                 menu.option("forget","Forget network","",()->{menu.dismiss(); confirmForget();});
             menu.show();
         });
@@ -265,12 +271,15 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             change.option("ticket","Choose ticket","",()->{change.dismiss();pickTicket();});
             change.show();
         });
-        for (Button b : new Button[]{scan,ticket}) {
+        personal = button(choices,"Permanent access",12,v -> personalAccess());
+        personal.setCompoundDrawablesRelative(new Sheet.Mark(this,"phone",INK,22),null,null,null);
+        for (Button b : new Button[]{scan,ticket,personal}) {
             b.setPaddingRelative(dp(18),dp(12),dp(18),dp(12));
             b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             b.setCompoundDrawablePadding(dp(14));
             b.setMinHeight(dp(60));
         }
+        personal.setGravity(Gravity.CENTER);
         fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         add(form,fields,0);
@@ -353,7 +362,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         description.setVisibility(ready || running || first ? View.VISIBLE : View.GONE);
         description.setText(online() ? network : running ? value("server") :
                 ready ? value("name") + " · " + network :
-                "Ask your admin for a QR code or ticket.");
+                "Scan a guest invitation or request permanent access.");
         fields.setVisibility(hasTicket ? View.VISIBLE : View.GONE);
         above.setVisibility(first || ready && !online() ? View.INVISIBLE : View.GONE);
         below.setVisibility(above.getVisibility());
@@ -364,7 +373,9 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                 null,hasTicket ? new Sheet.Mark(this,"next",MUTED,18) : null,null);
         ticket.setGravity((hasTicket ? Gravity.START : Gravity.CENTER_HORIZONTAL) | Gravity.CENTER_VERTICAL);
         scan.setGravity(Gravity.CENTER);
-        ticket.setText(importing ? "Reading ticket…" : hasTicket ? "Replace invitation" : "Choose ticket");
+        ticket.setText(hasTicket ? "Replace invitation" : "Choose ticket");
+        personal.setEnabled(!importing);
+        personal.setVisibility(hasTicket ? View.GONE : View.VISIBLE);
         action.setVisibility(first ? View.GONE : View.VISIBLE);
         ticket.setEnabled(!importing);
         action.setEnabled(!importing);
@@ -462,7 +473,10 @@ public final class MainActivity extends Activity implements SharedPreferences.On
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (Enrollment.handles(request)) {
+        if (request == EXPORT_CARD || request == IMPORT_PROFILE) {
+            if (result == RESULT_OK && data != null && data.getData()!=null)
+                handlePersonal(request,data.getData());
+        } else if (Enrollment.handles(request)) {
             try {
                 Enrollment qr = Enrollment.result(request, result, data);
                 if (qr == null || joined() || active()) return;
@@ -486,6 +500,109 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         } else if (request == PICK && result == RESULT_OK && data != null && data.getData() != null) {
             importTicket(data.getData());
         }
+    }
+
+    private void personalAccess() {
+        if (!canEnroll()) { message("Disconnect before requesting permanent access."); return; }
+        try {
+            enrollment.resumePending();
+        } catch (IOException e) {
+            message("Couldn’t recover the pending profile. Forget this network and request a new device card.");
+            return;
+        }
+        Sheet sheet = new Sheet(this,"Permanent access");
+        sheet.note("Send your public device card to the network admin. They’ll return a profile for this phone.");
+        sheet.option("phone","Save device card","",()->{
+            sheet.dismiss();
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                    .putExtra(Intent.EXTRA_TITLE,"phone.card"),EXPORT_CARD);
+        });
+        if (new File(getFilesDir(),"pending/device.key").isFile())
+            sheet.option("check","Import approved profile","Choose a .bloodmesh file",()->{
+                sheet.dismiss();
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),IMPORT_PROFILE);
+            });
+        sheet.show();
+    }
+
+    private boolean canEnroll() {
+        return !active() && !MeshService.running && !prefs.getBoolean("personal",false)
+                && !isDestroyed() && !isFinishing();
+    }
+
+    private void handlePersonal(int request, Uri uri) {
+        if (!canEnroll() || importing || !"content".equals(uri.getScheme())) return;
+        importing = true;
+        render();
+        new Thread(()->{
+            Runnable done;
+            try {
+                if (request==EXPORT_CARD) {
+                    byte[] card = enrollment.card();
+                    try (OutputStream out = getContentResolver().openOutputStream(uri,"wt")) {
+                        if (out==null) throw new IOException();
+                        out.write(card);
+                    }
+                    done = ()->{
+                        Sheet saved = new Sheet(this,"Device card saved");
+                        saved.note("Send the file to your admin. Compare this code with them over a separate channel before approval.");
+                        saved.note(Personal.fingerprint(card));
+                        saved.show();
+                    };
+                } else {
+                    byte[] raw;
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        raw = Personal.read(in,Personal.LIMIT);
+                    }
+                    Personal.Approval approval = enrollment.verify(raw);
+                    done = ()->confirmProfile(approval);
+                }
+            } catch (Exception e) {
+                done = ()->message(request==EXPORT_CARD ? "Couldn’t save the card. Choose another location."
+                        : "Couldn’t verify this profile. Ask your admin for the file approved for this phone.");
+            }
+            Runnable result = done;
+            runOnUiThread(()->{
+                importing = false;
+                if (isDestroyed() || isFinishing()) return;
+                render();
+                if (canEnroll()) result.run();
+            });
+        },"personal-enrollment").start();
+    }
+
+    private void confirmProfile(Personal.Approval approval) {
+        Sheet confirm = new Sheet(this,"Join as " + approval.name + "?");
+        confirm.note("Server " + approval.server + "\nDevice address " + approval.ip);
+        confirm.note("Confirm this code with your admin over a separate channel before joining.");
+        confirm.note(approval.code);
+        if (joined()) confirm.note("Permanent access replaces your current guest connection.");
+        confirm.actions("Join",()->{
+            if (!canEnroll()) return;
+            try {
+                enrollment.accept(approval);
+                if (!prefs.edit().remove("exit").remove("network").remove("exitBlocked")
+                        .remove("peers").remove("detail").remove("state").putBoolean("wanted",false)
+                        .putBoolean("joined",true).putBoolean("personal",true)
+                        .putString("name",approval.name).putString("address",approval.ip)
+                        .putString("server",approval.server).commit()) throw new IOException();
+            } catch (IOException e) {
+                message("Couldn’t save this profile. Try importing it again.");
+                return;
+            }
+            try {
+                delete(invite);
+                delete(new File(getFilesDir(),"device"));
+            } catch (IOException e) {
+                message("Profile saved. Forget this network to remove old guest files.");
+                return;
+            }
+            render();
+            connect();
+        });
+        confirm.show();
     }
 
     private void importTicket(Uri uri) {
@@ -522,6 +639,8 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             if (active() || importing || MeshService.running) return;
             try {
                 delete(new File(getFilesDir(), "device"));
+                delete(new File(getFilesDir(), "pending"));
+                delete(new File(getFilesDir(), "personal"));
                 delete(invite);
                 prefs.edit().clear().apply();
                 server.setText("");
