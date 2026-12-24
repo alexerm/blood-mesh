@@ -1,0 +1,67 @@
+/// Detached approvals of the exact enrollment policy bytes. A separate context
+/// keeps these signatures distinct from signed maps and device records.
+namespace mesh
+
+priv const POLICY_CONTEXT: [u8] = b"blood-mesh enrollment policy v1"
+
+priv fn policy_message(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let policy = load(path)?
+    if policy.len() == 0 { fail Error.Usage }
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(POLICY_CONTEXT)
+    signed.push_bytes(policy.view_of())
+    signed
+}
+
+priv fn policy_check(admin: [u8], signed: [u8], signature: [u8]) needs { Native } fails { Error } {
+    let n = Sig.Ed25519.len()
+    if admin.len != ADMIN_PUBLIC_LEN || signature.len != n + Sig.MlDsa87.len() { fail .Auth }
+    Sig.Ed25519.verify(admin[0..32], signed, signature[0..n])?
+    Sig.MlDsa87.verify(admin[32..ADMIN_PUBLIC_LEN], signed, signature[n..signature.len])?
+}
+
+priv fn policy_sign(dir: str, path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let key = load("${dir}/admin.key")?
+    if key.len() != 64 { fail Error.Auth }
+    let admin = load("${dir}/admin.pub")?
+    let signed = policy_message(path)?
+    let signature = Sig.Ed25519.sign(take32(key.view_of(), 0), signed.view_of())?
+    signature.push_bytes(Sig.MlDsa87.sign(take32(key.view_of(), 32), signed.view_of())?.view_of())
+    policy_check(admin.view_of(), signed.view_of(), signature.view_of())?
+    write_private("${path}.sig", signature.view_of())?
+}
+
+priv fn policy_verify(dir: str, path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let admin = load("${dir}/admin.pub")?
+    let signed = policy_message(path)?
+    let signature = load("${path}.sig")?
+    policy_check(admin.view_of(), signed.view_of(), signature.view_of())?
+}
+
+/// Expiry follows the original keys across segment changes. A replacement with the same name stays.
+priv fn policy_expire(dir: str, name: str, card: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let expected = parse_card(name, 0, card)?
+    for i in 1..m.devices.len() {
+        let d = m.devices[i]
+        if d.name == name && d.wg == expected.wg && d.id == expected.id {
+            admin_revoke(dir, name)?
+            return
+        }
+    }
+}
+
+/// Compare a pending enrollment with the actual admin-signed map after interruption.
+priv fn policy_match(dir: str, name: str, card: str, segment: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !valid_name(segment) || segment == "all" { fail Error.Usage }
+    let m = admin_map(dir)?
+    let expected = parse_card(name, 0, card)?
+    for i in 1..m.devices.len() {
+        let d = m.devices[i]
+        if d.name != name || d.wg != expected.wg || d.id != expected.id { continue }
+        for j in 0..m.segments.len() {
+            if m.segments[j] == segment && d.segments == (1u64 << j.to_u32()) { return }
+        }
+    }
+    fail Error.UnknownPeer
+}

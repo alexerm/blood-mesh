@@ -21,6 +21,10 @@
 *.card
 *.bloodmesh
 *.guest.png
+*.enroll
+*.enroll.png
+enrollment-tls/
+ledger.sqlite*
 admin.pub
 member
 .DS_Store

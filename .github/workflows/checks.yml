@@ -22,6 +22,37 @@ jobs:
         run: |
           ACTION_TEST_DIR="$(mktemp -d)" node --test ci/action-test/action.test.js
           node android/liquid.test.cjs
+  enrollment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Build the installed CLI with a static engine
+        run: |
+          mkdir -p .blood
+          release/build.sh .blood amd64
+          cp .blood/mesh-linux-amd64 .blood/mesh-core
+          go -C rootless build -mod=readonly -o ../.blood/mesh-rootless .
+          go -C ci/broker build -mod=readonly -o ../../.blood/mesh-verify-oidc ./cmd/mesh-verify-oidc
+          PREFIX="$PWD/.blood/testing" cli/install.sh --built
+      - name: Test enrollment policies, OIDC, transport and 100-device rollout
+        run: |
+          export MESH_CLI="$PWD/.blood/testing/bin/mesh"
+          python3 cli/test_transport.py
+          python3 cli/test_device_status.py
+          python3 cli/test_policy.py .blood/mesh-core
+          go -C ci/broker test -race -count=1 ./cmd/mesh-verify-oidc
+          python3 cli/test_fleet.py "$MESH_CLI"
+          python3 -m venv .blood/tools
+          .blood/tools/bin/pip install uv==0.13.6
+          export PATH="$PWD/.blood/tools/bin:$PATH"
+          python3 cli/test_enrollment.py "$MESH_CLI"
   go:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

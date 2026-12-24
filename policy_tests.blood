@@ -1,0 +1,67 @@
+namespace mesh
+
+test "a detached policy needs the original bytes and both signatures from this admin" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let admin = "${root}/admin"
+        let path = "${root}/policy"
+        write_private(path, b"office:100")?
+        policy_sign(admin, path)?
+        policy_verify(admin, path)?
+        assert try { policy_sign(admin, path)?; false } catch { _ => true }
+        // Public verification needs neither the network map nor the admin's private key.
+        let peer = "${root}/phone"
+        copy_file("${admin}/admin.pub", "${peer}/admin.pub")?
+        policy_verify(peer, path)?
+        assert try { policy_sign(peer, path)?; false } catch { _ => true }
+        flip(path, 0)?
+        assert try { policy_verify(admin, path)?; false } catch { _ => true }
+        flip(path, 0)?
+        for at in [0u64, 64] {
+            flip("${path}.sig", at)?
+            assert try { policy_verify(admin, path)?; false } catch { _ => true }
+            flip("${path}.sig", at)?
+        }
+        let other = t.join("other")?
+        test_folders(other)?
+        assert try { policy_verify("${other}/admin", path)?; false } catch { _ => true }
+        replace_file("${path}.sig", b"short")?
+        assert try { policy_verify(admin, path)?; false } catch { _ => true }
+    }
+}
+
+test "policy recovery checks the complete signed approval and its single segment" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let admin = "${root}/admin"
+        let key = load_key("${root}/phone")?
+        let card = own_card(key)?
+        assert try { policy_match(admin, "phone", card, "office")?; false } catch { _ => true }
+        admin_add(admin, "phone", card, "office")?
+        policy_match(admin, "phone", card, "office")?
+        assert try { policy_match(admin, "Phone", card, "office")?; false } catch { _ => true }
+        for bad in ["main", "Office", "all", "office,office", ""] {
+            assert try { policy_match(admin, "phone", card, bad)?; false } catch { _ => true }
+        }
+        for other in [DeviceKey { wg: key.wg, sign: random_key()? }, DeviceKey { wg: random_key()?, sign: key.sign }] {
+            let mismatch = own_card(other)?
+            assert try { policy_match(admin, "phone", mismatch, "office")?; false } catch { _ => true }
+        }
+        enable_sparse(admin)?
+        policy_match(admin, "phone", card, "office")?
+        admin_segments(admin, "phone", "office,main")?
+        assert try { policy_match(admin, "phone", card, "office")?; false } catch { _ => true }
+        policy_expire(admin, "phone", own_card(load_key("${root}/other")?)?)?
+        assert admin_map(admin)?.has_name("phone")
+        policy_expire(admin, "phone", card)?
+        policy_expire(admin, "phone", card)?
+        assert !admin_map(admin)?.has_name("phone")
+        assert try { policy_match(admin, "phone", card, "office")?; false } catch { _ => true }
+    }
+}

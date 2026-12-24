@@ -32,9 +32,12 @@ public final class Enrollment {
     public final String server;
     public final byte[] ticket;
 
-    private Enrollment(String server, byte[] ticket) {
+    final Policy policy;
+
+    private Enrollment(String server, byte[] ticket, Policy policy) {
         this.server = server;
         this.ticket = ticket;
+        this.policy = policy;
     }
 
     public static void scan(Activity activity) {
@@ -54,8 +57,9 @@ public final class Enrollment {
         return parse(data.getStringExtra(TEXT));
     }
 
-    private static Enrollment parse(String text) {
+    static Enrollment parse(String text) {
         if (text == null) throw new IllegalArgumentException("Invalid enrollment QR code");
+        if (text.startsWith(Policy.PREFIX)) return new Enrollment(null,null,Policy.parse(text));
         String[] parts = text.split(":", -1);
         if (parts.length != 5 || !parts[0].equals("bloodmesh") || !parts[1].equals("v1")) {
             throw new IllegalArgumentException("Invalid enrollment QR code");
@@ -83,7 +87,7 @@ public final class Enrollment {
                 .encodeToString(ticket).equals(parts[4])) {
             throw new IllegalArgumentException("Invalid enrollment ticket");
         }
-        return new Enrollment(parts[2] + ":" + parts[3], ticket);
+        return new Enrollment(parts[2] + ":" + parts[3], ticket, null);
     }
 
     private static boolean decimal(String value, int maxLength) {

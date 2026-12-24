@@ -22,9 +22,40 @@ The admin key stays on the owner's machine. Back up `~/.config/blood-mesh`
 securely. For a local Linux service run `mesh setup` on the server instead.
 Use a separate absolute `MESH_HOME` per network.
 
-## Join a device
+## Enroll one phone or a fleet
 
-**Personal device.** In [Android](android/README.md) choose **Permanent
+Choose an owner address reachable from the devices. Replace the example
+address in both commands. The HTTPS service runs on the machine with the
+admin key. The coordinator keeps its existing UDP port.
+
+```sh
+mesh invite office --count 100 --expires 24h --segment office --url https://192.0.2.10:8443
+mesh enrollment serve --bind 192.0.2.10
+```
+
+Distribute one private file per device from the printed directory using
+your device manager. On a client with the CLI installed, run
+
+```sh
+mesh enroll office-001.enroll
+mesh proxy
+```
+
+For a single Android phone, use `mesh invite phone --qr --expires 5m --segment office`
+with uv installed and the owner service running. Scan the generated QR,
+confirm the host and tap **Join**. The registration window closes after
+five minutes. An approved phone stays enrolled until removed.
+
+Use `mesh enrollment status --devices` to see claims, `mesh audit --json`
+to export enrollment events and `mesh remove office-001` to revoke a device.
+Check a client with `mesh status` or test an HTTP service through the local
+proxy with `mesh doctor --check web.home.mesh:8080`.
+
+[Enrollment policies, SSO and operations](ENROLLMENT.md) · [Android](android/README.md)
+
+## Manual approval and guest access
+
+**Offline approval.** In [Android](android/README.md) choose **Permanent
 access → Save device card**. On a Mac or Linux client install with
 `cli/install.sh` and run `mesh request phone.card`. Send the public card
 to the owner. On the owner's machine, outside the checkout, run
@@ -42,8 +73,8 @@ services between peers. The coordinator itself is outside the mesh.
 
 **Guest.** Run `mesh invite visitor --guest 1h` with uv installed. Scan
 the resulting private QR on Android. Anyone with a copy can join until
-expiry or revocation. Both workflows use the main segment by default.
-Choose a narrower group with `--segment NAME`.
+expiry or revocation. Guests default to the isolated `mesh-guests` segment.
+Grant a service with a rule or select an existing group with `--segment NAME`.
 
 **Revoke.** Run `mesh remove phone` or `mesh remove visitor` on the owner.
 If publishing fails, retry `mesh setup publish`. A coordinator with an

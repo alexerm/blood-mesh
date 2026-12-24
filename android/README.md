@@ -1,13 +1,42 @@
 # Blood Mesh for Android
 
 The pilot targets ARM64 phones running Android 9 or later and supports one
-network. Install the signed APK and select **Scan QR code** to use the camera
-or import an invitation image. Review the server and generated device name,
-tap **Join network** and approve Android's VPN prompt. This replaces any
-current VPN. Manual setup accepts a 148-byte ticket and an IPv4 address with
-a UDP port.
+network. Install the signed APK. Android's VPN prompt replaces any current VPN.
 
-## Permanent access
+## Join with a device invitation
+
+On Android 10 or later, select **Scan QR code** and scan your individual
+invitation or choose a saved QR image. Check the enrollment service with
+your admin, tap **Join** and approve the VPN prompt. To upgrade an existing
+guest connection, disconnect first and choose **Permanent access → Scan
+invitation** from the three-dot menu.
+
+The invitation pins the service certificate. The phone generates its own
+keys, sends the public card over HTTPS and verifies the signed profile before
+activating it. Keep the QR private and delete its image after enrollment.
+If the connection drops, tap **Try again** or scan the same invitation on
+the same phone. The pending device keys survive the retry.
+
+The invitation deadline limits registration. The policy controls the
+device's membership separately. Guest QR codes still use a temporary ticket.
+For a guest, review the server and device name and tap **Join network**.
+Manual guest setup accepts a 148-byte ticket and an IPv4 address with a UDP port.
+
+### Issue device invitations
+
+On the owner machine, choose an HTTPS address reachable by the phones.
+For example, replace the example IP with the owner machine’s address.
+
+```sh
+mesh invite office --segment office --count 100 --expires 24h --qr --url https://192.0.2.1:8443
+mesh enrollment serve --bind 0.0.0.0
+```
+
+Distribute one PNG per phone through a trusted channel. Each matching
+`.enroll` file grants the same access as its QR image. Keep the enrollment
+service available during registration.
+
+## Manual permanent access
 
 1. Tap **Permanent access** and **Save device card**. For an existing guest
    connection, disconnect first and choose **Permanent access** from the
@@ -102,6 +131,22 @@ From the Android directory, set `MESH_BIN` to the absolute path of the host
 `gradle testDebugUnitTest`. With both paths set, the tests exercise the
 native key and signature checks, a disposable foreground coordinator and
 the owner CLI. Without them, the corresponding integration checks are skipped.
+
+## Test policy enrollment
+
+After installing the current owner CLI, run these from the repository root.
+Adjust both paths for a custom installation prefix.
+
+```sh
+export MESH_CLI="$HOME/.local/bin/mesh"
+export MESH_BIN="$HOME/.local/lib/blood-mesh/mesh-core"
+uv run android/test-policy.py
+```
+
+The test starts a disposable loopback network, decodes a real QR image and
+exercises the Android enrollment client against the owner’s TLS service.
+It checks that a second request from the same phone recovers its profile
+and a different phone cannot reuse the invitation.
 
 ## Local acceptance test
 

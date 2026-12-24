@@ -88,6 +88,8 @@ class Enrollment(unittest.TestCase):
             return p.returncode == 0 and json.loads(p.stdout)['server_connected']
         client = run(self.phone, *proxy, background=True)
         self.eventually(client, connected)
+        self.assertTrue(json.loads(run(self.phone,'status','--json'))['server_connected'])
+        self.assertIn('Connected',run(self.phone,'doctor'))
         self.stop(client)
         run(self.owner, 'invite', 'guest', '--guest', '1h')
         self.assertTrue((self.owner/'guest.guest.png').is_file())

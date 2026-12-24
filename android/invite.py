@@ -29,6 +29,13 @@ def invitation(address: str, ticket: bytes) -> str:
 
 
 def main() -> None:
+    import sys
+    if len(sys.argv) == 3 and sys.argv[1] == '--batch':
+        for path in Path(sys.argv[2]).glob('*.enroll'):
+            image = qrcode.make(path.read_text().strip())
+            with path.with_suffix('.png').open('xb') as f:
+                image.save(f, format='PNG')
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("address", help="coordinator IPv4:port")
     parser.add_argument("ticket", type=Path, help="148-byte ticket file")

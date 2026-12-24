@@ -21,9 +21,11 @@ if [[ ${1:-} != --built ]]; then
   mkdir -p .blood
   blood build --release -o .blood/mesh-core
   (cd rootless && go build -mod=readonly -trimpath -o ../.blood/mesh-rootless .)
+  (cd ci/broker && go build -mod=readonly -trimpath -o ../../.blood/mesh-verify-oidc ./cmd/mesh-verify-oidc)
 fi
 install -m 755 .blood/mesh-core .blood/mesh-rootless setup/mesh-setup setup/mesh-server "$lib/"
-install -m 644 android/invite.py "$lib/"
+install -m 755 .blood/mesh-verify-oidc "$lib/"
+install -m 644 android/invite.py cli/policies.py cli/transport.py cli/device_status.py "$lib/"
 for arch in arm64 amd64; do
   if [[ -f .blood/mesh-linux-$arch ]]; then install -m 755 ".blood/mesh-linux-$arch" "$lib/"; fi
 done

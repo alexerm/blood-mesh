@@ -156,6 +156,12 @@ priv const USAGE: str = "usage:
   mesh card DIR                print the card of the keys that DIR already has
   mesh identity DIR            print this device's address and name when the signed list in DIR approves
                                both of its keys. A device that joined with a ticket has none
+  mesh policy-sign DIR FILE    sign an enrollment policy with the admin keys, creating FILE.sig
+  mesh policy-verify DIR FILE  verify FILE.sig against FILE and DIR/admin.pub
+  mesh policy-expire DIR NAME CARD
+                               remove this approval if the name and both keys still match
+  mesh policy-match DIR NAME CARD SEGMENT
+                               check one exact device approval in the signed admin map
   mesh init DIR NAME SERVER_CARD [NET]
                                create a network and its admin key. NET is a private /16 such as
                                10.77.0.0 (default: a random one). Devices are called DEVICE.NAME.mesh
@@ -234,6 +240,14 @@ pub fn main() -> u8 {
                 show_card(a[1])?
             } else if a.len() == 2 && a[0] == "identity" {
                 show_identity(a[1])?
+            } else if a.len() == 3 && a[0] == "policy-sign" {
+                policy_sign(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "policy-verify" {
+                policy_verify(a[1], a[2])?
+            } else if a.len() == 4 && a[0] == "policy-expire" {
+                policy_expire(a[1], a[2], a[3])?
+            } else if a.len() == 5 && a[0] == "policy-match" {
+                policy_match(a[1], a[2], a[3], a[4])?
             } else if (a.len() == 4 || a.len() == 5) && a[0] == "init" {
                 admin_init(a[1], a[2], a[3], if a.len() == 5 { a[4] } else { "" })?
             } else if a.len() == 6 && a[0] == "route" {

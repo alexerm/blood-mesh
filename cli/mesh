@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Blood Mesh owner and device commands. Native networking runs in mesh-core."""
+
 import argparse
 import base64
 import fcntl
@@ -13,13 +14,13 @@ import subprocess as sp
 import sys
 import tempfile
 
-LIB = Path(__file__).resolve().parents[1] / 'lib' / 'blood-mesh'
-CORE = LIB / 'mesh-core'
-HOME = Path(os.environ.get('MESH_HOME', Path.home()/'.config/blood-mesh'))
-ADMIN = HOME/'admin'
-DEVICE = HOME/'device'
-PENDING = HOME/'pending'
-SETUP = LIB/'mesh-setup'
+LIB = Path(__file__).resolve().parents[1] / "lib" / "blood-mesh"
+CORE = LIB / "mesh-core"
+HOME = Path(os.environ.get("MESH_HOME", Path.home() / ".config/blood-mesh"))
+ADMIN = HOME / "admin"
+DEVICE = HOME / "device"
+PENDING = HOME / "pending"
+SETUP = LIB / "mesh-setup"
 
 
 def core(*args):
@@ -27,10 +28,10 @@ def core(*args):
 
 
 def endpoint(value):
-    host, sep, port = value.partition(':')
+    host, sep, port = value.partition(":")
     if not sep or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
-        raise ValueError('invalid server port')
-    return f'{ipaddress.IPv4Address(host)}:{int(port)}'
+        raise ValueError("invalid server port")
+    return f"{ipaddress.IPv4Address(host)}:{int(port)}"
 
 
 def fingerprint(data):
@@ -40,167 +41,335 @@ def fingerprint(data):
 def verify(data, expected, label):
     code = fingerprint(data)
     if expected is None:
-        expected = input(f'Check the {label} code on the other device. Enter it here: ')
+        expected = input(f"Check the {label} code on the other device. Enter it here: ")
     if expected.strip().lower() != code:
-        raise ValueError(f'{label} code mismatch')
+        raise ValueError(f"{label} code mismatch")
 
 
 def output(path, data):
-    with path.open('xb') as f:
+    with path.open("xb") as f:
         f.write(data)
-    print(f'{path}   Verification code {fingerprint(data)}')
+    print(f"{path}   Verification code {fingerprint(data)}")
 
 
 def request(args):
     if DEVICE.exists():
-        raise ValueError('already enrolled, choose a fresh MESH_HOME')
-    card = core('card' if PENDING.exists() else 'keygen', PENDING)
+        raise ValueError("already enrolled, choose a fresh MESH_HOME")
+    card = core("card" if PENDING.exists() else "keygen", PENDING)
     output(args.output, card)
 
 
 def publish():
     try:
-        sp.run([SETUP, 'publish'], check=True)
-    except sp.CalledProcessError:
-        sys.exit('Signed map saved locally. Retry with mesh setup publish before using it.')
+        sp.run([SETUP, "publish"], check=True, timeout=60, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+    except (sp.CalledProcessError, sp.TimeoutExpired):
+        raise RuntimeError("Signed map saved locally. Retry mesh setup publish.") from None
 
 
 def invite(args):
-    server = endpoint((HOME/'endpoint').read_text().strip())
+    server = endpoint((HOME / "endpoint").read_text().strip())
     name = args.name
-    if not name.isascii() or not name.replace('-', '').isalnum() or name.lower() == 'network':
-        raise ValueError('choose a device name with letters, digits and hyphens')
-    path = args.output or (HOME/(name+'.guest.png') if args.guest else Path(name+'.bloodmesh'))
+    if not name.isascii() or not name.replace("-", "").isalnum() or name.lower() == "network":
+        raise ValueError("choose a device name with letters, digits and hyphens")
+    path = args.output or (
+        HOME / (name + ".guest.png") if args.guest else Path(name + ".bloodmesh")
+    )
     if path.exists() or path.is_symlink() or not path.parent.is_dir():
-        raise ValueError(f'choose a new output file: {path}')
+        raise ValueError(f"choose a new output file: {path}")
     if args.guest:
-
-        if not shutil.which('uv'):
-            raise ValueError('guest QR generation requires uv')
-        core('ticket', ADMIN, name, args.guest, '0', args.segment)
-        ticket = ADMIN/(name+'.ticket')
-        sp.run(['uv', 'run', LIB/'invite.py', server, ticket, path], check=True)
+        policies.duration(args.guest)
+        if not shutil.which("uv"):
+            raise ValueError("guest QR generation requires uv")
+        if not args.segment:
+            args.segment = "mesh-guests"
+            core("isolate", ADMIN, args.segment, "on")
+            print("Guests are isolated. Add a mesh rule to grant access to a service.")
+        core("ticket", ADMIN, name, args.guest, "0", args.segment)
+        ticket = ADMIN / (name + ".ticket")
+        sp.run(["uv", "run", LIB / "invite.py", server, ticket, path], check=True)
         publish()
-        print(f'{path} grants reusable access for {args.guest}. Keep it private.')
+        print(f"{path} grants reusable access for {args.guest}. Keep it private.")
         return
     card = args.card.read_bytes()
-    verify(card, args.verify, 'device')
-    if len(card) != 129 or not card.endswith(b'\n') or len(bytes.fromhex(card.decode())) != 64:
-        raise ValueError('invalid device card')
-    used = HOME/'approved-cards'
+    verify(card, args.verify, "device")
+    if len(card) != 129 or not card.endswith(b"\n") or len(bytes.fromhex(card.decode())) != 64:
+        raise ValueError("invalid device card")
+    used = HOME / "approved-cards"
     used.mkdir(exist_ok=True)
-    receipt = used/hashlib.sha256(bytes.fromhex(card.decode())).hexdigest()
+    receipt = used / hashlib.sha256(bytes.fromhex(card.decode())).hexdigest()
     if receipt.exists():
-        raise ValueError('already approved this card, create fresh device keys')
-    core('add', ADMIN, name, card.decode().strip(), args.segment)
+        raise ValueError("already approved this card, create fresh device keys")
+    core("add", ADMIN, name, card.decode().strip(), args.segment)
     receipt.touch(exist_ok=False)
-    signed = (ADMIN/'network.map').read_bytes()
-    if signed.startswith(b'BMDIR5!!'):
-        core('export', ADMIN, name)
-        signed = (ADMIN/(name+'.map')).read_bytes()
-    profile = dict(version=1, server=server,
-                   admin=base64.b64encode((ADMIN/'admin.pub').read_bytes()).decode(),
-                   map=base64.b64encode(signed).decode())
-    output(path, json.dumps(profile, separators=(',', ':')).encode())
+    output(path, policies.profile(CORE, ADMIN, name, server))
     publish()
 
 
 def connect(args):
-    if DEVICE.exists() or not (PENDING/'device.key').is_file():
-        raise ValueError('need an unused device request from mesh request')
-    with args.profile.open('rb') as f:
+    if DEVICE.exists() or not (PENDING / "device.key").is_file():
+        raise ValueError("need an unused device request from mesh request")
+    with args.profile.open("rb") as f:
         data = f.read(2**20 + 1)
     if len(data) > 2**20:
-        raise ValueError('profile exceeds 1 MiB')
-    verify(data, args.verify, 'profile')
+        raise ValueError("profile exceeds 1 MiB")
+    verify(data, args.verify, "profile")
+    install_profile(data)
+
+
+def install_profile(data):
     obj = json.loads(data)
-    if not isinstance(obj, dict) or obj.get('version') != 1:
-        raise ValueError('unsupported profile')
-    server = endpoint(obj['server'])
+    if not isinstance(obj, dict) or obj.get("version") != 1:
+        raise ValueError("unsupported profile")
+    server = endpoint(obj["server"])
     with tempfile.TemporaryDirectory(dir=HOME) as tmp:
-        stage = Path(tmp)/'device'
+        stage = Path(tmp) / "device"
         stage.mkdir()
-        shutil.copyfile(PENDING/'device.key', stage/'device.key')
-        for field, filename in [('admin', 'admin.pub'), ('map', 'network.map')]:
-            (stage/filename).write_bytes(base64.b64decode(obj[field], validate=True))
-        (stage/'endpoint').write_text(server+'\n')
-        identity = core('identity', stage).decode().strip()
+        shutil.copyfile(PENDING / "device.key", stage / "device.key")
+        for field, filename in [("admin", "admin.pub"), ("map", "network.map")]:
+            (stage / filename).write_bytes(base64.b64decode(obj[field], validate=True))
+        (stage / "endpoint").write_text(server + "\n")
+        identity = core("identity", stage).decode().strip()
         stage.rename(DEVICE)
-    (PENDING/'device.key').unlink()
+    (PENDING / "device.key").unlink()
     PENDING.rmdir()
-    print(f'Enrolled {identity} via {server}. Run mesh proxy to connect.')
+    print(f"Enrolled {identity} via {server}. Run mesh proxy to connect.")
+
+
+def enroll(args):
+    if DEVICE.exists():
+        raise ValueError("already enrolled. Run mesh status or choose another MESH_HOME.")
+    with args.invitation.open() as f:
+        invitation = transport.parse(f.read(4096).strip())
+    payload = {}
+    if "token" in invitation:
+        if args.identity or args.login:
+            raise ValueError("this invitation uses a single-use token")
+        payload["token"] = invitation["token"]
+    else:
+        if args.login:
+            issuer, client = args.login
+            token = (
+                sp.check_output(
+                    [LIB / "mesh-verify-oidc", "login"],
+                    input=json.dumps(dict(issuer=issuer, audience=client)).encode(),
+                )
+                .decode()
+                .strip()
+            )
+        elif args.identity:
+            with args.identity.open() as f:
+                token = f.read(32000).strip()
+        else:
+            raise ValueError("supply --login ISSUER CLIENT_ID or --identity FILE")
+        payload.update(policy=invitation["policy"], identity=token)
+    payload["card"] = (
+        core("card" if (PENDING / "device.key").exists() else "keygen", PENDING).decode().strip()
+    )
+    install_profile(transport.post(invitation, payload))
+
+
+def manage(args):
+    store = policies.Store(HOME, CORE, publish)
+    if args.command == "invite":
+        store.issue(args)
+    elif args.command == "audit":
+        for event in store.history(args.limit):
+            print(
+                json.dumps(event)
+                if args.json
+                else "  ".join(str(v) for v in event.values() if v is not None)
+            )
+    elif args.action == "serve":
+        store.serve(args.bind)
+    elif args.action == "close":
+        store.close(args.name)
+        print(f"{args.name} closed to new devices. Existing memberships remain active.")
+    elif args.action == "status":
+        rows = store.status(args.devices)
+        if args.json:
+            print(json.dumps(rows))
+            return
+        if not rows:
+            print("No policies yet. Run mesh invite --count 1 --qr --url https://HOST:8443")
+        for r in rows:
+            state = (
+                "closed"
+                if r["closed"]
+                else "expired"
+                if r["expired"]
+                else "full"
+                if r["used"] == r["count"]
+                else "open"
+            )
+            left = r["count"] - r["used"] if state == "open" else 0
+            print(
+                f"{r['name']}  {r['segment']}  {state}  {r['used']}/{r['count']} claimed  {left} available"
+            )
+            for d in r.get("devices", []):
+                print(f"  {d['name']}  {d['state']}")
 
 
 def main():
     os.umask(0o077)
     argv = sys.argv[1:]
     os.environ.update(MESH_HOME=str(HOME), MESH_BIN=str(CORE), MESH_LIBEXEC=str(LIB))
-    if argv == ['skill']:
+    if argv == ["skill"]:
         sys.stdout.buffer.write(SKILL)
         return
-    if argv[:1] == ['setup']:
+    if argv[:1] == ["setup"]:
         os.execv(SETUP, [SETUP, *argv[1:]])
-    if argv[:1] == ['proxy']:
-        server = endpoint((DEVICE/'endpoint').read_text().strip())
-        helper = LIB/'mesh-rootless'
-        p = argparse.ArgumentParser(prog='mesh proxy')
-        p.add_argument('--listen', default='127.0.0.1:1080')
-        os.execv(helper, [helper, '-mesh', CORE, '-dir', DEVICE, '-server', server,
-                          '-listen', p.parse_args(argv[1:]).listen])
-    advanced = ['setup','skill','proxy','request','invite','connect','remove']
-    if argv == ['native-help']:
-        os.execv(CORE, [CORE, '--help'])
-    if argv and argv[0] not in advanced + ['-h','--help']:
+    if argv[:1] == ["proxy"]:
+        helper = LIB / "mesh-rootless"
+        p = argparse.ArgumentParser(prog="mesh proxy")
+        p.add_argument("--listen", default="127.0.0.1:1080")
+        options = p.parse_args(argv[1:])
+        if not (DEVICE / "endpoint").exists():
+            raise ValueError("enroll first with mesh enroll FILE")
+        server = endpoint((DEVICE / "endpoint").read_text().strip())
+        os.execv(
+            helper,
+            [helper, "-mesh", CORE, "-dir", DEVICE, "-server", server, "-listen", options.listen],
+        )
+    global policies, transport
+    sys.path.insert(0, str(LIB))
+    import policies
+    import transport
+    import device_status
+
+    if argv[:1] == ["doctor"] or (
+        argv[:1] == ["status"] and (len(argv) == 1 or argv[1].startswith("-"))
+    ):
+        raise SystemExit(device_status.show(HOME, CORE, argv))
+    advanced = [
+        "setup",
+        "skill",
+        "proxy",
+        "request",
+        "invite",
+        "connect",
+        "remove",
+        "enroll",
+        "enrollment",
+        "audit",
+        "doctor",
+    ]
+    if argv == ["native-help"]:
+        os.execv(CORE, [CORE, "--help"])
+    if argv and argv[0] not in advanced + ["-h", "--help"]:
+        writers = {
+            "add",
+            "segments",
+            "route",
+            "unroute",
+            "revoke",
+            "ticket",
+            "isolate",
+            "rule",
+            "sparse",
+            "export",
+            "policy-expire",
+        }
+        if (
+            argv[0] in writers
+            and len(argv) > 1
+            and Path(argv[1]).resolve() == ADMIN.resolve()
+            and ADMIN.exists()
+        ):
+            with policies.locked(HOME):
+                raise SystemExit(sp.call([CORE, *argv]))
         os.execv(CORE, [CORE, *argv])
-    if argv == ['invite']:
-        name = input('Device name: ').strip()
-        card = input('Device card path (leave empty for a temporary guest QR): ').strip()
-        if card:
-            argv = ['invite', name, '--card', str(Path(card).expanduser())]
-        else:
-            argv = ['invite', name, '--guest', input('Guest lifetime [1h]: ').strip() or '1h']
-    p = argparse.ArgumentParser(prog='mesh', epilog='Run mesh native-help for native networking commands.')
-    sub = p.add_subparsers(dest='command', required=True)
+    if argv == ["invite"]:
+        name = input("Device name: ").strip()
+        argv = ["invite", name, "--count", "1", "--qr", "--expires", "5m"]
+        if not (HOME / "enrollment-tls/url").exists():
+            argv += [
+                "--url",
+                input("Owner HTTPS address reachable by the phone (https://HOST:8443): ").strip(),
+            ]
+    p = argparse.ArgumentParser(
+        prog="mesh", epilog="Run mesh native-help for native networking commands."
+    )
+    sub = p.add_subparsers(dest="command", required=True)
     for name in advanced[:3]:
         sub.add_parser(name)
-    sub.add_parser('request').add_argument('output', type=Path)
-    i = sub.add_parser('invite')
-    i.add_argument('name')
-    mode = i.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--card', type=Path)
-    mode.add_argument('--guest', metavar='DURATION')
-    i.add_argument('--segment', default='main')
-    i.add_argument('--output', type=Path)
-    c = sub.add_parser('connect')
-    c.add_argument('profile', type=Path)
+    sub.add_parser("request").add_argument("output", type=Path)
+    i = sub.add_parser("invite")
+    i.add_argument("name", nargs="?")
+    policies.options(i)
+    mode = i.add_mutually_exclusive_group()
+    mode.add_argument("--card", type=Path)
+    mode.add_argument("--guest", metavar="DURATION")
+    i.add_argument("--segment")
+    i.add_argument("--output", type=Path)
+    c = sub.add_parser("connect")
+    c.add_argument("profile", type=Path)
     for cmd in [i, c]:
-        cmd.add_argument('--verify', metavar='CODE')
-    sub.add_parser('remove').add_argument('name')
+        cmd.add_argument("--verify", metavar="CODE")
+    sub.add_parser("remove").add_argument("name")
+    sub.add_parser("status")
+    sub.add_parser("doctor")
+    client = sub.add_parser("enroll", help="redeem an invitation on this device")
+    client.add_argument("invitation", type=Path)
+    auth = client.add_mutually_exclusive_group()
+    auth.add_argument("--identity", type=Path, help="private file containing an OIDC ID token")
+    auth.add_argument("--login", nargs=2, metavar=("ISSUER", "CLIENT_ID"))
+    service = sub.add_parser("enrollment", help="serve, inspect or close policies")
+    actions = service.add_subparsers(dest="action", required=True)
+    actions.add_parser("serve").add_argument("--bind", default="127.0.0.1")
+    actions.add_parser("close").add_argument("name")
+    status = actions.add_parser("status")
+    status.add_argument("--devices", action="store_true")
+    audit = sub.add_parser("audit", help="export enrollment events")
+    audit.add_argument("--limit", type=int, default=100)
+    for view in (audit, status):
+        view.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
-    if not HOME.is_absolute() or HOME == Path('/') or HOME.is_symlink():
-        raise ValueError('set MESH_HOME to an absolute private directory')
+    if not HOME.is_absolute() or HOME == Path("/") or HOME.is_symlink():
+        raise ValueError("set MESH_HOME to an absolute private directory")
     HOME.mkdir(parents=True, exist_ok=True)
     if HOME.stat().st_uid != os.getuid() or HOME.stat().st_mode & 0o022:
-        raise ValueError('MESH_HOME must be private and owned by you')
-    with (HOME/'.enrollment-lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.command == 'remove':
-            core('revoke', ADMIN, args.name)
+        raise ValueError("MESH_HOME must be private and owned by you")
+    if args.command in ("enrollment", "audit"):
+        return manage(args)
+    if args.command == "invite":
+        if not args.guest:
+            args.segment = args.segment or "main"
+        if not args.card and not args.guest:
+            return manage(args)
+        if (
+            not args.name
+            or args.count is not None
+            or args.url
+            or args.qr
+            or policies.selector(args)
+            or "--expires" in argv
+            or args.membership != "permanent"
+        ):
+            p.error("supply a name and use --guest or --card separately from policy options")
+    if args.command == "enroll":
+        with (HOME / ".device-lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return enroll(args)
+    with policies.locked(HOME):
+        if args.command == "remove":
+            core("revoke", ADMIN, args.name)
+            if (HOME / "policies/ledger.sqlite").exists():
+                policies.Store(HOME, CORE, publish).removed(args.name)
             publish()
-        elif args.command in ('request', 'connect', 'invite'):
-            {'request': request, 'connect': connect, 'invite': invite}[args.command](args)
+        elif args.command in ("request", "connect", "invite"):
+            {"request": request, "connect": connect, "invite": invite}[args.command](args)
         else:
-            p.error('see mesh --help')
+            p.error("see mesh --help")
 
 
 SKILL = None  # Populated by cli/install.sh.
 if SKILL is None:
-    SKILL = Path(__file__).with_name('SKILL.md').read_bytes()
+    SKILL = Path(__file__).with_name("SKILL.md").read_bytes()
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
         main()
     except sp.CalledProcessError as e:
         sys.exit(e.returncode)
-    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as e:
-        sys.exit(f'mesh: {e}')
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as e:
+        sys.exit(f"mesh: {e}")

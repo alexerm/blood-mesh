@@ -362,7 +362,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         description.setVisibility(ready || running || first ? View.VISIBLE : View.GONE);
         description.setText(online() ? network : running ? value("server") :
                 ready ? value("name") + " · " + network :
-                "Scan a guest invitation or request permanent access.");
+                "Scan an invitation from your network admin.");
         fields.setVisibility(hasTicket ? View.VISIBLE : View.GONE);
         above.setVisibility(first || ready && !online() ? View.INVISIBLE : View.GONE);
         below.setVisibility(above.getVisibility());
@@ -479,7 +479,24 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         } else if (Enrollment.handles(request)) {
             try {
                 Enrollment qr = Enrollment.result(request, result, data);
-                if (qr == null || joined() || active()) return;
+                if (qr == null || !canEnroll() || importing) return;
+                if (qr.policy!=null) {
+                    if (android.os.Build.VERSION.SDK_INT < 29) {
+                        message("This invitation needs Android 10 or later. Ask your admin for a device profile.");
+                        return;
+                    }
+                    Sheet consent = new Sheet(this,"Join this network?");
+                    consent.note(qr.policy.host());
+                    consent.note("This service will register this phone using its public keys. Only join an invitation from a trusted admin.");
+                    if (joined()) consent.note("Joining replaces your current guest connection.");
+                    consent.actions("Join",()->claim(qr.policy));
+                    consent.show();
+                    return;
+                }
+                if (joined()) {
+                    message("Choose a device invitation to replace guest access.");
+                    return;
+                }
                 File tmp = new File(getFilesDir(), "invite.tmp");
                 try {
                     Files.write(tmp.toPath(), qr.ticket);
@@ -511,7 +528,11 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             return;
         }
         Sheet sheet = new Sheet(this,"Permanent access");
-        sheet.note("Send your public device card to the network admin. They’ll return a profile for this phone.");
+        if (joined()) sheet.option("qr","Scan invitation","Register this phone",()->{
+            sheet.dismiss();
+            Enrollment.scan(this);
+        });
+        sheet.note("For manual approval, send your device card to the admin. They’ll return a profile for this phone.");
         sheet.option("phone","Save device card","",()->{
             sheet.dismiss();
             startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -573,36 +594,81 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         },"personal-enrollment").start();
     }
 
+    private void claim(Policy policy) {
+        if (!canEnroll() || importing) return;
+        importing = true;
+        render();
+        description.setText(getString(R.string.registering_device,policy.host()));
+        new Thread(()->{
+            Runnable done;
+            try {
+                enrollment.resumePending();
+                String card=new String(enrollment.card(),java.nio.charset.StandardCharsets.US_ASCII).trim();
+                byte[] profile=policy.post(card);
+                Personal.Approval approval;
+                try {
+                    approval=enrollment.verify(profile);
+                } catch (Exception e) {
+                    throw new java.security.GeneralSecurityException();
+                }
+                done=()->activate(approval);
+            } catch (Policy.Refusal e) {
+                done=e.retry ? ()->retryClaim(policy)
+                        : ()->message("This invitation is invalid, expired or already used. Ask your admin for a new one.");
+            } catch (javax.net.ssl.SSLException | java.security.GeneralSecurityException e) {
+                done=()->message("Couldn’t verify the enrollment service or profile. Check the invitation with your admin.");
+            } catch (Exception e) {
+                done=()->retryClaim(policy);
+            }
+            Runnable result=done;
+            runOnUiThread(()->{
+                importing=false;
+                if (isDestroyed() || isFinishing()) return;
+                render();
+                if (canEnroll()) result.run();
+            });
+        },"device-enrollment").start();
+    }
+
+    private void retryClaim(Policy policy) {
+        Sheet retry=new Sheet(this,"Registration interrupted");
+        retry.note("Check your connection to " + policy.host() + ". Retrying uses the same device keys.");
+        retry.actions("Try again",()->claim(policy));
+        retry.show();
+    }
+
     private void confirmProfile(Personal.Approval approval) {
         Sheet confirm = new Sheet(this,"Join as " + approval.name + "?");
         confirm.note("Server " + approval.server + "\nDevice address " + approval.ip);
         confirm.note("Confirm this code with your admin over a separate channel before joining.");
         confirm.note(approval.code);
         if (joined()) confirm.note("Permanent access replaces your current guest connection.");
-        confirm.actions("Join",()->{
-            if (!canEnroll()) return;
-            try {
-                enrollment.accept(approval);
-                if (!prefs.edit().remove("exit").remove("network").remove("exitBlocked")
-                        .remove("peers").remove("detail").remove("state").putBoolean("wanted",false)
-                        .putBoolean("joined",true).putBoolean("personal",true)
-                        .putString("name",approval.name).putString("address",approval.ip)
-                        .putString("server",approval.server).commit()) throw new IOException();
-            } catch (IOException e) {
-                message("Couldn’t save this profile. Try importing it again.");
-                return;
-            }
-            try {
-                delete(invite);
-                delete(new File(getFilesDir(),"device"));
-            } catch (IOException e) {
-                message("Profile saved. Forget this network to remove old guest files.");
-                return;
-            }
-            render();
-            connect();
-        });
+        confirm.actions("Join",()->activate(approval));
         confirm.show();
+    }
+
+    private void activate(Personal.Approval approval) {
+        if (!canEnroll()) return;
+        try {
+            enrollment.accept(approval);
+            if (!prefs.edit().remove("exit").remove("network").remove("exitBlocked")
+                    .remove("peers").remove("detail").remove("state").putBoolean("wanted",false)
+                    .putBoolean("joined",true).putBoolean("personal",true)
+                    .putString("name",approval.name).putString("address",approval.ip)
+                    .putString("server",approval.server).commit()) throw new IOException();
+        } catch (IOException e) {
+            message("Couldn’t save this profile. Open the invitation again.");
+            return;
+        }
+        try {
+            delete(invite);
+            delete(new File(getFilesDir(),"device"));
+        } catch (IOException e) {
+            message("Profile saved. Forget this network to remove old guest files.");
+            return;
+        }
+        render();
+        connect();
     }
 
     private void importTicket(Uri uri) {
