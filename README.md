@@ -1,25 +1,33 @@
 ![Blood Mesh · Self-hosted private networking](blood-mesh.svg)
 
-## Your laptop belongs on your network. A CI runner needs 15 minutes.
+## Your laptop stays connected. Your tests get 15 minutes.
 
-Blood Mesh connects your devices and CI jobs over a private network you host.
-Give a GitHub Actions workflow access to Postgres for one test run. Keep SSH
-on the same server off limits.
+Imagine you push a change to your app. GitHub Actions starts a temporary
+machine called a **test runner**. It needs to reach your private Postgres
+database to check that the app still works.
 
-![Example policy. A laptop has ongoing access. A GitHub Actions job can connect to PostgreSQL for 15 minutes. SSH stays blocked.](access.svg)
+With **Blood Mesh**, you can give the runner a 15-minute pass to the
+database while keeping remote login blocked. Your laptop keeps its own access.
 
-The runner proves its identity with GitHub OIDC. You keep Postgres off the
-public internet and reusable VPN keys out of your repository.
+![Your laptop keeps database access. The GitHub Actions test runner loses database access after 15 minutes. Remote login stays blocked throughout.](access.svg)
 
-**What if the runner crashes before cleanup?** The peers enforce the ticket
-deadline themselves, even if the coordinator goes offline.
+**Even if the test runner crashes**, the other devices enforce the deadline
+themselves. The coordinator can be offline when the ticket expires.
+
+You host the network. GitHub signs a fresh identity token for each run,
+so you can keep the database private and reusable VPN keys out of your repository.
 
 <details>
-<summary><strong>See the policy for this workflow</strong></summary>
+<summary><strong>Set up temporary database access for GitHub Actions</strong></summary>
 
-On the [network owner](#start-a-network), replace the example repository,
-numeric IDs and enrollment URL with yours. The target is an enrolled peer
-named `db`. Mesh controls network access. Postgres still checks database credentials.
+In this example, the tests live in `.github/workflows/tests.yml` in the
+`acme/api` repository. Only runs of that workflow on the `main` branch
+qualify for this policy. The enrolled server is named `db`, and Postgres
+listens on TCP port 5432.
+
+On the [network owner's machine](#start-a-network), substitute your repository,
+numeric IDs, branch, workflow filename and enrollment URL. The policy allows
+up to 20 concurrent tickets. Postgres still checks database credentials.
 
 ```sh
 mesh enrollment ci backend-tests \
