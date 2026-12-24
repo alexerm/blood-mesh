@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="232" viewBox="0 0 1000 232" role="img" aria-labelledby="title">
+  <title id="title">Example access to a private database server</title>
+  <rect width="1000" height="232" rx="18" fill="#10131c"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" fill="#f3f5fa" font-size="26">
+    <g fill="#a5aec2" font-size="17" font-weight="600" letter-spacing="2">
+      <text x="34" y="38">WHO</text><text x="422" y="38">PRIVATE SERVER</text><text x="740" y="38">ACCESS</text>
+    </g>
+    <path d="M32 55H968 M32 112H968 M32 168H968" stroke="#313543"/>
+    <g fill="none" stroke="#bfc6da" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="36" y="73" width="28" height="18" rx="2"/><path d="M32 96h36"/>
+      <path d="M36 131l9 8-9 8m16 0h12 M36 187l9 8-9 8m16 0h12"/>
+    </g>
+    <g transform="translate(0 92)">
+      <text x="88">Laptop</text><text x="422" font-family="monospace" font-size="24">db:5432</text>
+      <text x="556" fill="#adb6ca" font-size="22">Postgres</text>
+      <g fill="none" stroke="#62e3bc" stroke-width="3">
+        <path d="M261 -9h120m-10 -9 10 9-10 9"/>
+      </g>
+      <text x="740" fill="#62e3bc" font-weight="600">Until removed</text>
+    </g>
+    <g transform="translate(0 148)">
+      <text x="88">tests.yml</text><text x="422" font-family="monospace" font-size="24">db:5432</text>
+      <text x="556" fill="#adb6ca" font-size="22">Postgres</text>
+      <g fill="none" stroke="#62e3bc" stroke-width="3">
+        <path d="M261 -9h120m-10 -9 10 9-10 9"/>
+      </g>
+      <text x="740" fill="#62e3bc" font-weight="600">15 minutes</text>
+    </g>
+    <g transform="translate(0 204)">
+      <text x="88">tests.yml</text><text x="422" font-family="monospace" font-size="24">db:22</text>
+      <text x="556" fill="#adb6ca" font-size="22">SSH</text>
+      <g fill="none" stroke="#ff697d" stroke-width="3">
+        <path d="M261 -9h54m29 0h37" stroke-dasharray="6 6"/><path d="M322 -16l14 14m0 -14l-14 14"/>
+      </g>
+      <text x="740" fill="#ff697d" font-weight="600">Blocked</text>
+    </g>
+  </g>
+</svg>

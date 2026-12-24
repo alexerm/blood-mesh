@@ -1,29 +1,50 @@
 ![Blood Mesh · Self-hosted private networking](blood-mesh.svg)
 
-<p align="center">
-  <a href="#try-a-local-network"><strong>Try the demo</strong></a> ·
-  <a href="#join-a-network">Join a network</a> ·
-  <a href="#start-a-network">Start a network</a> ·
-  <a href="ci/action/README.md">GitHub Actions</a> ·
-  <a href="SECURITY.md">Security</a>
-</p>
+## Your laptop belongs on your network. A CI runner needs 15 minutes.
 
-Give your laptop access to a private dashboard. Let a GitHub Actions job reach
-Postgres for 15 minutes. Keep both services off the public internet.
+Blood Mesh connects your devices and CI jobs over a private network you host.
+Give a GitHub Actions workflow access to Postgres for one test run. Keep SSH
+on the same server off limits.
 
-**Blood Mesh** connects Linux, macOS and Android devices over encrypted
-peer-to-peer links. You run the coordinator and decide who can reach each
-service. When a direct connection fails, your coordinator relays the encrypted packets.
+![Example policy. A laptop has ongoing access. A GitHub Actions job can connect to PostgreSQL for 15 minutes. SSH stays blocked.](access.svg)
+
+The runner proves its identity with GitHub OIDC. You keep Postgres off the
+public internet and reusable VPN keys out of your repository.
+
+**What if the runner crashes before cleanup?** The peers enforce the ticket
+deadline themselves, even if the coordinator goes offline.
+
+<details>
+<summary><strong>See the policy for this workflow</strong></summary>
+
+On the [network owner](#start-a-network), replace the example repository,
+numeric IDs and enrollment URL with yours. The target is an enrolled peer
+named `db`. Mesh controls network access. Postgres still checks database credentials.
+
+```sh
+mesh enrollment ci backend-tests \
+  --repository acme/api --repository-id 123456 --owner-id 98765 \
+  --ref refs/heads/main --workflow tests.yml \
+  --allow db:5432 --lifetime 15m --max-concurrent 20 \
+  --url https://enrollment.example.com:8443
+```
+
+[Configure the owner](ci/broker/README.md) · [Add the GitHub Action](ci/action/README.md)
+
+</details>
+
+[Try the demo](#try-a-local-network) · [Connect a device](#join-a-network) · [Host a network](#start-a-network) · [Enroll 100 devices](ENROLLMENT.md#managed-devices)
 
 > [!IMPORTANT]
-> **Source alpha.** Use disposable test networks. The protocol and privileged
-> helpers still need independent review. [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
+> **Source alpha** for Linux, macOS and Android. Use disposable test networks while the protocol and privileged helpers await independent review.
+> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
 ## Try a local network
 
-Watch four jobs join at once, move from the web segment to the database
-segment, then lose access when you revoke their ticket. The demo also pauses
-the coordinator to check that peers enforce ticket expiry on their own.
+**Watch a ticket expire with the coordinator paused.** The Docker demo uses
+a 25-second ticket so you can see the cutoff. It also starts four jobs at
+once, moves them between segments and revokes their access while the
+approved devices keep talking. Everything runs on your machine.
 
 Run on Linux or Docker Desktop with Linux containers. You'll need Git, Bash,
 Docker and permission to give the test containers `NET_ADMIN` and `/dev/net/tun`.
@@ -36,8 +57,21 @@ nat-test/build.sh .blood/demo
 bash nat-test/tickets.sh rules .blood/demo/mesh
 ```
 
-Look for **“approved devices are not affected”** at the end. The demo removes
-its containers and network on exit. The Linux binary stays in `.blood/demo`.
+From a local run (timings vary):
+
+```text
+ok    rules: a job joins with a 25 s ticket (0.1s)
+ok    rules: server stopped: laptop drops the job when the ticket ends, after 26s
+ok    rules: laptop and web closed its tunnels themselves
+ok    rules: the job's program ends with a message
+ok    rules: the other jobs go on (0.1s)
+ok    rules: ticket revoked: its jobs are cut off after 0.7s
+ok    rules: nobody can join with it any more
+ok    rules: approved devices are not affected (0.1s)
+```
+
+The demo removes its containers and network on exit. The Linux binary stays
+in `.blood/demo`.
 
 ## What would you like to connect?
 
@@ -150,6 +184,10 @@ retries pending removals. [Verify that access has ended](SECURITY.md#revocation)
 before treating a removal as complete.
 
 ## How it works
+
+Peers connect directly whenever their networks allow it. Otherwise your
+coordinator relays the encrypted traffic. You can run the whole network
+on your own infrastructure.
 
 The owner signs a network map containing devices, segments, routes and access
 rules. Each peer verifies that signature. The coordinator distributes the map
