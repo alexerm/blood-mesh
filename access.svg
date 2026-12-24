@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="594" viewBox="0 0 1200 594" role="img" aria-labelledby="title desc">
-  <title id="title">Only the sandbox loses database access after 15 minutes</title>
-  <desc id="desc">The laptop and the AI sandbox can both reach Postgres at first. When the ticket expires the sandbox link breaks, while the laptop remains connected. The sandbox never gets SSH access.</desc>
+  <title id="title">The GitHub Actions runner loses database access after 15 minutes</title>
+  <desc id="desc">The laptop and the GitHub Actions runner can both reach Postgres. When the ticket expires only the laptop stays connected. SSH stays blocked for the runner.</desc>
   <defs>
     <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
       <circle cx="2" cy="2" r="1.25" fill="#141522"/>
@@ -56,7 +56,7 @@
       <use xlink:href="#scout" x="113" y="381"/>
       <use xlink:href="#server" x="491" y="278"/>
       <text x="113" y="269">Your laptop</text>
-      <text x="113" y="477">AI sandbox</text>
+      <text x="127" y="477">CI runner</text>
       <text x="491" y="395">Postgres</text>
     </g>
   </defs>
@@ -77,6 +77,6 @@
       <path d="M267 358l46 46m0-46-46 46" stroke="#ff5033" stroke-width="12"/>
       <use xlink:href="#scene"/>
     </g>
-    <text x="600" y="566">The sandbox never gets SSH access.</text>
+    <text x="600" y="566">The GitHub Actions runner cannot log in over SSH.</text>
   </g>
 </svg>

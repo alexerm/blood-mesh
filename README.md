@@ -2,82 +2,125 @@
 
 ## Private networking for humans, machines and AI agents
 
-Connect your laptop, phone, servers and disposable sandboxes to a network
-you own. Give each one access to the services it needs, for as long as it needs them.
+Reach your staging app, open a production dashboard or drive a coding agent
+running in a remote sandbox. Keep those services off the public internet.
 
-**Self-hosted · Open source · Post-quantum cryptography**
+**You run the network.** Devices connect directly when they can. Your own
+coordinator relays encrypted traffic when they can't.
 
-[Try the demo](#try-a-local-network) · [Host a network](#start-a-network) · [Join a network](#join-a-network) · [Enroll 100 devices](ENROLLMENT.md#managed-devices)
+[Try the demo](#try-a-local-network) · [Host a network](#start-a-network) · [Connect a device](#join-a-network) · [Set up GitHub Actions](ci/broker/README.md)
 
 > [!IMPORTANT]
-> **Source alpha** for Linux, macOS and Android. Use disposable test networks while the protocol and privileged helpers await independent review.
+> **Open source · Source alpha · Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
 > [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
-## Give an AI agent 15 minutes to debug a slow query
+## Keep staging and production private
 
-Your dashboard takes ten seconds to load. You ask a coding agent to find
-the bottleneck, but the test database sits inside your private network.
+Let the whole team try a new build on staging. Give the on-call engineer
+access to the production dashboard. Keep the database and SSH ports closed
+to everyone else.
 
-With Blood Mesh, you can give the agent’s Linux sandbox a **15-minute pass
-to Postgres**. The sandbox can reach the database port, while SSH and every
-other service on that server stay off limits.
+[Port rules](OPERATIONS.md#open-single-ports-only) let you grant access to
+a single service. On your laptop, you can route just your browser through
+[Mesh's local proxy](rootless.md) and leave the rest of your traffic alone.
 
-![Your laptop keeps database access. The AI agent’s sandbox loses database access after 15 minutes. Remote login stays blocked throughout.](access.svg)
+## Run the agent in a sandbox. Drive it from your laptop.
 
-When the ticket expires, the database server cuts off the sandbox’s connection.
-Your laptop keeps working. Even if the agent crashes or the coordinator goes
-offline, the server enforces the deadline on its own.
+Start a coding agent on a remote Linux machine. Open its web UI from your
+laptop, give it a task, then load the app it built in your browser. The agent
+and its preview server can both stay on private addresses.
 
-The ticket covers every process in the sandbox. Use a fresh sandbox and a
-read-only Postgres account for the investigation. Your agent platform starts
-the sandbox, and the shell script below connects it to Mesh.
+**Set up the template once. Every new sandbox joins at boot.** Put the
+Mesh binary in your Linux image and have the platform mount a reusable
+ticket as a secret. Each sandbox generates its own keys and gets its own
+private IP. Bind the agent's authenticated UI to that address.
+
+In a [local Docker test](nat-test/sandbox-start.sh), four sandboxes started
+together. **All four answered in under a second.** From each sandbox's first
+boot command to a TCP reply on the laptop, it took 96 to 146 ms. The peers
+shared one host, with Mesh and the ticket already in place.
 
 <details>
-<summary><strong>Give a Linux sandbox temporary access to Postgres</strong></summary>
+<summary><strong>Set up a sandbox template or connect a running sandbox</strong></summary>
 
-On the [network owner's machine](#start-a-network), start with an enrolled
-database server named `db` and a fresh segment named `query-check`. The first
-two commands isolate that segment and allow TCP connections to Postgres.
-The ticket's 15 minutes start when you issue it.
+When you [invite your laptop](#2-invite-a-device), use `--segment workspace`
+in place of `--segment office`. Use a separate segment and ticket for each
+group of mutually trusted sandboxes. Everyone in this open segment can
+reach each other's listening ports, including those on your laptop.
+
+On the owner, issue a private ticket and publish the map. The hour starts
+when you create the ticket.
 
 ```sh
 admin="${MESH_HOME:-$HOME/.config/blood-mesh}/admin"
-mesh isolate "$admin" query-check on
-mesh rule "$admin" query-check db tcp/5432
-mesh ticket "$admin" diagnosis 15m 0 query-check
+mesh ticket "$admin" workspace-pass 1h 0 workspace
 mesh setup publish
 ```
 
-From the source checkout, use the [sandbox helper](release/sandbox.sh) to send
-the binary and ticket over SSH. Replace the example coordinator IP and SSH
-destination. The sandbox needs root or passwordless sudo and `/dev/net/tun`.
-Use `arm64` instead of `amd64` for an ARM sandbox.
+**For a template**, mount `workspace-pass.ticket` at `/run/secrets/ticket`
+when the sandbox starts. Give each instance a unique `SANDBOX_NAME` and
+empty state directory. Keep tickets and device state out of snapshots.
+Run this at first boot with root privileges, `NET_ADMIN` and `/dev/net/tun`.
+Substitute your coordinator's address and the UID and GID of a dedicated
+non-root user for `1000:1000`.
 
 ```sh
-release/sandbox.sh .blood/mesh-linux-amd64 "$admin/diagnosis.ticket" \
-  192.0.2.10:51820 query-agent ssh user@sandbox
+set -eu
+mkdir -m 700 /var/lib/mesh
+mesh join /var/lib/mesh 192.0.2.10:51820 /run/secrets/ticket "$SANDBOX_NAME"
+chown -R 1000:1000 /var/lib/mesh
+exec mesh up /var/lib/mesh 192.0.2.10:51820 mesh0
 ```
 
-Keep the ticket private. Anyone with a copy can join until it expires or
-you revoke it. Run `mesh remove diagnosis` on the owner to end access early.
-[How port rules work](OPERATIONS.md#open-single-ports-only)
+All instances share the ticket's deadline. Rotate the mounted secret for
+future launches. Revoking the old ticket cuts off every sandbox using it
+once you publish the change.
+
+**For a running sandbox**, use the [SSH helper](release/sandbox.sh) from
+the [owner checkout](#start-a-network). Replace the coordinator address
+and SSH destination. The sandbox needs root or passwordless sudo and
+`/dev/net/tun`. Use `arm64` for an ARM sandbox.
+
+```sh
+release/sandbox.sh .blood/mesh-linux-amd64 "$admin/workspace-pass.ticket" \
+  192.0.2.10:51820 agent ssh user@sandbox
+```
+
+For example, if the network is named `home` and your agent listens on its mesh
+IP at port 8080, open `http://agent.home.mesh:8080` in a browser configured
+to use [Mesh with proxy DNS](#join-a-network). Keep the ticket private.
+Anyone with a copy can join until it expires or you run `mesh remove workspace-pass`
+and publish the change.
 
 </details>
 
-## A private network you can run yourself
+## Let GitHub Actions prove which job is asking
 
-- **Bring your own server.** Run `mesh setup --ssh user@server` after the
-  [owner install](#start-a-network). Your admin key stays with you. Devices
-  connect directly when possible and use your encrypted relay otherwise.
-- **Bring a whole team.** Scan a QR code on Android, sign in with
-  [SSO](ENROLLMENT.md#sso-and-workload-identity) on a laptop, or issue
-  [100 individual invitations](ENROLLMENT.md#managed-devices) in one command.
-- **Bring your build jobs.** Every GitHub Actions run can trade a fresh
-  identity token for a short-lived ticket. Keep reusable VPN keys out of
-  your repository.
-- **Run on small machines.** The [static Linux engine](OPERATIONS.md#linux-containers-and-ci-jobs)
-  is about 5 to 6 MB on ARM64 and x86-64, including on Alpine. The full CLI
-  and optional helpers ship separately.
+Give the integration tests on your main branch **15 minutes to reach staging
+Postgres**. A different workflow in the same repository gets no access from
+that policy. Neither does a run from a different branch.
+
+Tell Mesh **which repository, workflow and branch** you trust and **which
+ports** that workflow can reach. GitHub signs a fresh identity token for
+each run. Mesh verifies it and issues a short-lived ticket. You can keep
+reusable VPN keys out of your repository.
+
+![A laptop keeps access to staging Postgres. A GitHub Actions runner gets 15 minutes of database access and no SSH access.](access.svg)
+
+The [GitHub Action](ci/action/README.md) releases the ticket when the job
+finishes. If the runner crashes, peers enforce the deadline themselves,
+even when the coordinator is offline.
+
+**Get to the first test faster.** [Build Mesh once](OPERATIONS.md#linux-containers-and-ci-jobs)
+and skip compilation on every CI run. A fresh runner downloads just **5.3 MB
+on ARM64** or **5.8 MB on x86-64** from your artifact store. Bake the static
+Linux binary into your runner image to skip the download too.
+
+In [one GitHub Actions run](https://github.com/alexerm/blood-mesh/actions/runs/51654215010/job/159667447016),
+**four containers joined in 0.3 seconds**. The [demo](nat-test/tickets.sh)
+timed container startup through address assignment on one host, with the
+binary and a shared ticket ready. Download, GitHub identity verification
+and the first service connection are separate steps.
 
 <details>
 <summary><strong>Set up temporary database access for GitHub Actions</strong></summary>
@@ -103,6 +146,25 @@ mesh enrollment ci backend-tests \
 [Configure the owner](ci/broker/README.md) · [Add the GitHub Action](ci/action/README.md)
 
 </details>
+
+## Choose where your traffic exits
+
+Scan a QR code on your Android phone or [enroll your laptop](#join-a-network).
+On the road, choose an approved Linux machine at home or in the office as your
+[exit gateway](OPERATIONS.md#send-internet-traffic-through-a-device).
+Public IPv4 traffic leaves through that machine's internet connection.
+
+Use **Exit gateway** in the [Android app](android/README.md) or
+`mesh exit DIR NAME` with the full tunnel on Linux or macOS.
+The app-specific SOCKS proxy is a separate option.
+
+## Bridge two meshes
+
+Keep your lab and office under separate administration. When the lab needs
+an office service, [connect the two meshes](OPERATIONS.md#bridge-two-networks)
+through a Linux gateway approved by both owners. Reach the other side by
+name, such as `db.work.mesh`, even when the networks use overlapping address
+ranges. [Aliases](OPERATIONS.md#bridge-two-networks) handle the overlap.
 
 ## Try a local network
 
@@ -139,16 +201,6 @@ ok    rules: approved devices are not affected (0.1s)
 
 The demo removes its containers and network on exit. The Linux binary stays
 in `.blood/demo`.
-
-## What would you like to connect?
-
-| | How it works |
-| --- | --- |
-| [A phone](android/README.md) | Scan a private QR code, confirm the owner and tap **Join**. The phone generates its own keys. |
-| [A fleet](ENROLLMENT.md#managed-devices) | Issue 100 individual invitations with one command. See who joined and remove a single device. |
-| [A CI job](ci/broker/README.md) | Match a GitHub workflow using OIDC. Give each run a short-lived ticket scoped to a service such as `db:5432`. |
-| [A single app](rootless.md) | Route selected TCP connections through a local SOCKS5 proxy. Other apps keep their usual network settings. |
-| [A private subnet](OPERATIONS.md#reach-a-private-network) | Use a Linux gateway to reach machines that can't run Mesh. Both the network admin and gateway owner approve the route. |
 
 ## Install the CLI
 
@@ -263,7 +315,8 @@ rules. Each peer verifies that signature. The coordinator distributes the map
 and helps peers find each other. It sees endpoints and traffic patterns, while
 the tunneled packets stay encrypted between peers.
 
-Written primarily in [Blood](https://github.com/anomalyco/blood), the engine extends the WireGuard handshake with ML-KEM-1024 key exchange
+Written primarily in [Blood](https://github.com/anomalyco/blood), the engine extends
+the WireGuard handshake with post-quantum ML-KEM-1024 key exchange
 and uses ML-DSA-87 device signatures. The [security model](SECURITY.md)
 covers the owner key, invitation handling and relay trust.
 
