@@ -1,0 +1,5 @@
+node_modules/
+frame.wasm
+.wrangler/
+.dev.vars
+.env

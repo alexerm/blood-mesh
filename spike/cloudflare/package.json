@@ -1,0 +1,11 @@
+{
+  "name": "mesh-relay-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 *.test.mjs",
+    "bench": "node bench.mjs"
+  },
+  "dependencies": { "ws": "8.23.1" },
+  "devDependencies": { "miniflare": "5.20261217.1" }
+}

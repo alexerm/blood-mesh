@@ -1,0 +1,5 @@
+Package {
+    name: "frame"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["valid_frame"] }
+}
