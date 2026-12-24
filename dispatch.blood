@@ -1,0 +1,146 @@
+/// Indexed server lookups. Call rebuild after changing the remote list and update after a
+/// remote's tunnel, address or online state changes.
+namespace mesh
+
+priv struct DispatchEntry { keys: Vec<str>, indices: Vec<u32>, addr: Option<std.sys.SocketAddr>, ip: u32, name: str }
+pub struct Dispatch {
+    keys: Map<str, Vec<u64>>,
+    indices: Map<u32, Vec<u64>>,
+    addrs: Map<std.sys.SocketAddr, Vec<u64>>,
+    ips: Map<u32, u64>,
+    names: Map<str, u64>,
+    entries: Vec<DispatchEntry>,
+}
+
+pub fn Dispatch.new() -> Dispatch {
+    Dispatch { keys: Map.new<str, Vec<u64>>(), indices: Map.new<u32, Vec<u64>>(), addrs: Map.new<std.sys.SocketAddr, Vec<u64>>(), ips: Map.new<u32, u64>(), names: Map.new<str, u64>(), entries: [] }
+}
+
+priv fn dispatch_add<K: std.Eq + std.Hash>(mut m: Map<K, Vec<u64>>, move key: K, i: u64) {
+    let list = m.remove(key) ?? []
+    if !list.contains(i) { list.push(i) }
+    m.insert(key, list)
+}
+
+priv fn dispatch_remove<K: std.Eq + std.Hash>(mut m: Map<K, Vec<u64>>, move key: K, i: u64) {
+    let list = m.remove(key) ?? return
+    let kept: Vec<u64> = []
+    for n in list { if n != i { kept.push(n) } }
+    if kept.len() > 0 { m.insert(key, kept) }
+}
+
+pub fn Dispatch.rebuild(mut d: Dispatch, remotes: Vec<Remote>) {
+    d = Dispatch.new()
+    for i in 0..remotes.len() { d.update(remotes, i) }
+}
+
+pub fn Dispatch.update(mut d: Dispatch, remotes: Vec<Remote>, i: u64) {
+    if i > d.entries.len() || i >= remotes.len() { return }
+    if i == d.entries.len() {
+        let name = dispatch_name(remotes[i].device.name)
+        d.ips.insert(remotes[i].device.ip, i)
+        d.names.insert(name.clone(), i)
+        d.entries.push(DispatchEntry { keys: [], indices: [], addr: .None, ip: remotes[i].device.ip, name })
+    }
+    let old = d.entries[i]
+    let keys: Vec<str> = []
+    for p in remotes[i].t.peers { keys.push(std.enc.hex_32(p.public)) }
+    let indices: Vec<u32> = []
+    if remotes[i].t.handshake is .Some(h) { indices.push(h.index) }
+    if remotes[i].t.current.live { indices.push(remotes[i].t.current.index) }
+    if remotes[i].t.previous.live { indices.push(remotes[i].t.previous.index) }
+    if remotes[i].t.next.live { indices.push(remotes[i].t.next.index) }
+    let addr = if remotes[i].online { remotes[i].addr } else { Option<std.sys.SocketAddr>.None }
+    if keys != old.keys {
+        for k in old.keys { dispatch_remove(mut d.keys, k.clone(), i) }
+        for k in keys { dispatch_add(mut d.keys, k.clone(), i) }
+    }
+    if indices != old.indices {
+        for n in old.indices { dispatch_remove(mut d.indices, n, i) }
+        for n in indices { dispatch_add(mut d.indices, n, i) }
+    }
+    if addr != old.addr {
+        if old.addr is .Some(a) { dispatch_remove(mut d.addrs, a, i) }
+        if addr is .Some(a) { dispatch_add(mut d.addrs, a, i) }
+    }
+    d.entries[i] = DispatchEntry { keys, indices, addr, ip: old.ip, name: old.name }
+}
+
+priv fn dispatch_name(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() { b.push_byte(lower(name.byte(i))) }
+    (try b.to_str()).unwrap_or("")
+}
+
+pub fn Dispatch.by_ip(d: Dispatch, ip: u32) -> Option<u64> { d.ips.lookup(ip) }
+pub fn Dispatch.by_name(d: Dispatch, name: str) -> Option<u64> { d.names.lookup(dispatch_name(name)) }
+
+/// Authenticates only when multiple tunnels have the same receiver index. The test does not
+/// advance replay windows or mutate the datagram.
+priv fn Tunnel.dispatch_auth(t: Tunnel, m: [u8]) -> bool needs { Native } {
+    if u32_le(m, 0) == 2 {
+        if t.handshake is .Some(h) {
+            let s = try h.finish(m)
+            if s is .Ok(session) { session.wipe(); return true }
+        }
+        return false
+    }
+    if u32_le(m, 0) != 4 { return false }
+    let index = u32_le(m, 4)
+    if t.current.live && t.current.index == index { return dispatch_data_auth(t.current, m) }
+    if t.next.live && t.next.index == index { return dispatch_data_auth(t.next, m) }
+    if t.previous.live && t.previous.index == index { return dispatch_data_auth(t.previous, m) }
+    false
+}
+
+priv fn dispatch_data_auth(s: Session, m: [u8]) -> bool needs { Native } {
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(m)
+    Native.open_in_place(s.recv[0..32], u64_le(m, 8), mut copy.slice_mut(16, copy.len())) == 0
+}
+
+pub fn Dispatch.route(d: Dispatch, remotes: Vec<Remote>, key: DeviceKey, m: [u8]) -> u64 needs { Native } fails { Error } {
+    if m.len < 32 { fail .BadPacket }
+    let kind = u32_le(m, 0)
+    if kind == 1 {
+        let public = open_initiation(key.wg, m)?.remote
+        let candidates = d.keys.lookup(std.enc.hex_32(public)) ?? fail .UnknownPeer
+        for i in candidates { if i < remotes.len() && remotes[i].t.knows(public) { return i } }
+        fail .UnknownPeer
+    }
+    if kind != 2 && kind != 4 { fail .BadPacket }
+    let index = u32_le(m, if kind == 2 { 8u64 } else { 4u64 })
+    let candidates = d.indices.lookup(index) ?? fail .BadPacket
+    if candidates.len() == 1 {
+        let i = candidates[0]
+        if i < remotes.len() && remotes[i].t.owns(m) { return i }
+        fail .BadPacket
+    }
+    for i in candidates { if i < remotes.len() && remotes[i].t.owns(m) && remotes[i].t.dispatch_auth(m) { return i } }
+    fail .BadPacket
+}
+
+pub fn Dispatch.relay(d: Dispatch, remotes: Vec<Remote>, fd: std.os.Fd, from: std.sys.SocketAddr, mut m: [u8]) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    if m.len < RELAY_HEADER { return .None }
+    let list = d.addrs.lookup(from)
+    let source = 0u32
+    let last = 0u64
+    if list is .Some(candidates) {
+        for i in candidates {
+            if i < remotes.len() && remotes[i].online && remotes[i].addr == .Some(from) && (source == 0 || i > last) {
+                source = remotes[i].device.ip
+                last = i
+            }
+        }
+    }
+    if source == 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(RELAY_UNKNOWN)
+        xmit(fd, from, b.view_of())
+        return .None
+    }
+    let i = d.by_ip(u32_le(m, 4)) ?? return .None
+    if i >= remotes.len() || !remotes[i].online || remotes[i].addr.is_none() { return .None }
+    put_u32_le(mut m, 4, source)
+    remotes[i].addr
+}

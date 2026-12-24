@@ -1,0 +1,378 @@
+/// Answers names such as `web.home.mesh`. Queries go to one address inside the mesh and are answered
+/// on the device itself. Names of a bridged mesh are asked through its gateway.
+namespace mesh
+
+/// The host number of the resolver in every mesh.
+priv const DNS_HOST: u32 = 0xfffd
+
+/// A name without the domain, and its address in the mesh.
+pub struct Host { pub name: str, pub ip: u32 }
+
+/// Another mesh behind a gateway: its name and the address of its resolver.
+pub struct OtherZone { pub name: str, pub server: u32 }
+
+/// `name` is the mesh's name, so its domain is `name.mesh`. `server` is the resolver's address.
+pub struct Zone { pub name: str, pub server: u32, pub hosts: Vec<Host>, pub others: Vec<OtherZone> }
+
+/// What to do with a packet for the resolver.
+pub enum DnsStep {
+    /// `out` holds the answer, a complete IPv4 packet for this machine.
+    Answer,
+    /// Send the packet, unchanged but for its destination, to this resolver.
+    Ask { server: u32 },
+    Drop,
+}
+
+/// Where the DNS message starts in an IPv4 packet, and where its first question starts.
+priv const DNS_AT: u64 = 28
+priv const DNS_QUESTION: u64 = 40
+/// Seconds that a resolver may keep an answer.
+priv const DNS_TTL: u32 = 5
+priv const DNS_NXDOMAIN: u8 = 3
+priv const DNS_NOTIMP: u8 = 4
+priv const DNS_REFUSED: u8 = 5
+
+priv fn u16_be(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
+
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// Whether the label at `at` is `s`, without case. The label lies inside `p`.
+priv fn label_is(p: [u8], at: u64, s: str) -> bool {
+    if p[at].to_u64() != s.len() { return false }
+    for i in 0..s.len() { if lower(p[at + 1 + i]) != lower(s.byte(i)) { return false } }
+    true
+}
+
+/// Whether `p` is an unfragmented UDP packet with a plain IPv4 header and room for a DNS header.
+priv fn is_dns_size(p: [u8]) -> bool { p.len >= DNS_QUESTION && p[0] == 0x45 && p[9] == 17 && p[6] & 0x3f == 0 && p[7] == 0 }
+
+/// Writes the answer to `p`, whose question ends at `end`. `record` is one answer, one authority or empty.
+priv fn dns_reply(p: [u8], end: u64, rcode: u8, answers: u16, authorities: u16, record: [u8], mut out: std.bytes.Bytes) {
+    let size = end + record.len
+    out.push_bytes(b"\x45\x00")
+    out.push_u16_be(size.to_u16())
+    out.push_bytes(b"\x00\x00\x40\x00\x40\x11\x00\x00")
+    out.push_bytes(p[16..20])
+    out.push_bytes(p[12..16])
+    let sum = checksum(out.view_of())
+    put_u16(mut out, 10, sum)
+    out.push_bytes(p[22..24])
+    out.push_bytes(p[20..22])
+    out.push_u16_be((size - 20).to_u16())
+    out.push_u16_be(0)
+    out.push_bytes(p[28..30])
+    // An authoritative answer that repeats the opcode and the RD bit.
+    out.push_byte(0x84 | (p[30] & 0x79))
+    out.push_byte(rcode)
+    out.push_u16_be(if end > DNS_QUESTION { 1u16 } else { 0u16 })
+    out.push_u16_be(answers)
+    out.push_u16_be(authorities)
+    out.push_u16_be(0)
+    out.push_bytes(p[DNS_QUESTION..end])
+    out.push_bytes(record)
+}
+
+/// Handles `p`, a complete IPv4 packet for `z.server`. Hosts have mesh addresses; an answer holds the
+/// ones this machine uses, see `Shim.local`.
+pub fn Zone.query(z: Zone, p: [u8], shim: Shim, mut out: std.bytes.Bytes) -> DnsStep {
+    out.clear()
+    if !is_dns_size(p) || u16_be(p, 2).to_u64() != p.len || u16_be(p, 22) != 53 || u16_be(p, 24).to_u64() != p.len - 20 || p[30] & 0x80 != 0 { return .Drop }
+    if p[30] & 0x78 != 0 {
+        dns_reply(p, DNS_QUESTION, DNS_NOTIMP, 0, 0, b"", mut out)
+        return .Answer
+    }
+    if u16_be(p, 32) != 1 { return .Drop }
+    // The last three labels: host, mesh name and "mesh".
+    let host = 0u64
+    let name = 0u64
+    let top = 0u64
+    let labels = 0u64
+    let at = DNS_QUESTION
+    while at < p.len && p[at] != 0 {
+        if p[at] > 63 { return .Drop }
+        host = name
+        name = top
+        top = at
+        labels += 1
+        at += 1 + p[at].to_u64()
+    }
+    let end = at + 5
+    if end > p.len || at - DNS_QUESTION > 254 { return .Drop }
+    let kind = u16_be(p, at + 1)
+    if labels >= 2 && u16_be(p, at + 3) == 1 && label_is(p, top, "mesh") {
+        if label_is(p, name, z.name) {
+            let record = std.bytes.Bytes.new()
+            let found = labels == 2
+            if labels == 3 {
+                for h in z.hosts {
+                    if !label_is(p, host, h.name) { continue }
+                    found = true
+                    if kind == 1 {
+                        record.push_bytes(b"\xc0\x0c\x00\x01\x00\x01")
+                        record.push_u32_be(DNS_TTL)
+                        record.push_u16_be(4)
+                        record.push_u32_be(shim.local(h.ip))
+                        dns_reply(p, end, 0, 1, 0, record.view_of(), mut out)
+                        return .Answer
+                    }
+                    break
+                }
+            }
+            // An SOA whose names all point at the domain in the question.
+            let domain = 0xc000u16 | (name - DNS_AT).to_u16()
+            record.push_u16_be(domain)
+            record.push_bytes(b"\x00\x06\x00\x01")
+            record.push_u32_be(DNS_TTL)
+            record.push_u16_be(24)
+            record.push_u16_be(domain)
+            record.push_u16_be(domain)
+            for v in [1u32, 3600, 600, 86400, DNS_TTL] { record.push_u32_be(v) }
+            dns_reply(p, end, if found { 0u8 } else { DNS_NXDOMAIN }, 0, 1, record.view_of(), mut out)
+            return .Answer
+        }
+        for o in z.others { if label_is(p, name, o.name) { return .Ask { server: o.server } } }
+    }
+    dns_reply(p, end, DNS_REFUSED, 0, 0, b"", mut out)
+    .Answer
+}
+
+/// Returns the unknown local host in a valid three-label question.
+pub fn Zone.missing_host(z: Zone, p: [u8]) -> Option<std.bytes.Bytes> {
+    if !is_dns_size(p) || u16_be(p, 2).to_u64() != p.len || u16_be(p, 22) != 53 || u16_be(p, 24).to_u64() != p.len - 20 || p[30] & 0xf8 != 0 || u16_be(p, 32) != 1 { return .None }
+    let host = DNS_QUESTION
+    let len = p[host].to_u64()
+    if len == 0 || len > 63 || host + 1 + len >= p.len { return .None }
+    let name = host + 1 + len
+    if p[name] > 63 || name + 1 + p[name].to_u64() >= p.len { return .None }
+    let top = name + 1 + p[name].to_u64()
+    if p[top] > 63 || top + 1 + p[top].to_u64() + 5 > p.len { return .None }
+    let end = top + 1 + p[top].to_u64()
+    if p[end] != 0 || u16_be(p, end + 3) != 1 || !label_is(p, name, z.name) || !label_is(p, top, "mesh") { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..len { bytes.push_byte(lower(p[host + 1 + i])) }
+    let s = (try std.bytes.to_str(bytes.view_of())).ok() ?? return .None
+    if !valid_name(s) { return .None }
+    for h in z.hosts { if label_is(p, host, h.name) { return .None } }
+    .Some(bytes)
+}
+
+priv fn put_u32_be(mut p: [u8], at: u64, v: u32) {
+    for i in 0..4u64 { p[at + i] = ((v >> (24 - 8 * i.to_u32())) & 0xff).to_u8() }
+}
+
+/// Sets the destination of a query, or the source of an answer, and drops its UDP checksum.
+/// The caller passes a packet with a plain 20-byte header.
+priv fn dns_readdress(mut p: [u8], at: u64, ip: u32) {
+    put_u32_be(mut p, at, ip)
+    p[10] = 0
+    p[11] = 0
+    let sum = checksum(p[0..20])
+    p[10] = (sum >> 8).to_u8()
+    p[11] = (sum & 0xff).to_u8()
+    p[26] = 0
+    p[27] = 0
+}
+
+/// Whether `p` is an answer from the resolver of another mesh.
+pub fn Zone.is_answer(z: Zone, p: [u8]) -> bool {
+    if p.len < DNS_QUESTION || p[21] != 53 || p[20] != 0 || !is_dns_size(p) { return false }
+    let from = u32_be(p, 12)
+    for o in z.others { if o.server == from { return true } }
+    false
+}
+
+/// Where the name at `at` ends, or `p.len` when it is malformed. A pointer ends a name and is not followed.
+priv fn skip_name(p: [u8], at: u64) -> u64 {
+    let i = at
+    while i < p.len {
+        if p[i] == 0 { return i + 1 }
+        if p[i] >= 0xc0 { return std.num.min<u64>(i + 2, p.len) }
+        if p[i] > 63 { return p.len }
+        i += 1 + p[i].to_u64()
+    }
+    p.len
+}
+
+/// Makes such an answer look like one from `z.server` and rewrites the addresses in it with `shim`.
+/// Returns false for an answer to drop. Another mesh may only name addresses in its own range, so
+/// that it cannot point a name at this machine or its local network.
+pub fn Zone.localize(z: Zone, mut p: [u8], shim: Shim) -> bool {
+    let from = u32_be(p, 12)
+    dns_readdress(mut p, 12, z.server)
+    let at = DNS_QUESTION
+    for _ in 0..u16_be(p, 32) {
+        at = skip_name(p, at) + 4
+        if at > p.len { return false }
+    }
+    for _ in 0..u16_be(p, 34) {
+        at = skip_name(p, at)
+        if at + 14 > p.len || u16_be(p, at) != 1 || u16_be(p, at + 2) != 1 || u16_be(p, at + 8) != 4 { return false }
+        let ip = u32_be(p, at + 10)
+        if !same_net(ip, from) { return false }
+        put_u32_be(mut p, at + 10, shim.local(ip))
+        at += 14
+    }
+    true
+}
+
+/// `m` in a UDP packet from 10.77.0.2 port 4660 to port 53 of 10.77.255.253.
+priv fn dns_packet(m: [u8]) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_bytes(b"\x45\x00\x00\x00\x00\x07\x00\x00\x40\x11\x00\x00\x0a\x4d\x00\x02\x0a\x4d\xff\xfd\x12\x34\x00\x35\x00\x00\xab\xcd")
+    p.push_bytes(m)
+    put_u16(mut p, 2, p.len().to_u16())
+    put_u16(mut p, 24, (p.len() - 20).to_u16())
+    let sum = checksum(p.view_of()[0..20])
+    put_u16(mut p, 10, sum)
+    p
+}
+
+/// A query for `name` with the id 0xbeef and the RD bit.
+priv fn dns_question(name: str, kind: u16) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(b"\xbe\xef\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+    if name != "" {
+        for l in name.split(".") {
+            m.push_byte(l.len().to_u8())
+            m.push_str(l)
+        }
+    }
+    m.push_byte(0)
+    m.push_u16_be(kind)
+    m.push_u16_be(1)
+    dns_packet(m.view_of())
+}
+
+priv fn test_zone() -> Zone {
+    Zone {
+        name: "Home", server: 0x0a4dfffd,
+        hosts: [Host { name: "web", ip: 0x0a4d0005 }, Host { name: "Laptop", ip: 0x0a4d0006 }, Host { name: "WEB", ip: 0x0a4d8007 }],
+        others: [OtherZone { name: "lab", server: 0x0a58fffd }, OtherZone { name: "home", server: 0x0a59fffd }],
+    }
+}
+
+/// 10.77.0.0/16 and 10.88.0.0/16 have local ranges.
+priv fn dns_shim() -> Shim {
+    Shim { aliases: [
+        Alias { real: Range { net: 0x0a4d0000, bits: 16 }, local: Range { net: 0x0a630000, bits: 16 } },
+        Alias { real: Range { net: 0x0a580000, bits: 16 }, local: Range { net: 0x0a640000, bits: 16 } },
+    ] }
+}
+
+/// The result code of the answer to `p`, after a check of everything that all answers share. 0xff means drop, 0xfe ask.
+priv fn dns_code(p: [u8], mut out: std.bytes.Bytes) -> u8 {
+    match test_zone().query(p, dns_shim(), mut out) {
+        .Drop => { assert out.len() == 0; return 0xff }
+        .Ask { .. } => { assert out.len() == 0; return 0xfe }
+        .Answer => {}
+    }
+    let o = out.view_of()
+    assert o[0] == 0x45 && u16_be(o, 2).to_u64() == o.len && u16_be(o, 24).to_u64() == o.len - 20 && checksum(o[0..20]) == 0
+    assert o[12..16] == p[16..20] && o[16..20] == p[12..16] && o[20..22] == p[22..24] && o[22..24] == p[20..22]
+    assert u16_be(o, 26) == 0 && o[28..30] == p[28..30] && o[30] == 0x84 | (p[30] & 0x79) && o[31] < 16 && u16_be(o, 38) == 0
+    o[31]
+}
+
+test "a query from dig gets the address of the first host with that name" {
+    let out = std.bytes.Bytes.new()
+    // dig 9.10.6: Web.Home.mesh A, with an OPT record.
+    let p = dns_packet(b"\x36\xec\x01\x20\x00\x01\x00\x00\x00\x00\x00\x01\x03\x57\x65\x62\x04\x48\x6f\x6d\x65\x04\x6d\x65\x73\x68\x00\x00\x01\x00\x01\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x00")
+    assert dns_code(p.view_of(), mut out) == 0
+    let o = out.view_of()
+    assert o.len == 75 && o[28..40] == b"\x36\xec\x85\x00\x00\x01\x00\x01\x00\x00\x00\x00"
+    assert o[40..59] == p.view_of()[40..59] && o[59..71] == b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04"
+    assert u32_be(o, 71) == dns_shim().local(0x0a4d0005)
+    assert dns_code(dns_question("lapTOP.hOMe.MESH", 1).view_of(), mut out) == 0
+    assert u32_be(out.view_of(), out.len() - 4) == dns_shim().local(0x0a4d0006)
+}
+
+test "names without an address get an SOA, and foreign names are asked or refused" {
+    let out = std.bytes.Bytes.new()
+    let kinds: Vec<u16> = [28, 65, 1, 1, 1, 6]
+    let codes: Vec<u8> = [0, 0, 3, 3, 0, 0]
+    let names: Vec<str> = ["web.home.mesh", "WEB.home.mesh", "we.home.mesh", "a.web.home.mesh", "home.mesh", "HOME.mesh"]
+    for i in 0..names.len() {
+        let p = dns_question(names[i], kinds[i])
+        assert dns_code(p.view_of(), mut out) == codes[i]
+        let o = out.view_of()
+        let end = p.len()
+        assert o[32..40] == b"\x00\x01\x00\x00\x00\x01\x00\x00" && o[40..end] == p.view_of()[40..end] && o.len == end + 36
+        // Its owner is the domain, 11 bytes before the end of the name.
+        let domain = 0xc000u16 | (end - 4 - 11 - 28).to_u16()
+        assert u16_be(o, end) == domain && o[end + 2..end + 12] == b"\x00\x06\x00\x01\x00\x00\x00\x05\x00\x18"
+        assert u16_be(o, end + 12) == domain && u16_be(o, end + 14) == domain && u32_be(o, end + 32) == 5
+    }
+    for name in ["example.com", "mesh", "", "web.home.mesh.com", "web.homes.mesh", "5.0.77.10.in-addr.arpa"] {
+        let p = dns_question(name, 1)
+        assert dns_code(p.view_of(), mut out) == DNS_REFUSED
+        assert out.len() == p.len() && out.view_of()[32..40] == b"\x00\x01\x00\x00\x00\x00\x00\x00"
+    }
+    for name in ["nas.LAB.mesh", "lab.mesh"] {
+        assert match test_zone().query(dns_question(name, 28).view_of(), dns_shim(), mut out) { .Ask { server } => server == 0x0a58fffd, _ => false }
+    }
+}
+
+test "malformed queries are dropped" {
+    let out = std.bytes.Bytes.new()
+    let good = dns_question("web.home.mesh", 1)
+    let p = good.view_of()
+    for n in 0..p.len { assert dns_code(p[0..n], mut out) == 0xff }
+    // The same with lengths that match, so that only the message is short.
+    for n in 28..p.len { assert dns_code(dns_packet(p[28..n]).view_of(), mut out) == 0xff }
+    // Version, header length, fragments, protocol, port, UDP length, QR, question count, labels.
+    let at: Vec<u64> = [0, 0, 6, 7, 9, 2, 23, 25, 30, 33, 33, 40, 40, 40]
+    let to: Vec<u8> = [0x65, 0x46, 0x20, 1, 6, 1, 54, 9, 0x81, 0, 2, 0xc0, 0x40, 63]
+    for i in 0..at.len() {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(p)
+        let b = bad.slice_mut(at[i], at[i] + 1)
+        b[0] = to[i]
+        assert dns_code(bad.view_of(), mut out) == 0xff
+    }
+    // A name of 255 bytes is the longest.
+    let l = "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggg"
+    let long = "${l}.${l}.${l}.${l[0..61]}"
+    assert dns_code(dns_question(long, 1).view_of(), mut out) == DNS_REFUSED
+    assert dns_code(dns_question("${long}a", 1).view_of(), mut out) == 0xff
+    let status = dns_packet(b"\xbe\xef\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert dns_code(status.view_of(), mut out) == DNS_NOTIMP && out.len() == 40
+}
+
+test "a query goes to another resolver, and its answer comes back with local addresses" {
+    let z = test_zone()
+    let shim = dns_shim()
+    let q = dns_question("nas.lab.mesh", 1)
+    let size = q.len()
+    dns_readdress(mut q.slice_mut(0, size), 16, 0x0a58fffd)
+    let b = q.view_of()
+    assert u32_be(b, 12) == 0x0a4d0002 && u32_be(b, 16) == 0x0a58fffd && checksum(b[0..20]) == 0 && u16_be(b, 26) == 0
+    assert !z.is_answer(b)
+    // Two addresses, the second under a name that points at itself.
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(b"\xbe\xef\x85\x00\x00\x01\x00\x02\x00\x00\x00\x00\x03nas\x03lab\x04mesh\x00\x00\x01\x00\x01")
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04\x0a\x58\x00\x09\xc0\x3e\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04\x0a\x58\x00\x0a")
+    let a = dns_packet(m.view_of())
+    let len = a.len()
+    put_u16(mut a, 20, 53)
+    put_u16(mut a, 22, 4660)
+    assert !z.is_answer(a.view_of())
+    dns_readdress(mut a.slice_mut(0, len), 12, 0x0a58fffd)
+    for n in 0..DNS_QUESTION { assert !z.is_answer(a.view_of()[0..n]) }
+    assert z.is_answer(a.view_of())
+    // The answer without its last bytes, or with one byte changed: an address outside the mesh, another
+    // record type, class or size, or counts that promise more than there is.
+    for n in DNS_QUESTION..len {
+        let c = std.bytes.Bytes.new()
+        c.push_bytes(a.view_of()[0..n])
+        assert !z.localize(mut c.slice_mut(0, n), shim)
+    }
+    for change in [(len - 4, 127u8), (len - 3, 89u8), (len - 13, 5u8), (len - 13, 28u8), (len - 11, 3u8), (len - 5, 3u8), (33u64, 2u8), (32u64, 255u8), (35u64, 3u8)] {
+        let c = a.clone()
+        let bytes = c.slice_mut(0, len)
+        bytes[change.0] = change.1
+        assert !z.localize(mut c.slice_mut(0, len), shim)
+    }
+    assert z.localize(mut a.slice_mut(0, len), shim)
+    let b = a.view_of()
+    assert u32_be(b, 12) == z.server && checksum(b[0..20]) == 0 && u32_be(b, len - 20) == shim.local(0x0a580009) && u32_be(b, len - 4) == shim.local(0x0a58000a)
+}

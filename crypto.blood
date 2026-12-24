@@ -1,0 +1,172 @@
+/// Typed wrappers over the OpenSSL shim.
+namespace mesh
+
+@derive(Eq, Show, Copy)
+pub enum Error { Crypto, Auth, BadPacket, Usage, Replayed, UnknownPeer, Unconfirmed, Exhausted, Expired, NotReady,
+    /// The reason is already on the screen.
+    Reported }
+
+pub shareable extern service Native {
+    priv fn random(mut out: [u8]) -> i32 = "bm_random"
+    priv fn wipe(mut b: [u8]) = "bm_wipe"
+    priv fn x25519_public(k: [u8], mut out: [u8]) -> i32 = "bm_x25519_public"
+    priv fn x25519(k: [u8], u: [u8], mut out: [u8]) -> i32 = "bm_x25519"
+    priv fn blake2s(d: [u8], mut out: [u8]) -> i32 = "bm_blake2s"
+    priv fn hmac(k: [u8], d: [u8], mut out: [u8]) -> i32 = "bm_hmac"
+    priv fn mac16(k: [u8], d: [u8], mut out: [u8]) -> i32 = "bm_mac16"
+    priv fn seal(k: [u8], ctr: u64, aad: [u8], pt: [u8], mut out: [u8]) -> i32 = "bm_seal"
+    priv fn open(k: [u8], ctr: u64, aad: [u8], ct: [u8], mut out: [u8]) -> i32 = "bm_open"
+    priv fn seal_in_place(k: [u8], ctr: u64, mut buf: [u8]) -> i32 = "bm_seal_in_place"
+    priv fn open_in_place(k: [u8], ctr: u64, mut buf: [u8]) -> i32 = "bm_open_in_place"
+    priv fn mlkem_keygen(mut seed: [u8], mut public: [u8]) -> i32 = "bm_mlkem_keygen"
+    priv fn mlkem_encap(public: [u8], mut ct: [u8], mut ss: [u8]) -> i32 = "bm_mlkem_encap"
+    priv fn mlkem_decap(seed: [u8], ct: [u8], mut ss: [u8]) -> i32 = "bm_mlkem_decap"
+    priv fn sig_public(alg: u32, seed: [u8], mut out: [u8]) -> i32 = "bm_sig_public"
+    priv fn sig_sign(alg: u32, seed: [u8], msg: [u8], mut out: [u8]) -> i32 = "bm_sig_sign"
+    priv fn sig_verify(alg: u32, public: [u8], msg: [u8], sig: [u8]) -> i32 = "bm_sig_verify"
+    priv fn packet_fd(name: [u8]) -> i32 = "bm_packet_fd"
+    priv fn tun_open(name: [u8]) -> i32 = "bm_tun_open"
+    priv fn system_start(tun: i32) -> i32 = "bm_system_start"
+    priv fn system_apply(fd: i32, text: [u8]) -> i32 = "bm_system_apply"
+    priv fn system_ranges(tun: i32, mut out: [u32]) -> i32 = "bm_system_ranges"
+    priv fn system_addresses(mut out: [u32]) -> i32 = "bm_system_addresses"
+    priv fn bypass(fd: i32, on: u32) -> i32 = "bm_bypass"
+    priv fn control_open(path: [u8]) -> i32 = "bm_control_open"
+    priv fn control_accept(fd: i32, mut b: [u8], mut len: [u32]) -> i32 = "bm_control_accept"
+    priv fn control_answer(client: i32, b: [u8]) = "bm_control_answer"
+    priv fn control_ask(path: [u8], request: [u8], mut out: [u8]) -> i32 = "bm_control_ask"
+    priv fn service_program(mut out: [u8]) -> i32 = "bm_service_program"
+    priv fn service_owner(path: [u8], mut out: [u32]) -> i32 = "bm_service_owner"
+    priv fn service_user(uid: u32, mut out: [u8]) -> i32 = "bm_service_user"
+    priv fn service_run(on: u32, name: [u8]) -> i32 = "bm_service_run"
+    priv fn service_log(path: [u8], uid: u32, gid: u32) -> i32 = "bm_service_log"
+    priv fn socket_buffers(fd: i32) = "bm_socket_buffers"
+    priv fn share_port(fd: i32) -> i32 = "bm_share_port"
+    priv fn link_open(port: u32, ip: u32, peer_port: u32) -> i32 = "bm_link_open"
+    priv fn link_close(fd: i32) = "bm_link_close"
+    priv fn drop_root(dir: [u8]) -> i32 = "bm_drop_root"
+    priv fn system_unblock() -> i32 = "bm_system_unblock"
+    priv fn udp_read(fd: i32, mut b: [u8], mut m: [u32]) -> i32 = "bm_udp_read"
+    priv fn udp_write(fd: i32, connected: u32, b: [u8], m: [u32]) -> i32 = "bm_udp_write"
+    priv fn tun_read(fd: i32, mut b: [u8], mut m: [u32]) -> i32 = "bm_tun_read"
+    priv fn tun_write(fd: i32, b: [u8], m: [u32]) = "bm_tun_write"
+}
+
+pub fn random_key() -> [u8; 32] needs { Native } fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    if Native.random(mut out[0..32]) != 0 { fail .Crypto }
+    out
+}
+
+/// Overwrites a key that is no longer needed. Copies the compiler made elsewhere can remain.
+pub fn wipe32(mut k: [u8; 32]) needs { Native } { Native.wipe(mut k[0..32]) }
+
+pub fn public_key(k: [u8; 32]) -> [u8; 32] needs { Native } fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    if Native.x25519_public(k[0..32], mut out[0..32]) != 0 { fail .Crypto }
+    out
+}
+
+pub fn dh(k: [u8; 32], u: [u8; 32]) -> [u8; 32] needs { Native } fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    if Native.x25519(k[0..32], u[0..32], mut out[0..32]) != 0 { fail .Crypto }
+    out
+}
+
+pub fn hash2(a: [u8], b: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(a)
+    buf.push_bytes(b)
+    let out: [u8; 32] = [0u8; 32]
+    if Native.blake2s(buf.view_of(), mut out[0..32]) != 0 { fail .Crypto }
+    out
+}
+
+pub fn hmac(k: [u8], d: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    if Native.hmac(k, d, mut out[0..32]) != 0 { fail .Crypto }
+    out
+}
+
+pub fn mac16(k: [u8], d: [u8]) -> [u8; 16] needs { Native } fails { Error } {
+    let out: [u8; 16] = [0u8; 16]
+    if Native.mac16(k, d, mut out[0..16]) != 0 { fail .Crypto }
+    out
+}
+
+/// A buffer of `n` zero bytes for a native call to fill.
+priv fn zeroed(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.resize(n, 0)
+    out
+}
+
+pub fn aead_seal(k: [u8; 32], ctr: u64, aad: [u8], pt: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let n = pt.len + 16
+    let out = zeroed(n)
+    if Native.seal(k[0..32], ctr, aad, pt, mut out.slice_mut(0, n)) != 0 { fail .Crypto }
+    out
+}
+
+pub fn aead_open(k: [u8; 32], ctr: u64, aad: [u8], ct: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if ct.len < 16 { fail .BadPacket }
+    let n = ct.len - 16
+    let out = zeroed(n)
+    if Native.open(k[0..32], ctr, aad, ct, mut out.slice_mut(0, n)) != 0 { fail .Auth }
+    out
+}
+
+/// ML-KEM-1024 private key, stored as its 64-byte seed, with its public key.
+pub struct KemKey { priv seed: [u8; 64], pub public: std.bytes.Bytes }
+
+pub struct KemSecret { pub ciphertext: std.bytes.Bytes, pub secret: [u8; 32] }
+
+pub fn KemKey.generate() -> KemKey needs { Native } fails { Error } {
+    let seed: [u8; 64] = [0u8; 64]
+    let public = zeroed(1568)
+    if Native.mlkem_keygen(mut seed[0..64], mut public.slice_mut(0, 1568)) != 0 { fail .Crypto }
+    KemKey { seed, public }
+}
+
+pub fn KemKey.wipe(mut key: KemKey) needs { Native } { Native.wipe(mut key.seed[0..64]) }
+
+pub fn kem_encap(public: [u8]) -> KemSecret needs { Native } fails { Error } {
+    let ciphertext = zeroed(1568)
+    let secret: [u8; 32] = [0u8; 32]
+    if Native.mlkem_encap(public, mut ciphertext.slice_mut(0, 1568), mut secret[0..32]) != 0 { fail .Crypto }
+    KemSecret { ciphertext, secret }
+}
+
+pub fn KemKey.decap(key: KemKey, ct: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    let secret: [u8; 32] = [0u8; 32]
+    if Native.mlkem_decap(key.seed[0..64], ct, mut secret[0..32]) != 0 { fail .Crypto }
+    secret
+}
+
+/// Signature algorithms. Network maps carry one signature of each.
+@derive(Copy)
+pub enum Sig { Ed25519, MlDsa87 }
+
+priv fn Sig.code(a: Sig) -> u32 { match a { .Ed25519 => 0, .MlDsa87 => 1 } }
+
+pub fn Sig.public_len(a: Sig) -> u64 { match a { .Ed25519 => 32, .MlDsa87 => 2592 } }
+
+pub fn Sig.len(a: Sig) -> u64 { match a { .Ed25519 => 64, .MlDsa87 => 4627 } }
+
+pub fn Sig.public(a: Sig, seed: [u8; 32]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let n = a.public_len()
+    let out = zeroed(n)
+    if Native.sig_public(a.code(), seed[0..32], mut out.slice_mut(0, n)) != 0 { fail .Crypto }
+    out
+}
+
+pub fn Sig.sign(a: Sig, seed: [u8; 32], msg: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let n = a.len()
+    let out = zeroed(n)
+    if Native.sig_sign(a.code(), seed[0..32], msg, mut out.slice_mut(0, n)) != 0 { fail .Crypto }
+    out
+}
+
+pub fn Sig.verify(a: Sig, public: [u8], msg: [u8], sig: [u8]) needs { Native } fails { Error } {
+    if Native.sig_verify(a.code(), public, msg, sig) != 0 { fail .Auth }
+}

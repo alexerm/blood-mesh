@@ -1,0 +1,453 @@
+/// The signed list of devices, segments, rules, routes and join tickets in a network. The admin key signs it; the
+/// coordination server only passes it on, so the server can neither add a device nor change one.
+///
+/// Segments divide a network like VLANs: two devices can connect only when they share one, or when a
+/// rule opens single ports between them. Every device enforces this itself, see rules.blood.
+namespace mesh
+
+priv const MAP_CONTEXT: [u8] = b"blood-mesh map v4"
+priv const ADMIN_PUBLIC_LEN: u64 = 2624
+priv const MAP_SIGNATURES: u64 = 4691
+
+priv const DEFAULT_SEGMENT: str = "main"
+priv const ALL_SEGMENTS: u64 = 0xffffffffffffffffu64
+priv const MAX_SEGMENTS: u64 = 64
+/// Devices the admin adds have host numbers below this. Those that join with a ticket pick one above.
+priv const FIRST_MEMBER: u32 = 0x8000
+/// New joiners use the high pool. Older tickets retain their original address range.
+priv const LARGE_MEMBER: u32 = 0xe000
+/// The address, inside its tunnel to the server, of a device that is still joining.
+priv const JOINING: u32 = 0xfffe
+priv const MAP_HEADER: u64 = 40
+priv const DEVICE_LEN: u64 = 76
+priv const TICKET_LEN: u64 = 120
+
+/// A device's name, address inside the network, WireGuard public key, signing key hash and segments,
+/// one bit each.
+@derive(Eq)
+pub struct Device { pub name: str, pub ip: u32, pub wg: [u8; 32], pub id: [u8; 32], pub segments: u64 }
+
+/// Lets devices join without the admin. `wg`, `id` and `ed` name the ticket's keys. Its devices are
+/// members of `segments` until `expires` (Unix time), or until they were offline for `idle` when
+/// that is not zero. Both are in nanoseconds.
+@derive(Eq)
+pub struct Ticket { pub name: str, pub wg: [u8; 32], pub id: [u8; 32], pub ed: [u8; 32], pub expires: u64, pub idle: u64, pub segments: u64 }
+
+/// Device 0 is the coordination server. A higher `version` replaces a lower one. Bit i of a device's
+/// segments stands for `segments[i]`. The devices of a segment in `isolated` do not reach each other.
+pub struct NetMap {
+    pub version: u64, pub next_ip: u32, pub name: str, pub devices: Vec<Device>, pub tickets: Vec<Ticket>, pub segments: Vec<str>,
+    pub routes: Vec<Route>, pub isolated: u64, pub rules: Vec<Rule>,
+    pub root: [u8; 32], pub count: u64, pub compact: bool,
+}
+
+/// Whether `a` and `b` are the same device with the same keys. Its segments may differ.
+pub fn Device.same(a: Device, b: Device) -> bool { a.name == b.name && a.ip == b.ip && a.wg == b.wg && a.id == b.id }
+
+
+/// The ticket with this WireGuard key, unless it has expired.
+pub fn NetMap.ticket(m: NetMap, wg: [u8; 32], wall: u64) -> Option<u64> {
+    for i in 0..m.tickets.len() { if m.tickets[i].wg == wg && wall < m.tickets[i].expires { return .Some(i) } }
+    .None
+}
+
+priv fn u16_le(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+priv fn put_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_byte(name.len().to_u8())
+    b.push_str(name)
+}
+
+/// The name at `at`, when `after` more bytes follow it before `end`.
+priv fn get_name(b: [u8], at: u64, after: u64, end: u64) -> str fails { Error } {
+    if at >= end || at + 1 + b[at].to_u64() + after > end { fail .BadPacket }
+    let name = std.bytes.to_str(b[at + 1..at + 1 + b[at].to_u64()]) catch { std.Malformed { .. } => fail .BadPacket }
+    if !valid_name(name) { fail .BadPacket }
+    name
+}
+
+/// Names hold 1 to 63 letters, digits and hyphens, so they are safe to print and fit in DNS.
+priv fn valid_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45) { return false }
+    }
+    true
+}
+
+/// Encodes and signs a map with Ed25519 and ML-DSA-87.
+pub fn NetMap.sign(m: NetMap, ed: [u8; 32], dsa: [u8; 32]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if m.compact { fail .BadPacket }
+    if m.count > 0 || m.devices.len() > 256 { return directory_sign(m, ed, dsa)? }
+    let b = map_body(m)
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(MAP_CONTEXT)
+    signed.push_bytes(b.view_of())
+    b.push_bytes(Sig.Ed25519.sign(ed, signed.view_of())?.view_of())
+    b.push_bytes(Sig.MlDsa87.sign(dsa, signed.view_of())?.view_of())
+    b
+}
+
+priv fn map_body(m: NetMap) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(m.version)
+    b.push_u32_le(m.next_ip)
+    b.push_u32_le(m.devices.len().to_u32())
+    b.push_u32_le(m.tickets.len().to_u32())
+    b.push_u32_le(m.segments.len().to_u32())
+    b.push_u32_le(m.routes.len().to_u32())
+    b.push_u32_le(m.rules.len().to_u32())
+    b.push_u64_le(m.isolated)
+    put_name(mut b, m.name)
+    for s in m.segments { put_name(mut b, s) }
+    for d in m.devices {
+        put_name(mut b, d.name)
+        b.push_u32_le(d.ip)
+        b.push_bytes(d.wg[0..32])
+        b.push_bytes(d.id[0..32])
+        b.push_u64_le(d.segments)
+    }
+    for t in m.tickets {
+        put_name(mut b, t.name)
+        b.push_bytes(t.wg[0..32])
+        b.push_bytes(t.id[0..32])
+        b.push_bytes(t.ed[0..32])
+        b.push_u64_le(t.expires)
+        b.push_u64_le(t.idle)
+        b.push_u64_le(t.segments)
+    }
+    for r in m.routes {
+        put_name(mut b, r.name)
+        b.push_byte(r.kind)
+        b.push_u32_le(r.via)
+        b.push_u32_le(r.range.net)
+        b.push_u32_le(r.range.bits)
+    }
+    for r in m.rules {
+        b.push_byte(r.from.to_u8())
+        b.push_u32_le(r.to.net)
+        b.push_u32_le(r.to.bits)
+        b.push_byte(r.kind)
+        b.push_u16_le(r.first)
+        b.push_u16_le(r.last)
+    }
+    b
+}
+
+/// Checks both signatures, then decodes the map.
+pub fn NetMap.open(admin: [u8], b: [u8]) -> NetMap needs { Native } fails { Error } {
+    if b.len >= 8 && b[0..8] == b"BMDIR5!!" { return directory_open(admin, b)? }
+    if admin.len != ADMIN_PUBLIC_LEN || b.len < MAP_HEADER + MAP_SIGNATURES { fail .BadPacket }
+    let end = b.len - MAP_SIGNATURES
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(MAP_CONTEXT)
+    signed.push_bytes(b[0..end])
+    Sig.Ed25519.verify(admin[0..32], signed.view_of(), b[end..end + 64])?
+    Sig.MlDsa87.verify(admin[32..ADMIN_PUBLIC_LEN], signed.view_of(), b[end + 64..b.len])?
+    map_decode(b[0..end])?
+}
+
+priv fn map_decode(b: [u8]) -> NetMap fails { Error } {
+    let end = b.len
+    if end < MAP_HEADER { fail .BadPacket }
+    let segments: Vec<str> = []
+    let devices: Vec<Device> = []
+    let tickets: Vec<Ticket> = []
+    let routes: Vec<Route> = []
+    let at = MAP_HEADER
+    let title = get_name(b, at, 0, end)?
+    at += 1 + title.len()
+    for _ in 0..u32_le(b, 20) {
+        let name = get_name(b, at, 0, end)?
+        at += 1 + name.len()
+        segments.push(name)
+    }
+    for _ in 0..u32_le(b, 12) {
+        let name = get_name(b, at, DEVICE_LEN, end)?
+        at += 1 + name.len()
+        devices.push(Device { name, ip: u32_le(b, at), wg: take32(b, at + 4), id: take32(b, at + 36), segments: u64_le(b, at + 68) })
+        at += DEVICE_LEN
+    }
+    for _ in 0..u32_le(b, 16) {
+        let name = get_name(b, at, TICKET_LEN, end)?
+        at += 1 + name.len()
+        tickets.push(Ticket {
+            name, wg: take32(b, at), id: take32(b, at + 32), ed: take32(b, at + 64),
+            expires: u64_le(b, at + 96), idle: u64_le(b, at + 104), segments: u64_le(b, at + 112),
+        })
+        at += TICKET_LEN
+    }
+    for _ in 0..u32_le(b, 24) {
+        let name = get_name(b, at, ROUTE_LEN, end)?
+        at += 1 + name.len()
+        let bits = u32_le(b, at + 9)
+        if bits > 32 || b[at] > ROUTE_EXIT { fail .BadPacket }
+        routes.push(Route { name, kind: b[at], via: u32_le(b, at + 1), range: Range.of(u32_le(b, at + 5), bits) })
+        at += ROUTE_LEN
+    }
+    let rules: Vec<Rule> = []
+    for _ in 0..u32_le(b, 28) {
+        if at + RULE_LEN > end { fail .BadPacket }
+        let bits = u32_le(b, at + 5)
+        let r = Rule { from: b[at].to_u32(), to: Range { net: u32_le(b, at + 1), bits }, kind: b[at + 9], first: u16_le(b, at + 10), last: u16_le(b, at + 12) }
+        if r.from >= MAX_SEGMENTS.to_u32() || bits > 32 || r.kind != TCP && r.kind != UDP { fail .BadPacket }
+        rules.push(r)
+        at += RULE_LEN
+    }
+    if at != end || devices.len() == 0 { fail .BadPacket }
+    NetMap { version: u64_le(b, 0), next_ip: u32_le(b, 8), name: title, devices, tickets, segments, routes, isolated: u64_le(b, 32), rules, root: [0u8; 32], count: 0, compact: false }
+}
+
+/// Creates `path`, readable only by its owner.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Replaces `path` in one step, so readers never see half a file.
+priv fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "${path}.new"
+    let v: Vec<u8> = []
+    for i in 0..bytes.len { v.push(bytes[i]) }
+    std.sys.Fs.write(next, v)?
+    std.sys.Fs.rename(next, path)?
+}
+
+priv fn load(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut b)?
+    b
+}
+
+/// This device's WireGuard private key and ML-DSA-87 seed.
+@derive(Copy)
+priv struct DeviceKey { wg: [u8; 32], sign: [u8; 32] }
+
+priv fn load_key(dir: str) -> DeviceKey needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = load("${dir}/device.key")?
+    if b.len() != 64 { fail Error.Usage }
+    DeviceKey { wg: take32(b.view_of(), 0), sign: take32(b.view_of(), 32) }
+}
+
+priv fn create_key(dir: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(random_key()?[0..32])
+    b.push_bytes(random_key()?[0..32])
+    write_private("${dir}/device.key", b.view_of())?
+}
+
+/// Creates this device's keys and prints its card: the two public values an admin approves.
+priv fn keygen(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    create_key(dir)?
+    let key = load_key(dir)?
+    let public = public_key(key.wg)?
+    let id = device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
+    std.sys.Stdio.write_out("${std.enc.hex_32(public)}${std.enc.hex_32(id)}\n")?
+}
+
+priv fn parse_card(name: str, ip: u32, card: str) -> Device fails { Error } {
+    let v = std.enc.hex_decode_vec(card) catch { std.Malformed { .. } => fail .Usage }
+    if v.len() != 64 || !valid_name(name) { fail .Usage }
+    Device { name: name.clone(), ip, wg: take32(v.view_of(), 0), id: take32(v.view_of(), 32), segments: ALL_SEGMENTS }
+}
+
+priv fn save_map(dir: str, m: NetMap) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let k = load("${dir}/admin.key")?
+    if k.len() != 64 { fail Error.Usage }
+    let signed = m.sign(take32(k.view_of(), 0), take32(k.view_of(), 32))?
+    replace_file("${dir}/network.map", signed.view_of())?
+    std.sys.Stdio.write_out("map version ${m.version}, ${m.devices.len()} devices\n")?
+}
+
+priv fn admin_map(dir: str) -> NetMap needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let admin = load("${dir}/admin.pub")?
+    let map = load("${dir}/network.map")?
+    let m = NetMap.open(admin.view_of(), map.view_of())?
+    if m.compact { fail Error.BadPacket }
+    m
+}
+
+/// Parses the /16 network a mesh uses. Only private ranges are allowed, so it never hides public addresses.
+priv fn parse_net(s: str) -> u32 fails { Error } {
+    let ip = std.sys.Ipv4Addr.parse(s) catch { std.Malformed { .. } => fail .Usage }
+    let v = ip.bits()
+    let private = v >> 24 == 10 || v >> 20 == 0xac1 || v >> 16 == 0xc0a8 || v >> 22 == 0x191
+    if !private || v & 0xffff != 0 { fail .Usage }
+    v
+}
+
+/// Reads a list such as `web,db` and adds the segments that are new. `all` also covers later ones.
+priv fn parse_segments(mut m: NetMap, list: str) -> u64 fails { Error } {
+    if list == "all" { return ALL_SEGMENTS }
+    let bits = 0u64
+    for name in list.split(",") {
+        if !valid_name(name) || name == "all" { fail .Usage }
+        let at = m.segments.len()
+        for i in 0..m.segments.len() { if m.segments[i] == name { at = i } }
+        if at == MAX_SEGMENTS { fail .Exhausted }
+        if at == m.segments.len() { m.segments.push(name.clone()) }
+        bits = bits | (1u64 << at.to_u32())
+    }
+    bits
+}
+
+pub fn NetMap.segment_names(m: NetMap, bits: u64) -> str {
+    if bits == ALL_SEGMENTS { return "all" }
+    let names: Vec<str> = []
+    for i in 0..m.segments.len() { if (bits >> i.to_u32()) & 1 == 1 { names.push(m.segments[i].clone()) } }
+    std.text.join(names, ",")
+}
+
+/// Whether two names are the same in DNS, where capital letters make no difference.
+priv fn same_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a.byte(i)) != lower(b.byte(i)) { return false } }
+    true
+}
+
+/// Whether a device or a ticket has this name.
+pub fn NetMap.has_name(m: NetMap, name: str) -> bool {
+    for d in m.devices { if same_name(d.name, name) { return true } }
+    for t in m.tickets { if same_name(t.name, name) { return true } }
+    false
+}
+
+/// Whether two addresses are in the same /16 network.
+priv fn same_net(a: u32, b: u32) -> bool { a >> 16 == b >> 16 }
+
+/// `net_text` is "" for a random network, which makes a clash with another network unlikely.
+priv fn admin_init(dir: str, name: str, card: str, net_text: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if !valid_name(name) { fail Error.Usage }
+    let net = if net_text == "" { random_net()? } else { parse_net(net_text)? }
+    let server = parse_card("server", net + 1, card)?
+    std.sys.Fs.make_dir_all(dir)?
+    let ed = random_key()?
+    let dsa = random_key()?
+    let k = std.bytes.Bytes.new()
+    k.push_bytes(ed[0..32])
+    k.push_bytes(dsa[0..32])
+    write_private("${dir}/admin.key", k.view_of())?
+    let public = Sig.Ed25519.public(ed)?
+    public.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
+    replace_file("${dir}/admin.pub", public.view_of())?
+    save_map(dir, NetMap { version: 1, next_ip: server.ip + 1, name: name.clone(), devices: [server], tickets: [], segments: [DEFAULT_SEGMENT.clone()], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 0, compact: false })?
+    std.sys.Stdio.write_out("network ${name} uses ${Range.of(net, 16).text()}\n")?
+}
+
+priv fn admin_add(dir: str, name: str, card: str, segments: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let d = parse_card(name, m.next_ip, card)?
+    d.segments = parse_segments(mut m, segments)?
+    if m.has_name(name) { fail Error.Usage }
+    for e in m.devices { if e.wg == d.wg || e.id == d.id { fail Error.Usage } }
+    // Crossing the old boundary needs an empty legacy ticket pool.
+    let large = m.count > 0 && (m.tickets.len() == 0 || m.next_ip & 0xffff > FIRST_MEMBER)
+    let limit = if large { LARGE_MEMBER } else { FIRST_MEMBER }
+    if m.next_ip & 0xffff >= limit { fail Error.Exhausted }
+    m.devices.push(d)
+    m.next_ip += 1
+    m.version += 1
+    save_map(dir, m)?
+}
+
+/// Removes a device, or a ticket together with every device that joined with it.
+priv fn admin_revoke(dir: str, name: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let before = m.devices.len() + m.tickets.len()
+    let server = m.devices[0].ip
+    m.devices.retain(|d| d.ip == server || d.name != name)
+    m.tickets.retain(|t| t.name != name)
+    if m.devices.len() + m.tickets.len() == before { fail Error.Usage }
+    let left: Vec<u32> = []
+    for d in m.devices { left.push(d.ip) }
+    m.routes.retain(|r| left.contains(r.via))
+    m.tidy_rules()
+    m.version += 1
+    save_map(dir, m)?
+}
+
+/// Moves a device or the devices of a ticket to other segments.
+priv fn admin_segments(dir: str, name: str, list: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let bits = parse_segments(mut m, list)?
+    let found = false
+    for i in 1..m.devices.len() { if m.devices[i].name == name { m.devices[i].segments = bits; found = true } }
+    for i in 0..m.tickets.len() { if m.tickets[i].name == name { m.tickets[i].segments = bits; found = true } }
+    if !found { fail Error.Usage }
+    m.version += 1
+    save_map(dir, m)?
+}
+
+priv fn admin_list(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    for d in m.devices { std.sys.Stdio.write_out("${std.sys.Ipv4Addr.from_bits(d.ip).text()} ${d.name} segments ${m.segment_names(d.segments)}\n")? }
+    for r in m.routes {
+        for d in m.devices {
+            if d.ip == r.via { std.sys.Stdio.write_out("route ${r.name} ${if r.kind == ROUTE_EXIT { "public addresses" } else { r.range.text() }} through ${d.name}\n")? }
+        }
+    }
+    for i in 0..m.segments.len() { if (m.isolated >> i.to_u32()) & 1 == 1 { std.sys.Stdio.write_out("isolated segment ${m.segments[i]}\n")? } }
+    for r in m.rules {
+        let to = r.to.text()
+        for d in m.devices { if r.to.bits == 32 && d.ip == r.to.net { to = d.name.clone() } }
+        std.sys.Stdio.write_out("rule ${m.segments[r.from.to_u64()]} may open ${r.ports()} on ${to}\n")?
+    }
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    for t in m.tickets {
+        let left = if t.expires > wall { "expires in ${(t.expires - wall) / 60000000000} min" } else { "expired" }
+        std.sys.Stdio.write_out("ticket ${t.name} segments ${m.segment_names(t.segments)} ${left}\n")?
+    }
+}
+
+test "a mesh network must be a private /16" {
+    assert parse_net("10.77.0.0")? == 0x0a4d0000
+    assert parse_net("172.31.0.0")? == 0xac1f0000
+    assert parse_net("192.168.0.0")? == 0xc0a80000
+    assert parse_net("100.127.0.0")? == 0x647f0000
+    for bad in ["8.8.0.0", "172.32.0.0", "100.128.0.0", "10.77.1.0", "10.77.0", "10.999.0.0", "::1", ""] {
+        assert (try parse_net(bad)).is_err()
+    }
+}
+
+test "a network map is refused when any byte or the admin key differs" {
+    provide { Native } {
+        let ed = random_key()?
+        let dsa = random_key()?
+        let admin = Sig.Ed25519.public(ed)?
+        admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
+        let d = Device { name: "laptop", ip: 7, wg: random_key()?, id: random_key()?, segments: 2 }
+        let t = Ticket { name: "ci", wg: random_key()?, id: random_key()?, ed: random_key()?, expires: 9, idle: 4, segments: 1 }
+        let r = Route { name: "office", kind: ROUTE_LAN, via: 7, range: Range { net: 0xc0a80100, bits: 24 } }
+        let m = NetMap { version: 3, next_ip: 8, name: "home", devices: [d], tickets: [t], segments: ["main", "web"], routes: [r], isolated: 2, rules: [Rule { from: 1, to: Range { net: 7, bits: 32 }, kind: TCP, first: 80, last: 443 }], root: [0u8; 32], count: 0, compact: false }
+        let b = m.sign(ed, dsa)?
+        let back = NetMap.open(admin.view_of(), b.view_of())?
+        assert back.version == 3 && back.devices.len() == 1 && back.devices[0] == m.devices[0]
+        assert back.tickets.len() == 1 && back.tickets[0] == m.tickets[0] && back.segments == m.segments
+        assert back.name == "home" && back.routes.len() == 1 && back.routes[0] == m.routes[0]
+        assert back.isolated == 2 && back.rules.len() == 1 && back.rules[0] == m.rules[0]
+        for at in [0u64, 20, b.len() - MAP_SIGNATURES, b.len() - 1] {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(b.view_of())
+            let s = bad.slice_mut(at, at + 1)
+            s[0] = s[0] ^ 1
+            assert (try NetMap.open(admin.view_of(), bad.view_of())).is_err()
+        }
+        // Each signature is required on its own.
+        assert (try NetMap.open(admin.view_of(), m.sign(random_key()?, dsa)?.view_of())).is_err()
+        assert (try NetMap.open(admin.view_of(), m.sign(ed, random_key()?)?.view_of())).is_err()
+    }
+}
+
+test "segments are named once, and all covers later ones" {
+    let m = NetMap { version: 1, next_ip: 2, name: "home", devices: [], tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 0, compact: false }
+    assert parse_segments(mut m, "main")? == 1
+    assert parse_segments(mut m, "web,db")? == 6
+    assert parse_segments(mut m, "db,main")? == 5
+    assert parse_segments(mut m, "all")? == ALL_SEGMENTS
+    assert m.segments.len() == 3 && m.segment_names(5) == "main,db"
+    for bad in ["", "web,", "a b", "web,all"] { assert (try parse_segments(mut m, bad)).is_err() }
+}

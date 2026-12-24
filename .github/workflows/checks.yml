@@ -1,0 +1,40 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  mesh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check, test and build Linux mesh
+        run: |
+          mkdir -p .blood/demo
+          nat-test/build.sh .blood/demo
+      - name: Exercise ticket expiry and revocation
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: bash nat-test/tickets.sh rules .blood/demo/mesh
+      - name: Test the action and Android renderer
+        run: |
+          ACTION_TEST_DIR="$(mktemp -d)" node --test ci/action-test/action.test.js
+          node android/liquid.test.cjs
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        module: [rootless, scale, ci/broker, interop]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - run: go test -race ./...
+        working-directory: ${{ matrix.module }}

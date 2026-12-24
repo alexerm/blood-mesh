@@ -1,0 +1,76 @@
+namespace mesh
+
+test "pending packets are copied and capped per destination and globally" {
+    let d = Demand.new()
+    let key = demand_key(0x0a4d0010, b"")
+    let p = std.bytes.Bytes.new()
+    p.push_bytes(b"first")
+    for _ in 0..DEMAND_PACKETS + 2 { d.add(1, key.view_of(), p.view_of()) }
+    p.clear()
+    assert d.groups.len() == 1 && d.groups[0].packets.len() == DEMAND_PACKETS
+    assert d.groups[0].packets[0].view_of().eq(b"first")
+    for ip in 1..DEMAND_GROUPS + 2 {
+        let k = demand_key(ip.to_u32(), b"")
+        d.add(1, k.view_of(), b"packet")
+    }
+    assert d.groups.len() == DEMAND_GROUPS
+    let large = std.bytes.Bytes.new()
+    for _ in 0..DEMAND_SIZE + 1 { large.push_byte(1) }
+    let fresh = Demand.new()
+    fresh.add(1, key.view_of(), large.view_of())
+    assert fresh.groups.len() == 0
+}
+
+test "only valid missing local names are looked up" {
+    let z = test_zone()
+    let p = dns_question("New-Host.HOME.Mesh", 1)
+    let name = z.missing_host(p.view_of()) ?? std.bytes.Bytes.new()
+    assert name.view_of().eq(b"new-host")
+    for query in ["web.home.mesh", "home.mesh", "a.b.home.mesh", "missing.lab.mesh", "bad_name.home.mesh", "missing.example.com"] {
+        assert z.missing_host(dns_question(query, 1).view_of()).is_none()
+    }
+    for end in 0..p.len() { assert z.missing_host(p.view_of()[0..end]).is_none() }
+    let bad = dns_question("new.home.mesh", 1)
+    let len = bad.len()
+    let bytes = bad.slice_mut(0, len)
+    bytes[30] = 0x81
+    assert z.missing_host(bad.view_of()).is_none()
+}
+
+test "lookup rejection matches the complete key" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        let own = test_device("me", 0x0a4d0009)?
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        let a = demand_key(0, b"alpha")
+        let b = demand_key(0, b"beta")
+        n.demand.add(1, a.view_of(), b"a")
+        n.demand.add(1, b.view_of(), b"b")
+        n.reject_lookup(2, a.view_of())
+        assert n.demand.groups[0].rejected && !n.demand.groups[1].rejected
+    }
+}
+
+test "pending DNS expires or completes after the host arrives" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        let own = test_device("me", 0x0a4d0009)?
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        let fd = open_socket(0)?
+        defer std.sys.Net.close_quiet(move fd)
+        n.zone.name = "home"
+        n.zone.server = 0x0a4dfffd
+        let p = dns_question("New.home.mesh", 1)
+        assert n.defer_packet(1, p.view_of())
+        n.drain(fd, 2)
+        assert n.demand.groups.len() == 1
+        n.zone.hosts.push(Host { name: "NEW", ip: 0x0a4d000a })
+        n.drain(fd, 3)
+        assert n.demand.groups.len() == 0
+        assert u32_be(n.frame.view_of(), n.frame.len() - 4) == 0x0a4d000a
+        let missing = dns_question("absent.home.mesh", 1)
+        assert n.defer_packet(4, missing.view_of())
+        n.drain(fd, 4 + DEMAND_WAIT)
+        assert n.demand.groups.len() == 0 && n.frame.view_of()[31] == DNS_NXDOMAIN
+    }
+}

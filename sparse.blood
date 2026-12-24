@@ -1,0 +1,62 @@
+namespace mesh
+
+priv const LOOKUP: u8 = 11
+priv const PROOF: u8 = 12
+priv const MISSING: u8 = 13
+priv const ACTIVE_LIMIT: u64 = 128
+priv const ACTIVE_IDLE: u64 = 120000 * MS
+
+priv fn enable_sparse(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    if m.count > 0 { return }
+    m.count = m.devices.len()
+    m.version += 1
+    save_map(dir, m)?
+}
+
+priv fn export_sparse(dir: str, name: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !valid_name(name) || same_name(name, "network") { fail Error.Usage }
+    let full = load("${dir}/network.map")?
+    let admin = load("${dir}/admin.pub")?
+    let m = NetMap.open(admin.view_of(), full.view_of())?
+    if m.count == 0 || m.compact { fail Error.Usage }
+    for i in 1..m.devices.len() {
+        if same_name(m.devices[i].name, name) {
+            let tree = Directory.build(m)?
+            let b = tree.compact(m, full.view_of(), m.devices[i].ip)?
+            replace_file("${dir}/${name}.map", b.view_of())?
+            return
+        }
+    }
+    fail Error.UnknownPeer
+}
+
+/// Reports stop when the server has a newer signed policy or the control path is down.
+pub fn Node.fresh(n: Node, now: u64) -> bool {
+    !n.map.compact || n.named != 0 && now - n.named < UNNAMED_LIMIT
+}
+
+priv struct ActivePeer { device: Device, last: u64 }
+
+pub fn Node.touch(mut n: Node, ip: u32, now: u64) {
+    for i in 0..n.active.len() {
+        if n.active[i].device.ip == ip { n.active[i].last = now; return }
+    }
+}
+
+pub fn Node.on_proof(mut n: Node, now: u64, b: [u8]) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if !n.map.compact { fail Error.BadPacket }
+    let d = n.map.proven(b)?
+    if d.ip == n.own.ip || d.ip == n.server_ip || !n.map.meets(n.own, d) { fail Error.BadPacket }
+    if n.find(d.ip).is_some() { return }
+    if n.active.len() >= ACTIVE_LIMIT { fail Error.Exhausted }
+    n.active.push(ActivePeer { device: d, last: now })
+    n.regroup()?
+}
+
+priv fn compact_for(tree: Directory, m: NetMap, full: [u8], ip: u32) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if m.count > 0 { return tree.compact(m, full, ip)? }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(full)
+    b
+}

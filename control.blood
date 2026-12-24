@@ -1,0 +1,238 @@
+/// `mesh status`, `mesh exit` and `mesh allow`: a running `mesh up` answers on the Unix socket
+/// DIR/control, which only its owner can open.
+namespace mesh
+
+/// One other device. `path` is "direct ADDRESS", "relay" or "offline". `ports` are those that this device may
+/// open there: "all", "none", or the ones that rules allow.
+@derive(std.Json)
+pub struct PeerStatus { pub name: str, pub ip: u32, pub path: str, pub segments: str, pub ports: str }
+
+/// `state` is "used", "available" or "unreachable", or "not allowed" when this device is the gateway
+/// and its owner has not agreed, see `Consent`.
+@derive(std.Json)
+pub struct RouteStatus { pub name: str, pub kind: str, pub range: str, pub gateway: str, pub state: str }
+
+/// Addresses are the ones this machine uses. `exit` is the chosen exit or "".
+pub struct Status {
+    pub network: str, pub name: str, pub ip: u32, pub range: Range, pub mesh_range: Range, pub version: u64,
+    pub server: bool, pub exit: str, pub peers: Vec<PeerStatus>, pub routes: Vec<RouteStatus>,
+}
+
+/// What a client asked for.
+@derive(Eq)
+pub enum Request { Status, Json, Allow, Exit { name: str }, Bad }
+
+/// Reads one line, with or without its newline.
+pub fn Request.parse(text: str) -> Request {
+    let line = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if line == "status" { return .Status }
+    if line == "json" { return .Json }
+    if line == "allow" { return .Allow }
+    if line.starts_with("exit ") {
+        let name = line[5..line.len()].clone()
+        if valid_name(name) { return .Exit { name } }
+    }
+    .Bad
+}
+
+priv fn ip_text(ip: u32) -> str { std.sys.Ipv4Addr.from_bits(ip).text() }
+
+/// Adds one line per row, with the columns padded to the same width.
+priv fn push_table(mut out: str, rows: Vec<Vec<str>>) {
+    let widths: Vec<u64> = []
+    for r in rows { for i in 0..r.len() {
+        if i == widths.len() { widths.push(0) }
+        if r[i].len() > widths[i] { widths[i] = r[i].len() }
+    } }
+    for r in rows {
+        for i in 0..r.len() {
+            out.push(r[i])
+            if i + 1 < r.len() { for _ in r[i].len()..widths[i] + 2 { out.push(" ") } }
+        }
+        out.push("\n")
+    }
+}
+
+/// Whether an exit is chosen that cannot be reached now, which blocks internet traffic.
+priv fn Status.exit_blocked(s: Status) -> bool {
+    if s.exit == "" { return false }
+    for r in s.routes { if r.kind == "exit" && r.gateway == s.exit && r.state != "unreachable" { return false } }
+    true
+}
+
+/// The answer for people.
+pub fn Status.text(s: Status) -> str {
+    let out = "network ${s.network}, ${s.name} is ${ip_text(s.ip)}, version ${s.version}, server ${if s.server { "connected" } else { "not connected" }}\n"
+    if s.range != s.mesh_range { out.push("this machine uses ${s.range.text()} instead of ${s.mesh_range.text()}\n") }
+    if s.peers.len() > 0 { out.push("\ndevices\n") }
+    let rows: Vec<Vec<str>> = []
+    for p in s.peers { rows.push(["  ${p.name}", ip_text(p.ip), p.path.clone(), if p.ports == "all" { p.segments.clone() } else { "${p.segments}, ports ${p.ports}" }]) }
+    push_table(mut out, rows)
+    if s.routes.len() > 0 { out.push("\nroutes\n") }
+    rows.clear()
+    for r in s.routes { rows.push(["  ${r.name}", r.kind.clone(), r.range.clone(), "through ${r.gateway}", r.state.clone()]) }
+    push_table(mut out, rows)
+    if s.exit_blocked() {
+        out.push("\nexit ${s.exit} is unreachable: internet traffic is blocked until it is back or you run mesh exit DIR off\n")
+    } else if s.exit != "" { out.push("\ninternet traffic goes through ${s.exit}\n") }
+    out
+}
+
+@derive(std.Json)
+priv struct PeerJson { name: str, address: str, path: str, segments: str, ports: str }
+
+/// The keys of `mesh status DIR json`, in this order. Programs read them: add keys, never rename them.
+@derive(std.Json)
+priv struct StatusJson {
+    network: str, name: str, address: str, range: str, mesh_range: str, version: u64, server_connected: bool,
+    exit: Option<str>, exit_blocked: bool, peers: Vec<PeerJson>, routes: Vec<RouteStatus>,
+}
+
+/// The answer for programs: one line with one object.
+pub fn Status.json(s: Status) -> str {
+    let peers: Vec<PeerJson> = []
+    for p in s.peers { peers.push(PeerJson { name: p.name.clone(), address: ip_text(p.ip), path: p.path.clone(), segments: p.segments.clone(), ports: p.ports.clone() }) }
+    let j = StatusJson {
+        network: s.network.clone(), name: s.name.clone(), address: ip_text(s.ip), range: s.range.text(), mesh_range: s.mesh_range.text(),
+        version: s.version, server_connected: s.server, exit: if s.exit == "" { .None } else { .Some(s.exit.clone()) },
+        exit_blocked: s.exit_blocked(), peers, routes: s.routes.clone(),
+    }
+    "${std.json.encode(j)}\n"
+}
+
+/// Room for the largest answer.
+priv const MAX_ANSWER: u64 = 4194304
+
+/// Sends one request to the running program for DIR and prints the answer. Returns false when none runs.
+priv fn ask(dir: str, request: str) -> bool needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out = zeroed(MAX_ANSWER)
+    let path = "${dir}/control"
+    let n = Native.control_ask(std.bytes.of_str(path).view_of(), std.bytes.of_str("${request}\n").view_of(), mut out.slice_mut(0, MAX_ANSWER))
+    if n == -1 { return false }
+    if n < 0 { refuse(if n == -2 { "cannot open ${path}: it belongs to another user or its path is too long" } else { "mesh up does not answer for ${dir}" })? }
+    let answer = std.bytes.to_str(out.view_of()[0..n.to_u64()]) catch { std.Malformed { .. } => fail Error.BadPacket }
+    if answer.starts_with("error: ") { refuse(answer.trim())? }
+    std.sys.Stdio.write_out(answer)?
+    true
+}
+
+/// The same for requests that need a running program.
+priv fn ask_running(dir: str, request: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if !ask(dir, request)? { refuse("mesh up is not running for ${dir}")? }
+}
+
+/// Chooses an exit. `off` also works when no mesh runs: an exit that was on when the mesh ended keeps
+/// internet traffic blocked, and only root can lift that.
+priv fn exit_command(dir: str, name: str) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if name != "off" {
+        ask_running(dir, "exit ${name}")?
+        return
+    }
+    if ask(dir, "exit off")? { return }
+    let root = owner_of(dir)?[2] == 0
+    if root && Native.system_unblock() != 0 { refuse("cannot open the normal network again")? }
+    write_as_owner(dir, "exit", "")?
+    std.sys.Stdio.write_out(if root { "internet traffic uses the normal network\n" } else { "the next mesh up uses no exit. If internet traffic is blocked now, run this command with sudo\n" })?
+}
+
+/// Lets this device be a gateway for `what`, which is a private range or `exit`, or for nothing with `none`.
+priv fn allow(dir: str, what: str) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let c = Consent.parse(setting("${dir}/allow")?)?
+    if what == "none" { c = Consent { exit: false, ranges: [] } } else if what == "exit" { c.exit = true } else {
+        let r = parse_range(what)?
+        if !c.ranges.contains(r) { c.ranges.push(r) }
+    }
+    write_as_owner(dir, "allow", c.text())?
+    if !ask(dir, "allow")? { std.sys.Stdio.write_out("the next mesh up follows this\n")? }
+}
+
+/// Writes a settings file with the rights of the owner of `dir`, who could otherwise make root follow a link.
+priv fn write_as_owner(dir: str, name: str, text: str) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if Native.drop_root(std.bytes.of_str(dir).view_of()) == -1 { refuse("cannot give up root rights")? }
+    replace_file("${dir}/${name}", std.bytes.of_str(text).view_of())?
+}
+
+priv fn sample_status() -> Status {
+    Status {
+        network: "home", name: "laptop", ip: 0x0a4d0002, range: Range.of(0x0a4d0002, 16), mesh_range: Range.of(0x0a4d0002, 16), version: 7,
+        server: true, exit: "", peers: [
+            PeerStatus { name: "nas", ip: 0x0a4d0003, path: "direct 192.168.1.20:51820", segments: "main", ports: "all" },
+            PeerStatus { name: "build-server", ip: 0x0a4d0004, path: "relay", segments: "main,web", ports: "tcp/5432" },
+            PeerStatus { name: "phone", ip: 0x0a4d0010, path: "offline", segments: "main", ports: "all" },
+        ], routes: [
+            RouteStatus { name: "office", kind: "lan", range: "192.168.7.0/24", gateway: "nas", state: "used" },
+            RouteStatus { name: "exit", kind: "exit", range: "public addresses", gateway: "phone", state: "unreachable" },
+        ],
+    }
+}
+
+test "a control request is one exact line" {
+    assert Request.parse("status\n") == Request.Status && Request.parse("json") == Request.Json && Request.parse("allow\n") == Request.Allow
+    assert Request.parse("exit nas\n") == Request.Exit { name: "nas" } && Request.parse("exit off\n") == Request.Exit { name: "off" }
+    for bad in ["", "\n", "status \n", "status\n\n", "Status", "exit", "exit ", "exit a b", "exit ../x", "exit a\nstatus", "exit é"] {
+        assert Request.parse(bad) == Request.Bad
+    }
+}
+
+test "status text aligns its columns and names a blocked exit" {
+    let s = sample_status()
+    assert s.text() == "network home, laptop is 10.77.0.2, version 7, server connected
+
+devices
+  nas           10.77.0.3   direct 192.168.1.20:51820  main
+  build-server  10.77.0.4   relay                      main,web, ports tcp/5432
+  phone         10.77.0.16  offline                    main
+
+routes
+  office  lan   192.168.7.0/24    through nas    used
+  exit    exit  public addresses  through phone  unreachable
+"
+    s.range = Range.of(0x0a630000, 16)
+    s.server = false
+    assert s.text().contains("server not connected\nthis machine uses 10.99.0.0/16 instead of 10.77.0.0/16\n")
+    s.exit = "phone"
+    assert s.text().contains("exit phone is unreachable: internet traffic is blocked")
+    s.routes[1].state = "used"
+    assert s.text().ends_with("\ninternet traffic goes through phone\n") && !s.text().contains("blocked")
+    // The admin removed the route: the device keeps the choice and stays blocked.
+    s.routes.clear()
+    assert s.text().contains("internet traffic is blocked")
+}
+
+test "status JSON has stable keys and escapes strings" {
+    let s = sample_status()
+    s.peers.truncate(1)
+    s.routes.truncate(1)
+    assert s.json().trim() == r#"{"network":"home","name":"laptop","address":"10.77.0.2","range":"10.77.0.0/16","mesh_range":"10.77.0.0/16","version":7,"server_connected":true,"exit":null,"exit_blocked":false,"peers":[{"name":"nas","address":"10.77.0.3","path":"direct 192.168.1.20:51820","segments":"main","ports":"all"}],"routes":[{"name":"office","kind":"lan","range":"192.168.7.0/24","gateway":"nas","state":"used"}]}"#
+    s.exit = "phone"
+    s.name = "a\"b\\c\nd\u{1}é"
+    let text = s.json()
+    assert text.contains(r#""name":"a\"b\\c\nd\u0001é""#) && text.contains(r#""exit":"phone","exit_blocked":true"#)
+    assert std.json.decode<StatusJson>(text)?.name == s.name
+}
+
+// nat-test/service.sh tests the exchange itself, which needs a second process.
+test "the control socket is private and replaces only a dead socket" {
+    provide { std.sys.Host, Native } {
+        // The usual folder on macOS has a path that is too long for a socket.
+        let dir = std.r#test.TempDir.new_in("/tmp", "bm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("control")?
+        let at = std.bytes.of_str(path)
+        let out = zeroed(100)
+        assert Native.control_ask(at.view_of(), b"status\n", mut out.slice_mut(0, 100)) == -1
+        let fd = Native.control_open(at.view_of())
+        assert fd >= 0 && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert Native.control_open(at.view_of()) == -1
+        Native.link_close(fd)
+        assert Native.control_ask(at.view_of(), b"status\n", mut out.slice_mut(0, 100)) == -1
+        let again = Native.control_open(at.view_of())
+        assert again >= 0
+        Native.link_close(again)
+        let file = dir.join("file")?
+        std.sys.write_text(file, "kept")?
+        assert Native.control_open(std.bytes.of_str(file).view_of()) == -1 && std.sys.Fs.read_text(file)? == "kept"
+        while path.len() < 120 { path.push("x") }
+        assert Native.control_open(std.bytes.of_str(path).view_of()) == -1
+    }
+}

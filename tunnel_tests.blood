@@ -1,0 +1,299 @@
+/// Two tunnels joined in memory, on a simulated clock with WireGuard's standard timers.
+namespace mesh
+
+pub struct Link { a: Tunnel, b: Tunnel, now: u64, seed: u64, loss: u64 }
+
+priv const SEC: u64 = 1000000000
+
+priv fn link(quantum_a: bool, quantum_b: bool, loss: u64) -> Link needs { Native } fails { Error } {
+    let ka = random_key()?
+    let kb = random_key()?
+    let psk = random_key()?
+    let sa = random_key()?
+    let sb = random_key()?
+    let id_a = device_id(Sig.MlDsa87.public(sa)?.view_of())?
+    let id_b = device_id(Sig.MlDsa87.public(sb)?.view_of())?
+    let timers = Timers.scaled(120 * SEC)
+    let a = Config { private: ka, peer: public_key(kb)?, psk, local_ip: 0x0a4d0002, peer_ip: 0x0a4d0001, dial: true, quantum: quantum_a, sign_seed: sa, peer_id: id_b, timers }
+    let b = Config { private: kb, peer: public_key(ka)?, psk, local_ip: 0x0a4d0001, peer_ip: 0x0a4d0002, dial: false, quantum: quantum_b, sign_seed: sb, peer_id: id_a, timers }
+    Link { a: Tunnel.new(a)?, b: Tunnel.new(b)?, now: SEC, seed: 1, loss }
+}
+
+priv fn Link.lost(mut l: Link) -> bool {
+    l.seed = (l.seed * 48271) % 2147483647
+    l.seed % 100 < l.loss
+}
+
+/// Runs both timers and carries control datagrams until neither side has more to say.
+pub fn Link.settle(mut l: Link) needs { Native } fails { Error } {
+    for _ in 0..12u64 {
+        l.a.tick(l.now, l.now)?
+        l.b.tick(l.now, l.now)?
+        l.b.ask(l.now, l.now)?
+        let from_a = std.mem.replace(mut l.a.out, [])
+        let from_b = std.mem.replace(mut l.b.out, [])
+        if from_a.len() + from_b.len() == 0 { return }
+        for i in 0..from_a.len() {
+            if l.lost() { continue }
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(from_a[i].view_of())
+            let _ = try l.b.receive(l.now, mut m.slice_mut(0, m.len()))
+        }
+        for i in 0..from_b.len() {
+            if l.lost() { continue }
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(from_b[i].view_of())
+            let _ = try l.a.receive(l.now, mut m.slice_mut(0, m.len()))
+        }
+    }
+}
+
+priv fn packet(from: u32, to: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_u32_be(0x4500001e)
+    p.push_u32_be(0)
+    p.push_u32_be(0x40fd0000)
+    p.push_u32_be(from)
+    p.push_u32_be(to)
+    p.push_bytes(b"0123456789")
+    p
+}
+
+/// Sends one packet each way and returns how many arrived.
+pub fn Link.talk(mut l: Link) -> u64 needs { Native } {
+    let m = std.bytes.Bytes.new()
+    let got = 0u64
+    let ab = try {
+        l.a.send(l.now, packet(0x0a4d0002, 0x0a4d0001).view_of(), mut m)?
+        if l.lost() { 0u64 } else { l.b.receive(l.now, mut m.slice_mut(0, m.len()))? }
+    } catch { _ => 0u64 }
+    if ab == 30 { got += 1 }
+    let ba = try {
+        l.b.send(l.now, packet(0x0a4d0001, 0x0a4d0002).view_of(), mut m)?
+        if l.lost() { 0u64 } else { l.a.receive(l.now, mut m.slice_mut(0, m.len()))? }
+    } catch { _ => 0u64 }
+    if ba == 30 { got += 1 }
+    got
+}
+
+test "an hour of traffic loses nothing while keys rotate every two minutes" {
+    provide { Native } {
+        for quantum in [true, false] {
+            let l = link(quantum, quantum, 0)?
+            let keys: Vec<Vec<u8>> = []
+            for _ in 0..3600u64 {
+                l.settle()?
+                assert l.talk() == 2
+                assert l.a.current.psk == l.b.current.psk
+                let k = std.bytes.Bytes.new()
+                k.push_bytes(l.a.current.psk[0..32])
+                let v = std.bytes.Bytes.into_vec(k)
+                if !keys.contains(v) { keys.push(v) }
+                l.now += SEC
+            }
+            assert l.a.sessions >= 30 && l.a.sessions <= 32
+            assert keys.len() == if quantum { 30u64 } else { 1u64 }
+            assert l.b.peers.len() == if quantum { 2u64 } else { 1u64 }
+        }
+    }
+}
+
+test "a tunnel has nothing to do before the time it names" {
+    provide { Native } {
+        for loss in [0u64, 30, 100] {
+            for quantum in [true, false] {
+                let l = link(quantum, quantum, loss)?
+                let rounds = 0u64
+                while l.now < 1200 * SEC {
+                    l.settle()?
+                    // Now and then a packet, so that answers are owed.
+                    if rounds % 7 == 0 { let _ = l.talk() }
+                    let due = std.num.min<u64>(l.a.due(false), l.b.due(true))
+                    if due > l.now + 1 {
+                        let lives = [l.a.current.live, l.a.previous.live, l.a.next.live, l.b.current.live, l.b.previous.live, l.b.next.live]
+                        let dialing = l.a.dialing
+                        l.a.tick(due - 1, due - 1)?
+                        l.b.tick(due - 1, due - 1)?
+                        l.b.ask(due - 1, due - 1)?
+                        assert l.a.out.len() == 0 && l.b.out.len() == 0
+                        assert lives == [l.a.current.live, l.a.previous.live, l.a.next.live, l.b.current.live, l.b.previous.live, l.b.next.live]
+                        assert dialing == l.a.dialing
+                    }
+                    // As in the program, a time that has passed means a short wait.
+                    l.now = std.num.max<u64>(due, l.now + SEC / 20)
+                    rounds += 1
+                }
+                if loss == 0 {
+                    assert l.a.sessions >= 9
+                    assert rounds < 200
+                }
+                assert rounds < 3000
+            }
+        }
+    }
+}
+
+test "no traffic flows without the post-quantum key" {
+    provide { Native } {
+        let l = link(true, false, 0)?
+        for _ in 0..400u64 {
+            l.settle()?
+            assert l.talk() == 0
+            l.now += SEC
+        }
+        assert l.a.sessions > 0 && l.a.quantum_sessions == 0
+        let r = link(false, true, 0)?
+        for _ in 0..400u64 {
+            r.settle()?
+            assert r.talk() == 0
+            r.now += SEC
+        }
+    }
+}
+
+test "either side can restart" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        assert l.talk() == 2
+        l.b = Tunnel.new(l.b.config)?
+        let waited = 0u64
+        while l.talk() != 2 {
+            l.now += SEC
+            waited += 1
+            assert waited <= 20
+            l.settle()?
+        }
+        l.now += SEC
+        l.a = Tunnel.new(l.a.config)?
+        l.settle()?
+        assert l.talk() == 2
+    }
+}
+
+test "a restarted side is back at once, although the other side sends nothing" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        l.now += 10 * SEC
+        l.b = Tunnel.new(l.b.config)?
+        l.settle()?
+        assert l.a.ready(l.now) && l.b.ready(l.now)
+        assert l.talk() == 2
+        // Again within the first seconds of that session.
+        l.now += SEC
+        l.b = Tunnel.new(l.b.config)?
+        for _ in 0..6u64 {
+            l.settle()?
+            l.now += SEC
+        }
+        assert l.talk() == 2
+    }
+}
+
+test "a request for a session replaces a handshake that got no answer" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        // The first handshake reaches a device that does not know the dialer yet.
+        l.a.tick(l.now, l.now)?
+        l.a.out.clear()
+        l.now += SEC / 10
+        l.settle()?
+        assert l.a.ready(l.now) && l.talk() == 2
+    }
+}
+
+test "a replayed request for a session changes nothing" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.b.ask(l.now, l.now)?
+        let asked = std.bytes.Bytes.new()
+        asked.push_bytes(l.b.out[0].view_of())
+        l.settle()?
+        l.now += 10 * SEC
+        l.settle()?
+        let before = l.a.sessions
+        assert (try l.a.receive(l.now, mut asked.slice_mut(0, asked.len()))).err() == .Some(Error.Replayed)
+        l.settle()?
+        assert l.a.sessions == before && l.talk() == 2
+    }
+}
+
+test "a message without an answer leads to a new session" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        l.a.expect_answer(l.now)
+        l.now += 14 * SEC
+        l.a.tick(l.now, l.now)?
+        assert !l.a.dialing
+        l.now += SEC
+        l.a.tick(l.now, l.now)?
+        assert l.a.dialing
+    }
+}
+
+test "rotation survives losing 30 percent of all datagrams" {
+    provide { Native } {
+        let l = link(true, true, 30)?
+        let got = 0u64
+        for _ in 0..3600u64 {
+            l.settle()?
+            got += l.talk()
+            l.now += SEC
+        }
+        // 70 percent of 7200 would be 5040 with no interruption at all.
+        assert got > 4700
+        assert l.a.quantum_sessions >= 28
+    }
+}
+
+test "keys expire when the peer is gone" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        assert l.a.ready(l.now) && l.b.ready(l.now)
+        l.loss = 100
+        l.now += 181 * SEC
+        assert !l.a.ready(l.now) && !l.b.ready(l.now)
+        l.settle()?
+        assert !l.a.current.live && !l.b.current.live
+        assert l.b.current.send == [0u8; 32]
+    }
+}
+
+test "user packets cannot reach the exchange or fake a source address" {
+    provide { Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        let m = std.bytes.Bytes.new()
+        let p = packet(0x0a4d0002, 0x0a4d0001)
+        p.resize(1139, 0)
+        put_u16(mut p, 22, CONTROL_PORT)
+        put_u16(mut p, 8, 0x4011)
+        assert (try l.a.send(l.now, p.view_of(), mut m)).err() == .Some(Error.BadPacket)
+        l.a.send(l.now, packet(0x0a4d0009, 0x0a4d0001).view_of(), mut m)?
+        assert (try l.b.receive(l.now, mut m.slice_mut(0, m.len()))).err() == .Some(Error.BadPacket)
+    }
+}
+
+test "a peer without the expected signing key gets no traffic" {
+    provide { Native } {
+        for side in 0..2u64 {
+            let l = link(true, true, 0)?
+            if side == 0 {
+                l.a.config.sign_seed = random_key()?
+                l.a.sign_public = Sig.MlDsa87.public(l.a.config.sign_seed)?
+            } else {
+                // The right public key with a signature from another key.
+                l.b.config.sign_seed = random_key()?
+            }
+            for _ in 0..60u64 {
+                l.settle()?
+                assert l.talk() == 0
+                l.now += SEC
+            }
+            assert l.a.quantum_sessions == 0 && l.a.sessions > 0
+        }
+    }
+}

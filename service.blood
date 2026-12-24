@@ -1,0 +1,290 @@
+/// Runs mesh in the background from system start, with launchd or systemd.
+namespace mesh
+
+/// What a service file holds. `args` are those of `mesh up` or `mesh server`, with DIR absolute.
+/// `uid` and `gid` own DIR, and `user` is the name of `uid`.
+priv struct Service { name: str, program: str, args: Vec<str>, uid: u32, gid: u32, user: str }
+
+/// Every service file we write holds this, and `mesh uninstall` removes no other.
+priv const MARKER: str = "mesh service, written by mesh install"
+
+/// Whether `s` means itself in a systemd unit, in XML and as a program argument.
+priv fn is_plain(s: str) -> bool {
+    if s.len() == 0 || s.byte(0) == 45 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let word = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+        if !word && (c >= 128 || !"/._-+@:,=~[]".contains(s[i..i + 1])) { return false }
+    }
+    true
+}
+
+/// The last part of DIR.
+priv fn service_name(dir: str) -> str {
+    let last = ""
+    for p in dir.split("/") { if p != "" { last = p.clone() } }
+    last
+}
+
+priv fn service_path(name: str) -> str {
+    if std.os.target() is .Linux { "/etc/systemd/system/mesh-${name}.service" } else { "/Library/LaunchDaemons/to.renamed.mesh.${name}.plist" }
+}
+
+/// `mesh up` needs root to start and then continues as the owner of DIR, see bm_drop_root. `mesh server`
+/// needs no root, so the system starts it as that owner.
+///
+/// KillMode is `process` because after the main process ends, `mixed` kills the helper that still has
+/// to restore the network settings. The hardening leaves /dev/net/tun, iptables, sysctl and DIR usable:
+/// ProtectClock and PrivateDevices would hide the device, ProtectKernelTunables would block sysctl.
+priv fn Service.unit(s: Service) -> str {
+    let up = s.args[0] == "up"
+    let out = "# ${MARKER}
+[Unit]
+Description=mesh network ${s.name}
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=${s.program} ${std.text.join(s.args, " ")}
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=3
+KillMode=process
+TimeoutStopSec=15
+"
+    if !up { out.push("User=${s.uid}\nGroup=${s.gid}\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n") }
+    out.push("NoNewPrivileges=yes
+ProtectSystem=yes
+ReadWritePaths=${s.args[1]}
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+")
+    out
+}
+
+/// launchd cannot treat exit code 3 differently, so it also restarts after the end of a ticket.
+/// AbandonProcessGroup lets the helper of `mesh up` finish after the main process.
+priv fn Service.plist(s: Service) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!-- ${MARKER} -->
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>to.renamed.mesh.${s.name}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${s.program}</string>
+"
+    for a in s.args { out.push("    <string>${a}</string>\n") }
+    out.push("  </array>\n")
+    if s.args[0] != "up" { out.push("  <key>UserName</key><string>${s.user}</string>\n") }
+    out.push("  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/var/log/mesh-${s.name}.log</string>
+  <key>StandardErrorPath</key><string>/var/log/mesh-${s.name}.log</string>
+</dict>
+</plist>
+")
+    out
+}
+
+/// Whether `text` is a service file of ours for the folder `dir`.
+priv fn is_our_service(text: str, dir: str) -> bool {
+    text.contains(MARKER) && (text.contains(" ${dir} ") || text.contains("<string>${dir}</string>"))
+}
+
+/// Prints why a service command stops.
+priv fn refuse(why: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.eprintln(why)
+    fail Error.Reported
+}
+
+/// Fails when root would run `mesh up` or `mesh server` for a folder of root: they give up root rights
+/// by continuing as the owner of DIR.
+priv fn need_owner(dir: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let o = owner_of(dir)?
+    if o[2] == 0 && o[0] == 0 { refuse("${dir} belongs to root. Give it to the user that mesh shall run as, for example: chown -R 1000 ${dir}")? }
+}
+
+priv fn leave_root(dir: str) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if Native.drop_root(std.bytes.of_str(dir).view_of()) != 0 { refuse("cannot give up root rights")? }
+}
+
+priv fn owner_of(path: str) -> Vec<u32> needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out: Vec<u32> = [0, 0, 0]
+    if Native.service_owner(std.bytes.of_str(path).view_of(), mut out.items.slice_mut(0, 3)) != 0 { refuse("cannot read ${path}")? }
+    out
+}
+
+/// Fails unless we are root, on a system whose service manager we know.
+priv fn need_root(command: str) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if owner_of("/")?[2] != 0 { refuse("mesh ${command} needs root: run it with sudo")? }
+    if std.os.target() is .Linux && !std.sys.Fs.exists("/run/systemd/system")? { refuse("mesh ${command} needs systemd, which does not run here")? }
+}
+
+/// Fails if the service file exists and is not ours for `dir`. Returns whether it exists.
+priv fn check_service_file(path: str, dir: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let ours = std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+    if ours { ours = is_our_service((try std.sys.Fs.read_text(path)).ok() ?? "", dir) }
+    if !ours { refuse("${path} is not the mesh service of ${dir}, so it stays as it is")? }
+    true
+}
+
+/// Checks the arguments and describes the service. Needs no root.
+priv fn plan_service(args: Vec<str>) -> Service needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let up = args.len() == 5 && args[1] == "up"
+    if !up && !(args.len() == 4 && args[1] == "server") { fail Error.Usage }
+    if up {
+        let _ = std.sys.SocketAddr.parse(args[3]) catch { _ => fail Error.Usage }
+        if args[4].len() > 15 || args[4].contains("/") { fail Error.Usage }
+    } else {
+        let port = std.num.parse_u64(args[3]) catch { _ => fail Error.Usage }
+        if port == 0 || port > 65535 { fail Error.Usage }
+    }
+    if !std.sys.Fs.exists("${args[2]}/device.key")? { refuse("${args[2]} has no device.key: run mesh keygen or mesh join first")? }
+    let dir = std.sys.Fs.resolve(args[2])?
+    let name = service_name(dir)
+    if !valid_name(name) { refuse("the service takes its name from the last part of ${dir}, which may hold only letters, digits and hyphens")? }
+    let b = zeroed(4096)
+    let n = Native.service_program(mut b.slice_mut(0, 4096))
+    if n <= 0 { refuse("cannot find the path of this program")? }
+    let program = std.bytes.to_str(b.view_of()[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    need_owner(dir)?
+    let owner = owner_of(dir)?
+    let user = ""
+    if !up && !(std.os.target() is .Linux) {
+        let u = Native.service_user(owner[0], mut b.slice_mut(0, 256))
+        if u > 0 { user = std.bytes.to_str(b.view_of()[0..u.to_u64()]) catch { std.Malformed { .. } => "" } }
+        if !is_plain(user) { refuse("${dir} belongs to a user that a service cannot run as")? }
+    }
+    let s = Service { name, program, args: [args[1].clone(), dir], uid: owner[0], gid: owner[1], user }
+    for i in 3..args.len() { s.args.push(args[i].clone()) }
+    for a in [s.program.clone(), s.args[1].clone(), s.args[2].clone(), s.args[s.args.len() - 1].clone()] {
+        if !is_plain(a) { refuse("a service cannot use '${a}': only letters, digits and /._-+@:,=~[] are allowed")? }
+    }
+    s
+}
+
+/// Installs and starts the service for `args`, which are those of `mesh up` or `mesh server`.
+priv fn install(args: Vec<str>) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let s = plan_service(args)?
+    // Root will run this program, so nobody else may be able to replace it or a folder above it.
+    let p = s.program.clone()
+    while true {
+        if owner_of(p)?[0] != 0 || std.sys.Fs.stat(p)?.mode & 0o22 != 0 { refuse("users other than root can change ${p}: put mesh where only root can, for example with sudo install -o root -m 755 ${s.program} /usr/local/bin/mesh")? }
+        if p == "/" { break }
+        p = std.path.parent(p) ?? "/"
+        if p == "" { p = "/" }
+    }
+    need_root("install")?
+    let path = service_path(s.name)
+    let _ = check_service_file(path, s.args[1])?
+    let log = "/var/log/mesh-${s.name}.log"
+    let linux = std.os.target() is .Linux
+    if !linux && Native.service_log(std.bytes.of_str(log).view_of(), s.uid, s.gid) != 0 { refuse("cannot create ${log}")? }
+    let next = "${path}.new"
+    if std.sys.Fs.exists(next)? { std.sys.Fs.remove(next)? }
+    write_service_file(next, if linux { s.unit() } else { s.plist() })?
+    std.sys.Fs.rename(next, path)?
+    if Native.service_run(1, std.bytes.of_str(s.name).view_of()) != 0 { refuse("wrote ${path}, but the service does not start. mesh uninstall ${s.args[1]} removes it")? }
+    std.sys.Stdio.write_out("started, also from system start: ${path}\nlog: ${if linux { "journalctl -u mesh-${s.name}" } else { log }}\n")?
+}
+
+/// Creates `path`, which everyone may read and only root may change.
+priv fn write_service_file(path: str, text: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o644)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+/// Stops and removes the service for the folder DIR.
+priv fn uninstall(dir: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let full = std.sys.Fs.resolve(dir)?
+    let name = service_name(full)
+    if !valid_name(name) { refuse("${full} cannot have a mesh service")? }
+    need_root("uninstall")?
+    let path = service_path(name)
+    if !check_service_file(path, full)? { refuse("${full} has no mesh service")? }
+    let id = std.bytes.of_str(name)
+    if Native.service_run(0, id.view_of()) != 0 { refuse("cannot stop the service, so ${path} stays")? }
+    std.sys.Fs.remove(path)?
+    if Native.service_run(2, id.view_of()) != 0 { refuse("removed ${path}, but systemd did not read its files again")? }
+    std.sys.Stdio.write_out("stopped and removed ${path}\n")?
+}
+
+priv fn sample_service(mode: str) -> Service {
+    Service {
+        name: "home", program: "/usr/local/bin/mesh", args: if mode == "up" { ["up", "/etc/mesh/home", "203.0.113.5:51820", "mesh0"] } else { ["server", "/etc/mesh/home", "443"] },
+        uid: 1000, gid: 100, user: "ann",
+    }
+}
+
+test "values with a meaning in a unit, in XML or in a shell are refused" {
+    for good in ["/etc/mesh/home", "203.0.113.5:51820", "[2001:db8::1]:51820", "utun", "/Users/ann/a_b.c+d"] { assert is_plain(good) }
+    for bad in ["", "-x", "/a b", "/a%h", "/a\"b", "/a'b", "/a<b", "/a&b", "/a>b", "/a\nb", "/a\\b", "/a$$b", "/a;b", "/ä", "/a\tb"] { assert !is_plain(bad) }
+}
+
+test "a systemd unit starts up as root and a server as the owner of DIR" {
+    let s = sample_service("up")
+    let u = s.unit()
+    for line in ["ExecStart=/usr/local/bin/mesh up /etc/mesh/home 203.0.113.5:51820 mesh0", "Restart=always", "RestartSec=2",
+        "RestartPreventExitStatus=3", "KillMode=process", "ReadWritePaths=/etc/mesh/home", "After=network-online.target", "WantedBy=multi-user.target"] { assert u.contains("\n${line}\n") }
+    for x in ["User=", "PrivateDevices", "ProtectKernelTunables", "ProtectClock", "CapabilityBoundingSet"] { assert !u.contains(x) }
+    let v = sample_service("server").unit()
+    assert v.contains("\nExecStart=/usr/local/bin/mesh server /etc/mesh/home 443\n") && v.contains("\nUser=1000\nGroup=100\n")
+}
+
+test "a launchd plist holds one string per argument, and the owner of DIR for a server" {
+    let p = sample_service("up").plist()
+    assert p.contains("<string>/usr/local/bin/mesh</string>\n    <string>up</string>\n    <string>/etc/mesh/home</string>\n    <string>203.0.113.5:51820</string>\n    <string>mesh0</string>\n  </array>")
+    assert !p.contains("UserName")
+    assert p.contains("<key>Label</key><string>to.renamed.mesh.home</string>") && p.contains("<key>AbandonProcessGroup</key><true/>")
+    let v = sample_service("server").plist()
+    assert v.contains("<key>UserName</key><string>ann</string>")
+}
+
+test "only our own service file for the same folder may be replaced or removed" {
+    let s = sample_service("up")
+    for text in [s.unit(), s.plist(), sample_service("server").unit(), sample_service("server").plist()] {
+        assert is_our_service(text, "/etc/mesh/home")
+        for other in ["/etc/mesh", "/mesh/home", "/etc/mesh/home2", "/srv/home"] { assert !is_our_service(text, other) }
+        assert !is_our_service(text.replace(MARKER, ""), "/etc/mesh/home")
+    }
+}
+
+test "install checks its arguments and makes DIR absolute" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.join("home")?
+        std.sys.Fs.make_dir_all(dir)?
+        let early: Option<Service> = try plan_service(["install", "server", dir.clone(), "443"])
+        assert early.is_none()
+        std.sys.write_text("${dir}/device.key", "")?
+        let s = plan_service(["install", "server", "${dir}/../home/", "443"])?
+        assert s.name == "home" && s.args == ["server", std.sys.Fs.resolve(dir)?, "443"] && s.program.starts_with("/")
+        assert plan_service(["install", "up", dir.clone(), "203.0.113.5:51820", "utun"])?.args.len() == 4
+        let bad: Vec<Vec<str>> = [["install", "server", dir.clone(), "0"], ["install", "server", dir.clone(), "65536"], ["install", "server", dir.clone()], ["install", "up", dir.clone(), "nowhere", "utun"],
+            ["install", "up", dir.clone(), "203.0.113.5:51820", ""], ["install", "up", dir.clone(), "203.0.113.5:51820", "a b"], ["install", "bench", dir.clone(), "443"]]
+        for b in bad {
+            let r: Option<Service> = try plan_service(b)
+            assert r.is_none()
+        }
+    }
+}

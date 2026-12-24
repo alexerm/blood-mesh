@@ -1,0 +1,92 @@
+# Blood Mesh for Android
+
+The pilot targets ARM64 phones running Android 9 or later and supports one
+network. Install the signed APK and select **Scan QR code** to use the camera
+or import an invitation image. Review the server and generated device name,
+tap **Join network** and approve Android's VPN prompt. This replaces any
+current VPN. Manual setup accepts a 148-byte ticket and an IPv4 address with
+a UDP port.
+
+## Create an invitation
+
+The administrator of an existing network can run the following from the
+repository root. Replace the example address with the reachable coordinator
+and choose an appropriate segment, ticket lifetime and idle limit.
+
+```sh
+mesh ticket ADMIN_DIR phone-pass 24h 8h all
+uv run android/invite.py 192.0.2.1:51820 ADMIN_DIR/phone-pass.ticket phone.png
+```
+
+Publish the updated `network.map` to the coordinator as described in the
+[network guide](../README.md). Keep the image and ticket private. Both grant
+the same access. Each contains a reusable credential until expiry or revocation.
+The phone deletes its imported copy after enrollment. Membership ends with
+ticket expiry, revocation or the idle limit. **Forget network** removes local
+keys after disconnection. Revocation is an administrator action.
+
+## VPN settings
+
+Open the three-dot menu for settings, live diagnostics and the Quick Settings
+tile. On older Android versions add the tile from the system tile editor.
+Saving a routing change reconnects the tunnel. A manual disconnect preserves
+the identity and cancels automatic reconnect until the next connection.
+
+- **Automatic** uses the coordinator's UDP port with raw TCP on 443 as backup.
+  Start [the fallback listener](../fallback.md) on the coordinator for this
+  to work. A network that requires HTTPS may reject the TCP connection.
+  UDP and TCP settings constrain the coordinator path. Direct peer links
+  can still use UDP.
+- **Mesh DNS** handles names such as `web.pilot.mesh` at the VPN resolver.
+  Ordinary queries use the underlying network. The split applies to IPv4
+  UDP port 53 on the configured resolver. Apps using independent resolvers,
+  encrypted DNS or TCP may bypass it. Large answers requiring TCP retry can
+  fail. Android 9 forwards A and AAAA queries only.
+- **Exit gateway** lists gateways in the signed routes. Selecting one sends
+  public IPv4 through the gateway, sets public DNS to 1.1.1.1 through it
+  and blocks IPv6. Local LAN destinations outside the mesh may be unreachable.
+  The VPN retains its routes during engine retries. Android can remove the
+  routes when the VPN stops. This is not a system lockdown VPN.
+- **App exclusions** lets selected launchable apps bypass mesh routing,
+  DNS and the exit. Blood Mesh itself uses the underlying network.
+- **Reconnect on boot** resumes a previously active, enrolled VPN after
+  boot and unlock with retained Android VPN consent. The service monitors
+  network changes and retries interrupted sessions with backoff.
+
+## Connection animation
+
+The two liquid loops join when the VPN reports a connection. Drag the liquid
+to rotate it. Android's Remove animations setting switches to still frames.
+The animation runs in a local Android System WebView with network and file
+access disabled. The VPN controls and status labels are native Android views.
+
+Open `liquid.html` to preview the shared renderer. Run
+`node android/liquid.test.cjs` from the repository root to check the crossover
+in both connection states, rotation and reduced motion.
+
+## Build
+
+Use JDK 21, Gradle 9.8.2, Android SDK 36, build tools 36.1.0, Docker and OpenSSL.
+Set ANDROID_HOME and run `bash android/package.sh` from the repository root.
+Gradle builds the static Blood engine and packages it in the ARM64 native directory.
+The signed output is `android/build/BloodMesh-arm64.apk`. The local pilot signing
+key and password live in `~/.android/blood-mesh-development/`. Keep both private and
+back them up together for compatible updates. Use separate production signing
+credentials for distribution. Android APK signing uses platform-supported RSA.
+
+## Local acceptance test
+
+Build the test image with `nat-test/build.sh OUT` in a fresh directory.
+Run `LINUX_MESH="$PWD/OUT/mesh" bash nat-test/android.sh start`.
+Create a QR image with `uv run android/invite.py 10.0.2.2:51828 .blood/android-pilot/phone.ticket .blood/android-pilot/phone.png`.
+Import it on the emulator. Request `http://web.pilot.mesh:8000/` from another
+process and check for HTTP 200 and `Blood Mesh pilot connected`. Select TCP
+and exit `web`. The isolated site `http://203.0.113.50:8000/` should respond
+with `Blood Mesh simulated public HTTP`. Test disconnect and reconnect from
+Quick Settings. Forget the network, delete the invitation from Downloads
+and run `bash nat-test/android.sh stop`.
+
+Run `uv run android/invite.test.py` for invitation round trips. The Android 16
+Pixel 9 Pro emulator exercised QR image enrollment, DNS, a Wi-Fi/mobile data
+handoff, reconnect on boot, Quick Settings, app exclusions, TCP fallback and
+the isolated exit. Physical phones and extended Doze remain untested.

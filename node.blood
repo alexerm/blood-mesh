@@ -1,0 +1,1412 @@
+/// The coordination server with its relay, and the node that joins a network.
+///
+/// Every device keeps an encrypted tunnel to the server. Devices first reach each other through the
+/// server's relay, which forwards packets it cannot read, then move to a direct path once a probe
+/// and its answer have crossed it.
+namespace mesh
+
+priv const MS: u64 = 1000000
+priv const RELAY: u32 = 16
+/// The server's answer to a relay packet from an address it does not know.
+priv const RELAY_UNKNOWN: u32 = 17
+priv const RELAY_HEADER: u64 = 8
+priv const HELLO: u8 = 1
+priv const PEERS: u8 = 2
+priv const MAP_PART: u8 = 3
+priv const PING: u8 = 4
+priv const PONG: u8 = 5
+/// A device asks for the membership records of these addresses, and gets each in parts.
+priv const WANT: u8 = 6
+priv const MEMBER_PART: u8 = 7
+/// A joining device sends its record in parts, and gets the admin's public key and the map.
+priv const JOIN: u8 = 8
+priv const JOINED: u8 = 9
+priv const REFUSED: u8 = 10
+priv const MAX_WANTS: u64 = 16
+/// A device drops a member that the server has not named for this long while it did name others.
+priv const UNNAMED_LIMIT: u64 = 10000000000
+priv const MAP_CHUNK: u64 = 1000
+priv const MAX_CANDIDATES: u64 = 8
+priv const DIRECT_TIMEOUT: u64 = 3500000000
+/// The server answers a report every second, so this silence means that it restarted or is gone.
+priv const SERVER_TIMEOUT: u64 = 4000000000
+
+/// How long to wait for packets when the next timer runs at `due`. Timers may run 50 ms late, so a due
+/// time that is wrong or already past costs at most 20 rounds a second. The extra millisecond keeps a
+/// wait that is rounded down from ending just before the timer.
+priv fn wait_time(now: u64, due: u64) -> u64 {
+    if due <= now + 50 * MS { 50 * MS } else { due - now + MS }
+}
+
+/// A batch holds up to 128 packets. The buffer has room for the largest one 128 times, see io.h.
+priv const BATCH: u64 = 128
+priv const BATCH_BYTES: u64 = 128 * (24 + 2048 + 32)
+
+/// Packets read with one call. Four numbers in `at` describe each: start, length, address, port.
+pub struct Batch { data: std.bytes.Bytes, at: Vec<u32>, count: u64 }
+
+pub fn Batch.new() -> Batch {
+    let data = std.bytes.Bytes.new()
+    data.resize(BATCH_BYTES, 0)
+    let at: Vec<u32> = []
+    for _ in 0..4 * BATCH { at.push(0) }
+    Batch { data, at, count: 0 }
+}
+
+pub fn Batch.read_udp(mut b: Batch, fd: i32) needs { Native } {
+    b.count = Native.udp_read(fd, mut b.data.slice_mut(0, BATCH_BYTES), mut b.at.items.slice_mut(0, 4 * BATCH)).to_u64()
+}
+
+pub fn Batch.read_tun(mut b: Batch, fd: i32) needs { Native } {
+    b.count = Native.tun_read(fd, mut b.data.slice_mut(0, BATCH_BYTES), mut b.at.items.slice_mut(0, 4 * BATCH)).to_u64()
+}
+
+pub fn Batch.start(b: Batch, i: u64) -> u64 { b.at[4 * i].to_u64() }
+pub fn Batch.end(b: Batch, i: u64) -> u64 { b.at[4 * i].to_u64() + b.at[4 * i + 1].to_u64() }
+pub fn Batch.from(b: Batch, i: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(b.at[4 * i + 2]), b.at[4 * i + 3].to_u16())
+}
+
+/// Adds the packet of `len` bytes at `start` for `to` to a list in the form that `at` has.
+priv fn list(mut out: Vec<u32>, start: u64, len: u64, to: std.sys.SocketAddr) {
+    if to is .V4 { ip, port } {
+        out.push(start.to_u32())
+        out.push(len.to_u32())
+        out.push(ip.addr)
+        out.push(port.to_u32())
+    }
+}
+
+/// A connected socket for one busy destination. See `bm_link_open`.
+@derive(Copy)
+priv struct FastPath { fd: i32, addr: std.sys.SocketAddr, dead: bool }
+
+@derive(Copy)
+priv struct Probe { nonce: u64, addr: std.sys.SocketAddr }
+
+/// Another device, as this program sees it.
+priv struct Remote {
+    device: Device,
+    t: Tunnel,
+    /// Server: where the device's last authentic packet came from. Node: a proven direct path.
+    addr: Option<std.sys.SocketAddr>,
+    /// When `addr` was last proven.
+    seen: u64,
+    online: bool,
+    observed: Option<std.sys.SocketAddr>,
+    candidates: Vec<std.sys.SocketAddr>,
+    probes: Vec<Probe>,
+    /// Server: the map version the device last said it has.
+    version: u64,
+}
+
+priv fn remote(key: DeviceKey, own_ip: u32, d: Device, dial: bool, to_server: bool) -> Remote needs { Native } fails { Error } {
+    let timers = Timers.scaled(120000 * MS)
+    if to_server { timers.dead = SERVER_TIMEOUT }
+    let config = Config {
+        private: key.wg, peer: d.wg, psk: [0u8; 32], local_ip: own_ip, peer_ip: d.ip, dial, quantum: true,
+        sign_seed: key.sign, peer_id: d.id, timers,
+    }
+    Remote { device: d.clone(), t: Tunnel.new(config)?, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
+}
+
+/// Sends a datagram. A failed send is a lost packet, which every layer above already handles.
+priv fn xmit(fd: std.os.Fd, addr: std.sys.SocketAddr, b: [u8]) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send_to(fd, addr, b)
+}
+
+priv fn put_addr(mut b: std.bytes.Bytes, a: std.sys.SocketAddr) {
+    match a {
+        .V4 { ip, port } => { b.push_u32_le(ip.addr); b.push_u16_le(port) }
+        .V6 { .. } => { b.push_u32_le(0); b.push_u16_le(0) }
+    }
+}
+
+priv fn get_addr(b: [u8], at: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(u32_le(b, at)), u16_le(b, at + 4))
+}
+
+/// Opens a non-blocking UDP socket and a poller that watches it.
+priv fn open_socket(port: u16) -> std.os.Fd from {} needs { Native, std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.unspecified(port)
+    let fd = std.sys.Net.socket(addr.family(), std.sys.SockKind.Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    // A fixed port belongs to the server, which sends from this socket alone.
+    if port == 0 && Native.share_port(fd.borrow().raw_fd()) != 0 { fail std.sys.io(std.sys.IoKind.Invalid, "share port") }
+    std.sys.Net.bind(fd, addr)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    Native.socket_buffers(fd.borrow().raw_fd())
+    fd
+}
+
+/// Matches `remotes` to `devices`, see `roster`, in the same order: drops and wipes the missing, adds the new.
+priv fn apply_map(mut remotes: Vec<Remote>, devices: Vec<Device>, key: DeviceKey, own: Device, is_server: bool) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let old: Map<u32, Remote> = Map.new<u32, Remote>()
+    while remotes.len() > 0 {
+        let r = remotes.pop() ?? break
+        let ip = r.device.ip
+        old.insert(ip, r)
+    }
+    for i in 0..devices.len() {
+        let d = devices[i]
+        let known = old.remove(d.ip)
+        if move known is .Some(r) {
+            if r.device.same(d) {
+                r.device.segments = d.segments
+                remotes.push(r)
+                continue
+            }
+            r.t.wipe()
+            std.sys.Stdio.write_out("removed ${r.device.name}\n")?
+        }
+        let dial = !is_server && (i == 0 || less(own.wg, d.wg))
+        remotes.push(remote(key, own.ip, d, dial, !is_server && i == 0)?)
+        std.sys.Stdio.write_out("added ${d.name}\n")?
+    }
+    while old.len() > 0 {
+        let ip = old.keys_view()[old.len() - 1]
+        let r = old.remove(ip) ?? break
+        r.t.wipe()
+        std.sys.Stdio.write_out("removed ${r.device.name}\n")?
+    }
+}
+
+priv fn less(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+priv fn find_self(m: NetMap, key: DeviceKey) -> Device needs { Native } fails { Error } {
+    let wg = public_key(key.wg)?
+    for d in m.devices { if d.wg == wg { return d.clone() } }
+    fail .UnknownPeer
+}
+
+/// The remote a WireGuard datagram is for.
+priv fn route(remotes: Vec<Remote>, key: DeviceKey, m: [u8]) -> u64 needs { Native } fails { Error } {
+    if m.len < 32 { fail .BadPacket }
+    if u32_le(m, 0) == 1 {
+        let from = open_initiation(key.wg, m)?.remote
+        for i in 0..remotes.len() { if remotes[i].t.knows(from) { return i } }
+        fail .UnknownPeer
+    }
+    for i in 0..remotes.len() { if remotes[i].t.owns(m) { return i } }
+    fail .BadPacket
+}
+
+// ---------------------------------------------------------------- server
+
+/// Tells one device where the devices it may connect with can be reached. Four bytes of each
+/// device's key tell it apart from an earlier member with the same address.
+priv fn send_peers(mut remotes: Vec<Remote>, m: NetMap, to: u64, now: u64) needs { Native } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(PEERS)
+    for i in 0..remotes.len() {
+        if i == to || !m.meets(remotes[i].device, remotes[to].device) { continue }
+        peer_address(mut b, remotes[i])
+        if b.len() > 1000 {
+            remotes[to].t.send_service(now, b.view_of())?
+            b.clear()
+            b.push_byte(PEERS)
+        }
+    }
+    if b.len() > 1 { remotes[to].t.send_service(now, b.view_of())? }
+}
+
+
+/// Runs the coordination server and relay. It reloads DIR/network.map when the file changes.
+priv fn server(dir: str, port: u16) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    need_owner(dir)?
+    let key = load_key(dir)?
+    let admin = load("${dir}/admin.pub")?
+    let map = load("${dir}/network.map")?
+    let m = NetMap.open(admin.view_of(), map.view_of())?
+    let version = m.version
+    let own = find_self(m, key)?
+    if own != m.devices[0] { fail Error.Usage }
+    let members = load_members(dir, m, std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())?
+    let joins: Vec<Join> = []
+    let welcome = admin.clone()
+    let c = catalog(m)?
+    welcome.push_bytes(compact_for(c.tree, m, map.view_of(), 0)?.view_of())
+    let remotes: Vec<Remote> = []
+    let initial = server_devices(m, c, remotes, members, own, 0)
+    apply_map(mut remotes, initial, key, own, true)?
+    let index = Dispatch.new()
+    if m.count > 0 { index.rebuild(remotes) }
+    let dirty: Vec<u64> = []
+    let fd = open_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    leave_root(dir)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let batch = Batch.new()
+    let out: Vec<u32> = []
+    let next_check = 0u64
+    let wait = 50 * MS
+    let relayed = 0u64
+    let reported = 0u64
+    std.sys.Stdio.write_out("server ready, map version ${version}\n")?
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns.to_u64()
+        let changed = false
+        let regroup = false
+        dirty.clear()
+        let sweep = now >= next_check
+        batch.read_udp(fd.borrow().raw_fd())
+        out.clear()
+        for i in 0..batch.count {
+            let start = batch.start(i)
+            let end = batch.end(i)
+            let from = batch.from(i)
+            if end - start >= RELAY_HEADER && u32_le(batch.data.view_of(), start) == RELAY {
+                let to = if m.count > 0 { index.relay(remotes, fd, from, mut batch.data.slice_mut(start, end)) } else { relay(fd, remotes, from, mut batch.data.slice_mut(start, end)) }
+                if to is .Some(a) {
+                    list(mut out, start, end - start, a)
+                    relayed += end - start
+                }
+                continue
+            }
+            let n = try { serve_one(mut remotes, m, members, key, now, from, mut batch.data.slice_mut(start, end), version, map.view_of(), c, mut index, mut dirty)? } catch {
+                Error.UnknownPeer | Error.BadPacket => 2u64
+                _ => 0u64
+            }
+            if n == 1 { changed = true }
+            if n == 2 {
+                let e = try { serve_join(mut joins, m, members, key, now, wall, from, mut batch.data.slice_mut(start, end), welcome.view_of())? } catch { _ => Option<Member>.None }
+                if move e is .Some(e) {
+                    regroup = true
+                    // Ahead of the new device's first handshake, which would otherwise fail and wait.
+                    for r in 0..remotes.len() {
+                        if m.count == 0 && remotes[r].t.ready(now) && m.meets(e.device, remotes[r].device) { send_parts(mut remotes[r].t, now, MEMBER_PART, e.device.ip.to_u64(), e.record.view_of())? }
+                    }
+                    admit(mut members, e)
+                } else if try { welcome_back(mut members, m, key, batch.data.view_of()[start..end], wall, now)? } catch { _ => false } { regroup = true }
+            }
+        }
+        for i in 0..joins.len() {
+            for d in joins[i].t.out { xmit(fd, joins[i].addr, d.view_of()) }
+            joins[i].t.out.clear()
+        }
+        if out.len() > 0 { let _ = Native.udp_write(fd.borrow().raw_fd(), 0, batch.data.view_of(), out.view_of()) }
+        if now >= next_check {
+            next_check = now + 500 * MS
+            let fresh = try { load("${dir}/network.map")? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+            if fresh.len() > 0 && !fresh.view_of().eq(map.view_of()) {
+                let next = (try NetMap.open(admin.view_of(), fresh.view_of())).ok()
+                if move next is .Some(n) {
+                    if n.version > version && !n.compact && n.devices[0].same(own) && (m.count == 0 || n.count > 0) {
+                        version = n.version
+                        map = fresh
+                        m = n
+                        welcome.clear()
+                        welcome.push_bytes(admin.view_of())
+                        c = catalog(m)?
+                        welcome.push_bytes(compact_for(c.tree, m, map.view_of(), 0)?.view_of())
+                        let _ = prune(mut members, m, wall, now, .None)
+                        regroup = true
+                        std.sys.Stdio.write_out("map version ${version}\n")?
+                    }
+                }
+            }
+            for i in 0..members.len() {
+                if m.count > 0 {
+                    if index.by_ip(members[i].device.ip) is .Some(j) { if remotes[j].online { members[i].last = now } }
+                } else { for r in remotes { if r.online && r.device.ip == members[i].device.ip { members[i].last = now } } }
+            }
+            if prune(mut members, m, wall, now, .None) { regroup = true }
+            joins.retain(|j| now - j.born < JOIN_TIMEOUT)
+            for i in 0..remotes.len() {
+                let up = remotes[i].t.ready(now) && now - remotes[i].seen < 5000 * MS
+                if m.count > 0 && dormant(remotes[i], now) && c.tree.ips.contains(remotes[i].device.ip) { regroup = true }
+                if up != remotes[i].online {
+                    remotes[i].online = up
+                    changed = true
+                    std.sys.Stdio.write_out("${remotes[i].device.name} ${if up { "online" } else { "offline" }}\n")?
+                }
+            }
+            if relayed - reported > 100000 {
+                reported = relayed
+                std.sys.Stdio.write_out("relayed ${relayed / 1000} kB\n")?
+            }
+        }
+        if regroup {
+            changed = true
+            // A full disk costs the list of members at the next restart, not the network now.
+            try { save_members(dir, members)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot save the members") }
+            let devices = server_devices(m, c, remotes, members, own, now)
+            apply_map(mut remotes, devices, key, own, true)?
+            if m.count > 0 { index.rebuild(remotes) }
+            for i in 0..remotes.len() { if remotes[i].t.ready(now) && remotes[i].version < version { let part = compact_for(c.tree, m, map.view_of(), remotes[i].device.ip)?
+                send_parts(mut remotes[i].t, now, MAP_PART, version, part.view_of())? } }
+        }
+        if changed && m.count == 0 { for i in 0..remotes.len() { if remotes[i].t.ready(now) { send_peers(mut remotes, m, i, now)? } } }
+        let due = next_check
+        let all = m.count == 0 || sweep || regroup
+        let total = if all { remotes.len() } else { dirty.len() }
+        for pos in 0..total {
+            let i = if all { pos } else { dirty[pos] }
+            // A device whose keys do not work fails alone.
+            let _ = (try remotes[i].t.tick(now, wall)).is_ok()
+            if m.count > 0 { index.update(remotes, i) }
+            due = std.num.min<u64>(due, remotes[i].t.due(false))
+            if remotes[i].addr is .Some(a) { for d in remotes[i].t.out { xmit(fd, a, d.view_of()) } }
+            remotes[i].t.out.clear()
+        }
+        wait = wait_time(now, due)
+    }
+}
+
+/// Readies a relay packet between two approved devices and returns the address it must go to.
+priv fn relay(fd: std.os.Fd, remotes: Vec<Remote>, from: std.sys.SocketAddr, mut m: [u8]) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    let to = u32_le(m, 4)
+    let source: u32 = 0
+    for r in remotes { if r.online && r.addr == .Some(from) { source = r.device.ip } }
+    if source == 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(RELAY_UNKNOWN)
+        xmit(fd, from, b.view_of())
+        return .None
+    }
+    for r in remotes {
+        if r.device.ip != to || !r.online || r.addr.is_none() { continue }
+        put_u32_le(mut m, 4, source)
+        return r.addr
+    }
+    .None
+}
+
+/// Handles one device's datagram. Returns 1 when other devices should hear about a change.
+priv fn serve_one(mut remotes: Vec<Remote>, net: NetMap, members: Vec<Member>, key: DeviceKey, now: u64, from: std.sys.SocketAddr, mut m: [u8], version: u64, map: [u8], c: Catalog, mut index: Dispatch, mut dirty: Vec<u64>) -> u64 needs { Native, std.sys.Stdio } fails { Error } {
+    let i = server_target(mut remotes, mut index, c, net, key, m)?
+    if net.count > 0 { dirty.push(i) }
+    let n = remotes[i].t.receive(now, mut m)?
+    let moved = remotes[i].addr != .Some(from)
+    remotes[i].addr = .Some(from)
+    remotes[i].seen = now
+    let changed = if moved && remotes[i].online { 1u64 } else { 0u64 }
+    // Before its first report is answered: the relay must already carry the handshakes that follow.
+    if !remotes[i].online && remotes[i].t.ready(now) {
+        remotes[i].online = true
+        changed = 1
+        std.sys.Stdio.eprintln("${remotes[i].device.name} online")
+    }
+    if n < 30 { return changed }
+    let p = m[16..16 + n]
+    if udp_port(p) != SERVICE_PORT { return changed }
+    if net.count > 0 && p[28] == LOOKUP {
+        lookup_pair(mut remotes, net, c, index, members, i, now, p[29..n], mut dirty)?
+        return changed
+    }
+    if net.count == 0 && p[28] == WANT {
+        let count = p[29].to_u64()
+        if count > MAX_WANTS || n < 30 + 4 * count { fail .BadPacket }
+        for c in 0..count {
+            for e in members {
+                if !e.away && e.device.ip == u32_le(p, 30 + 4 * c) && net.meets(e.device, remotes[i].device) {
+                    send_parts(mut remotes[i].t, now, MEMBER_PART, e.device.ip.to_u64(), e.record.view_of())?
+                }
+            }
+        }
+    }
+    if n < 38 || p[28] != HELLO { return changed }
+    let count = p[37].to_u64()
+    if count > MAX_CANDIDATES || n < 38 + 6 * count { fail .BadPacket }
+    let candidates: Vec<std.sys.SocketAddr> = []
+    for c in 0..count { candidates.push(get_addr(p, 38 + 6 * c)) }
+    if candidates != remotes[i].candidates {
+        remotes[i].candidates = candidates
+        changed = 1
+    }
+    remotes[i].version = u64_le(p, 29)
+    if remotes[i].version < version {
+        let part = compact_for(c.tree, net, map, remotes[i].device.ip)?
+        send_parts(mut remotes[i].t, now, MAP_PART, version, part.view_of())?
+    }
+    if net.count > 0 {
+        if remotes[i].version == version { report_active(mut remotes, net, index, i, now, p[38 + 6 * count..n])? }
+    }
+    else { send_peers(mut remotes, net, i, now)? }
+    changed
+}
+
+// ---------------------------------------------------------------- node
+
+pub struct Node {
+    demand: Demand,
+    active: Vec<ActivePeer>,
+    dir: str,
+    key: DeviceKey,
+    own: Device,
+    admin: std.bytes.Bytes,
+    version: u64,
+    remotes: Vec<Remote>,
+    server: std.sys.SocketAddr,
+    server_ip: u32,
+    port: u16,
+    local: Vec<std.sys.SocketAddr>,
+    nonce: u64,
+    next_probe: u64,
+    next_hello: u64,
+    map: NetMap,
+    members: Vec<Member>,
+    /// The ticket this device joined with, if any.
+    ticket: Option<[u8; 32]>,
+    /// Unix time at the last tick, and when the server last named the other devices.
+    wall: u64,
+    named: u64,
+    next_want: u64,
+    map_in: Assembly,
+    members_in: Vec<Assembly>,
+    frame: std.bytes.Bytes,
+    links: Vec<FastPath>,
+    next_links: u64,
+    shim: Shim,
+    zone: Zone,
+    /// What this device may carry as a gateway, and what the admin wants it to carry beyond that.
+    consent: Consent,
+    asked: str,
+    /// The name of the chosen exit or "", and its address or 0 while the admin's list has no such exit.
+    exit: str,
+    exit_ip: u32,
+    tun: i32,
+    /// The helper that changes this system, and the state it was last given.
+    system: i32,
+    applied: str,
+    /// The ranges that this machine sends into the tunnel.
+    inside: Vec<Range>,
+    /// When to try failed settings again. 1 until `tick` sets the time, 0 when nothing failed.
+    retry_at: u64,
+    /// The main UDP socket, and the socket for `mesh status` or -1.
+    socket: i32,
+    control: i32,
+    /// TCP and UDP exchanges that this device opened under a rule, with the time of its last packet.
+    flows: Map<Flow, u64>,
+}
+
+/// Whether this device takes packets for `ip`: its own address, or one it is an approved gateway for.
+pub fn Node.serves(n: Node, ip: u32) -> bool {
+    if ip == n.own.ip { return true }
+    for r in n.map.routes { if r.via == n.own.ip && r.covers(ip) && n.consent.permits(r) { return true } }
+    false
+}
+
+/// The device that packets for `ip` go to. The server is none: it only coordinates and relays.
+pub fn Node.next_hop(n: Node, ip: u32) -> Option<u64> {
+    if ip == n.server_ip { return .None }
+    if same_net(ip, n.own.ip) { return n.find(ip) }
+    for r in n.map.routes { if r.kind != ROUTE_EXIT && r.via != n.own.ip && r.covers(ip) { return n.find(r.via) } }
+    if n.exit_ip != 0 && is_public(ip) { return n.find(n.exit_ip) }
+    .None
+}
+
+pub fn Node.find(n: Node, ip: u32) -> Option<u64> {
+    for i in 0..n.remotes.len() { if n.remotes[i].device.ip == ip { return .Some(i) } }
+    .None
+}
+
+/// Sends over the link to `addr`, or from the main socket when there is no working link.
+priv fn Node.xmit(mut n: Node, fd: std.os.Fd, addr: std.sys.SocketAddr, b: [u8]) needs { Native, std.sys.Net } {
+    for i in 0..n.links.len() {
+        if n.links[i].addr != addr || n.links[i].dead { continue }
+        if Native.udp_write(n.links[i].fd, 1, b, [0, b.len.to_u32(), 0, 0]) == 0 { return }
+        n.links[i].dead = true
+    }
+    xmit(fd, addr, b)
+}
+
+/// Sends the packets of `data` that `out` lists. Every run with one destination uses its link, if any.
+priv fn Node.xmit_batch(mut n: Node, fd: i32, data: [u8], out: [u32]) needs { Native } {
+    if n.links.len() == 0 {
+        let _ = Native.udp_write(fd, 0, data, out)
+        return
+    }
+    let start = 0u64
+    while start < out.len {
+        let end = start + 4
+        while end < out.len && out[end + 2] == out[start + 2] && out[end + 3] == out[start + 3] { end += 4 }
+        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(out[start + 2]), out[start + 3].to_u16())
+        let done = false
+        for i in 0..n.links.len() {
+            if done || n.links[i].addr != to || n.links[i].dead { continue }
+            if Native.udp_write(n.links[i].fd, 1, data, out[start..end]) == 0 { done = true } else { n.links[i].dead = true }
+        }
+        if !done { let _ = Native.udp_write(fd, 0, data, out[start..end]) }
+        start = end
+    }
+}
+
+/// Keeps one link to the server and one per direct path, and closes the rest.
+priv fn Node.refresh_links(mut n: Node, mut poll: std.sys.Poller) needs { Native, std.sys.Poll } fails { std.sys.IoError } {
+    let wanted: Vec<std.sys.SocketAddr> = [n.server]
+    for r in n.remotes { if r.addr is .Some(a) { if !wanted.contains(a) { wanted.push(a) } } }
+    let kept: Vec<FastPath> = []
+    for l in n.links {
+        if !l.dead && wanted.contains(l.addr) { kept.push(l) } else {
+            std.sys.Poll.deregister(mut poll, l.fd)?
+            Native.link_close(l.fd)
+        }
+    }
+    for a in wanted {
+        let known = false
+        for l in kept { if l.addr == a { known = true } }
+        if known { continue }
+        if a is .V4 { ip, port } {
+            let fd = Native.link_open(n.port.to_u32(), ip.addr, port.to_u32())
+            if fd < 0 { continue }
+            let _ = Native.bypass(fd, if n.exit == "" { 0u32 } else { 1u32 })
+            std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?
+            kept.push(FastPath { fd, addr: a, dead: false })
+        }
+    }
+    n.links = kept
+}
+
+/// Sends to a device on its direct path, or through the relay when there is none.
+priv fn Node.send_to(mut n: Node, fd: std.os.Fd, i: u64, b: [u8]) needs { Native, std.sys.Net } {
+    if n.remotes[i].device.ip == n.server_ip {
+        n.xmit(fd, n.server, b)
+        return
+    }
+    match n.remotes[i].addr {
+        .Some(a) => n.xmit(fd, a, b),
+        .None => {
+            n.frame.clear()
+            n.frame.push_u32_le(RELAY)
+            n.frame.push_u32_le(n.remotes[i].device.ip)
+            n.frame.push_bytes(b)
+            let frame = std.mem.replace(mut n.frame, std.bytes.Bytes.new())
+            n.xmit(fd, n.server, frame.view_of())
+            n.frame = frame
+        }
+    }
+}
+
+priv fn Node.flush(mut n: Node, fd: std.os.Fd, i: u64) needs { Native, std.sys.Net } {
+    let out = std.mem.replace(mut n.remotes[i].t.out, [])
+    for d in out { n.send_to(fd, i, d.view_of()) }
+}
+
+priv fn Node.set_path(mut n: Node, i: u64, now: u64, addr: Option<std.sys.SocketAddr>) needs { std.sys.Stdio } {
+    n.remotes[i].seen = now
+    if n.remotes[i].addr == addr { return }
+    n.remotes[i].addr = addr
+    let text = match addr { .Some(a) => "direct ${a.text()}", .None => "relay" }
+    std.sys.Stdio.eprintln("${n.remotes[i].device.name}: ${text}")
+}
+
+/// Whether packets to `a` go into the tunnel. Such an address is no path to a device: the tunnel would
+/// carry itself. A gateway offers one when its own address lies in a range that it gives access to.
+priv fn Node.is_inside(n: Node, a: std.sys.SocketAddr) -> bool {
+    if a is .V4 { ip, .. } { for r in n.inside { if r.has(ip.addr) { return true } } }
+    false
+}
+
+priv fn Node.add_candidate(mut n: Node, i: u64, a: std.sys.SocketAddr) {
+    if a.port() == 0 || n.remotes[i].candidates.contains(a) || n.is_inside(a) { return }
+    if n.remotes[i].candidates.len() >= MAX_CANDIDATES { let _ = try n.remotes[i].candidates.remove(0) }
+    n.remotes[i].candidates.push(a)
+}
+
+/// Sends an encrypted probe to every address the device might have.
+priv fn Node.probe(mut n: Node, fd: std.os.Fd, i: u64, now: u64) needs { Native, std.sys.Net } fails { Error } {
+    n.flush(fd, i)
+    let old = n.remotes[i].probes.len()
+    if old > 3 * MAX_CANDIDATES { n.remotes[i].probes.clear() }
+    let targets: Vec<std.sys.SocketAddr> = []
+    for c in n.remotes[i].candidates { targets.push(c) }
+    for a in targets {
+        n.nonce += 1
+        n.remotes[i].probes.push(Probe { nonce: n.nonce, addr: a })
+        let b = std.bytes.Bytes.new()
+        b.push_byte(PING)
+        b.push_u64_le(n.nonce)
+        n.remotes[i].t.send_service(now, b.view_of())?
+        for d in n.remotes[i].t.out { xmit(fd, a, d.view_of()) }
+        n.remotes[i].t.out.clear()
+    }
+}
+
+/// Handles a WireGuard datagram that came straight from `from`, or through the relay when it is None.
+/// Returns the length of a packet to deliver to this machine, which starts at byte 16 of `m`.
+pub fn Node.receive(mut n: Node, fd: std.os.Fd, now: u64, from: Option<std.sys.SocketAddr>, mut m: [u8]) -> u64 needs { Native, std.sys.Net, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let i = route(n.remotes, n.key, m)?
+    let is_server = n.remotes[i].device.ip == n.server_ip
+    let registering = is_server && n.map.compact && !n.remotes[i].t.ready(now)
+    let len = n.remotes[i].t.receive(now, mut m)?
+    if registering && n.remotes[i].t.ready(now) { n.next_hello = 0 }
+    if !is_server && !n.fresh(now) { return 0 }
+    if !is_server { if from is .Some(a) { n.add_candidate(i, a) } }
+    if len == 0 { return 0 }
+    let p = m[16..16 + len]
+    // The server was never approved as a device that may reach this one.
+    if is_server && (!n.remotes[i].t.is_own(p) || udp_port(p) != SERVICE_PORT) { fail Error.BadPacket }
+    if !n.remotes[i].t.is_own(p) {
+        if !n.serves(u32_be(p, 16)) || !n.map.admits(n.own.segments, n.remotes[i].device.segments, p, n.flows, now) { fail Error.BadPacket }
+        if n.map.compact { n.touch(n.remotes[i].device.ip, now) }
+        return len
+    }
+    if udp_port(p) != SERVICE_PORT {
+        if !n.map.admits(n.own.segments, n.remotes[i].device.segments, p, n.flows, now) { fail Error.BadPacket }
+        if n.map.compact { n.touch(n.remotes[i].device.ip, now) }
+        return len
+    }
+    if len < 29 { fail Error.BadPacket }
+    let kind = p[28]
+    if is_server {
+        if kind == PROOF { n.on_proof(now, p[29..len])? }
+        if kind == MISSING && n.map.compact { n.reject_lookup(now, p[29..len]) }
+        if kind == PEERS {
+            let wanted = n.on_peers(now, p[29..len])?
+            if !n.map.compact && wanted.len() > 0 && now >= n.next_want {
+                n.next_want = now + 1000 * MS
+                let b = std.bytes.Bytes.new()
+                b.push_byte(WANT)
+                b.push_byte(wanted.len().to_u8())
+                for ip in wanted { b.push_u32_le(ip) }
+                n.remotes[i].t.send_service(now, b.view_of())?
+            }
+        }
+        if kind == MAP_PART { n.on_map_part(p[29..len])? }
+        if kind == MEMBER_PART { n.on_member_part(now, p[29..len])? }
+        return 0
+    }
+    if len < 37 { fail Error.BadPacket }
+    let nonce = u64_le(p, 29)
+    if kind == PING {
+        // The answer goes back the way the probe came, so it proves that path in both directions.
+        if from is .Some(a) {
+            n.flush(fd, i)
+            let b = std.bytes.Bytes.new()
+            b.push_byte(PONG)
+            b.push_u64_le(nonce)
+            n.remotes[i].t.send_service(now, b.view_of())?
+            for d in n.remotes[i].t.out { xmit(fd, a, d.view_of()) }
+            n.remotes[i].t.out.clear()
+        }
+    }
+    if kind == PONG {
+        let hit: Option<std.sys.SocketAddr> = .None
+        for q in n.remotes[i].probes { if q.nonce == nonce { hit = .Some(q.addr) } }
+        if hit.is_some() && (n.remotes[i].addr.is_none() || n.remotes[i].addr == hit) { n.set_path(i, now, hit) }
+    }
+    0
+}
+
+/// Notes where other devices can be reached. Returns the addresses of members it has no record of.
+priv fn Node.on_peers(mut n: Node, now: u64, b: [u8]) -> Vec<u32> needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let wanted: Vec<u32> = []
+    // After a gap in the server's reports, every member gets the full time again to be named.
+    if now - n.named > 3000 * MS { for i in 0..n.members.len() { n.members[i].last = now } }
+    n.named = now
+    let at = 0u64
+    while at + 10 <= b.len {
+        let ip = u32_le(b, at)
+        let tag = u32_le(b, at + 4)
+        let online = b[at + 8] == 1
+        let count = b[at + 9].to_u64()
+        at += 10
+        if at + 6 * count > b.len { fail .BadPacket }
+        let known = false
+        if n.find(ip) is .Some(i) { known = u32_le(n.remotes[i].device.wg[0..32], 0) == tag }
+        if !known {
+            if member_ip(n.map, ip) && wanted.len() < MAX_WANTS { wanted.push(ip) }
+            at += 6 * count
+            continue
+        }
+        for i in 0..n.members.len() { if n.members[i].device.ip == ip { n.members[i].last = now } }
+        if n.find(ip) is .Some(i) {
+            n.remotes[i].online = online
+            if count > 0 {
+                let observed = get_addr(b, at)
+                // The device changed networks, so the old direct path is gone.
+                if n.remotes[i].observed.is_some() && n.remotes[i].observed != .Some(observed) {
+                    n.remotes[i].candidates.clear()
+                    n.set_path(i, now, .None)
+                    n.next_probe = 0
+                }
+                n.remotes[i].observed = .Some(observed)
+            }
+            for c in 0..count { n.add_candidate(i, get_addr(b, at + 6 * c)) }
+        }
+        at += 6 * count
+    }
+    if prune(mut n.members, n.map, n.wall, now, .Some(UNNAMED_LIMIT)) { n.regroup()? }
+    wanted
+}
+
+/// Opens tunnels to the devices that share a segment with this one, and closes the others.
+pub fn Node.regroup(mut n: Node) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let devices = roster(n.map, n.members, n.own)
+    for peer in n.active {
+        if n.map.meets(n.own, peer.device) { devices.push(peer.device.clone()) }
+    }
+    apply_map(mut n.remotes, devices, n.key, n.own, false)?
+    n.refresh()?
+}
+
+/// Follows the admin's routes, the chosen exit and what else this machine's network uses: who may
+/// send from where, the local ranges, the names, and the settings of this system.
+pub fn Node.refresh(mut n: Node) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let mesh = Range.of(n.own.ip, 16)
+    let wanted: Vec<Range> = [mesh]
+    n.exit_ip = 0
+    n.zone.hosts = [Host { name: n.own.name.clone(), ip: n.own.ip }]
+    n.zone.others = []
+    for i in 0..n.remotes.len() {
+        let ip = n.remotes[i].device.ip
+        n.zone.hosts.push(Host { name: n.remotes[i].device.name.clone(), ip })
+        let behind: Vec<Range> = []
+        let exit = false
+        for r in n.map.routes {
+            if r.via != ip || !n.map.uses(n.own, n.remotes[i].device, r) { continue }
+            if r.kind == ROUTE_EXIT { exit = n.exit != "" && n.exit == n.remotes[i].device.name } else {
+                behind.push(r.range)
+                wanted.push(r.range)
+            }
+            if r.kind == ROUTE_MESH { n.zone.others.push(OtherZone { name: r.name.clone(), server: r.range.net | DNS_HOST }) }
+        }
+        n.remotes[i].t.behind = behind
+        n.remotes[i].t.exit = exit
+        if exit { n.exit_ip = ip }
+    }
+    if n.system >= -1 { n.shim.plan(wanted, used_ranges(n.tun)) }
+    n.inside = []
+    for r in wanted { n.inside.push(n.shim.local_range(r)) }
+    for i in 0..n.remotes.len() {
+        let kept: Vec<std.sys.SocketAddr> = []
+        for c in n.remotes[i].candidates { if !n.is_inside(c) { kept.push(c) } }
+        n.remotes[i].candidates = kept
+        if n.remotes[i].addr is .Some(a) { if n.is_inside(a) { n.remotes[i].addr = .None } }
+    }
+    if n.system <= -2 { return }
+    let asked = ""
+    for r in n.map.routes {
+        if r.via == n.own.ip && !n.consent.permits(r) { asked.push("the admin made this device a gateway for ${r.name}. To allow that: mesh allow ${n.dir} ${if r.kind == ROUTE_EXIT { "exit" } else { r.range.text() }}\n") }
+    }
+    if asked != n.asked && asked != "" { std.sys.Stdio.write_out(asked)? }
+    n.asked = asked
+    let text = n.system_text(wanted)
+    // On Linux the mark from the start stays, and setting it again needs root. On macOS this fails
+    // while there is no default route.
+    let bound = Native.bypass(n.socket, if n.exit == "" { 0u32 } else { 1u32 }) == 0 || n.exit == "" || std.os.target() is .Linux
+    if text == n.applied && n.retry_at == 0 && bound { return }
+    let failed = Native.system_apply(n.system, std.bytes.of_str(text).view_of()) != 0 || !bound
+    // Links opened before have the wrong way out.
+    if n.retry_at != 0 { n.renew_links() }
+    if failed && text != n.applied { std.sys.Stdio.eprintln("cannot change all network settings of this system, trying again every 10 s") }
+    n.retry_at = if failed { 1 } else { 0 }
+    n.applied = text
+}
+
+/// Has `refresh_links` open every link again.
+priv fn Node.renew_links(mut n: Node) {
+    for i in 0..n.links.len() { n.links[i].dead = true }
+    n.next_links = 0
+}
+
+/// The settings this system needs, see system.h.
+priv fn Node.system_text(n: Node, wanted: Vec<Range>) -> str {
+    let mesh = n.shim.local_range(wanted[0]).text()
+    let lines: Vec<str> = ["address ${std.sys.Ipv4Addr.from_bits(n.shim.local(n.own.ip)).text()}"]
+    for r in wanted { lines.push("route ${n.shim.local_range(r).text()}") }
+    if n.exit != "" { lines.push("exit") }
+    let domains = "${n.zone.name}.mesh"
+    for o in n.zone.others { domains = "${domains} ${o.name}.mesh" }
+    lines.push("dns ${std.sys.Ipv4Addr.from_bits(n.shim.local(n.zone.server)).text()} ${domains}")
+    for r in n.map.routes {
+        if r.via != n.own.ip || !n.consent.permits(r) { continue }
+        lines.push(if r.kind == ROUTE_EXIT { "forward ${mesh} exit" } else { "forward ${mesh} ${r.range.text()} ${if r.kind == ROUTE_LAN { "nat" } else { "plain" }}" })
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn used_ranges(tun: i32) -> Vec<Range> needs { Native } {
+    let raw: Vec<u32> = []
+    for _ in 0..2048u64 { raw.push(0) }
+    let count = Native.system_ranges(tun, mut raw.items.slice_mut(0, 2048))
+    let out: Vec<Range> = []
+    if count > 0 { for i in 0..count.to_u64() { out.push(Range.of(raw[2 * i], raw[2 * i + 1])) } }
+    out
+}
+
+/// Makes this machine use `net_text` in place of the network's own range from the next `mesh up` on.
+priv fn pin_alias(dir: str, net_text: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let net = parse_net(net_text)?
+    replace_file("${dir}/alias", std.bytes.of_str(std.sys.Ipv4Addr.from_bits(net).text()).view_of())?
+}
+
+/// The text in a small settings file, or "" when there is none.
+priv fn setting(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    let b = load(path)?
+    std.bytes.to_str(b.view_of()) catch { std.Malformed { .. } => fail Error.Usage }
+}
+
+/// Answers one waiting `mesh status`, `mesh exit` or `mesh allow`.
+priv fn Node.serve_control(mut n: Node, now: u64) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.resize(256, 0)
+    let len: Vec<u32> = [0]
+    let client = Native.control_accept(n.control, mut b.slice_mut(0, 256), mut len.items.slice_mut(0, 1))
+    if client < 0 { return }
+    let text = (try std.bytes.to_str(b.view_of()[0..len[0].to_u64()])).ok() ?? ""
+    let answer = match Request.parse(text) {
+        .Status => n.status(now).text(),
+        .Json => n.status(now).json(),
+        .Exit { name } => n.choose_exit(name)?,
+        .Allow => n.follow_consent()?,
+        .Bad => "error: unknown request\n",
+    }
+    Native.control_answer(client, std.bytes.of_str(answer).view_of())
+}
+
+priv const NOT_CHANGED: str = "error: cannot change all network settings of this system, trying again every 10 s\n"
+
+/// Follows a changed DIR/allow.
+priv fn Node.follow_consent(mut n: Node) -> str needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if n.system <= -2 { return "error: gateway mode requires a system interface\n" }
+    let next = try { Consent.parse(setting("${n.dir}/allow")?)? } catch { _ => return "error: cannot read ${n.dir}/allow\n" }
+    n.consent = next
+    n.refresh()?
+    if n.retry_at != 0 { return NOT_CHANGED }
+    let list = n.consent.text().trim().replace("\n", ", ")
+    "this device may be a gateway for: ${if list == "" { "nothing" } else { list }}\n"
+}
+
+pub fn Node.choose_exit(mut n: Node, name: str) -> str needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if n.system == -2 { return "error: exit selection requires a system interface\n" }
+    if n.system == -3 { return "error: restart the Android VPN to change the exit\n" }
+    let found = name == "off"
+    for r in n.map.routes { for x in n.remotes { if r.kind == ROUTE_EXIT && r.via == x.device.ip && x.device.name == name && n.map.uses(n.own, x.device, r) { found = true } } }
+    if !found { return "error: ${name} is not an approved exit in a segment of this device\n" }
+    n.exit = if name == "off" { "" } else { name.clone() }
+    try { replace_file("${n.dir}/exit", std.bytes.of_str(n.exit).view_of())? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot save the exit") }
+    n.renew_links()
+    n.refresh()?
+    if n.retry_at != 0 { return NOT_CHANGED }
+    if n.exit == "" { "internet traffic uses the normal network\n" } else { "internet traffic goes through ${name}\n" }
+}
+
+pub fn Node.status(n: Node, now: u64) -> Status {
+    let mesh = Range.of(n.own.ip, 16)
+    let s = Status {
+        network: n.map.name.clone(), name: n.own.name.clone(), ip: n.shim.local(n.own.ip), range: n.shim.local_range(mesh), mesh_range: mesh,
+        version: n.version, server: false, exit: n.exit.clone(), peers: [], routes: [],
+    }
+    for r in n.remotes {
+        let up = r.t.ready(now) && (r.online || r.addr.is_some())
+        if r.device.ip == n.server_ip {
+            s.server = r.t.ready(now)
+            continue
+        }
+        let path = if !up { "offline" } else { match r.addr { .Some(a) => "direct ${a.text()}", .None => "relay" } }
+        s.peers.push(PeerStatus { name: r.device.name.clone(), ip: n.shim.local(r.device.ip), path, segments: n.map.segment_names(r.device.segments), ports: if n.map.shares(n.own.segments, r.device.segments) { "all" } else { n.map.ports_text(n.own.segments, r.device) } })
+    }
+    for r in n.map.routes {
+        let gateway = ""
+        let up = r.via == n.own.ip
+        let used_here = up
+        for d in n.map.devices {
+            if d.ip != r.via { continue }
+            gateway = d.name.clone()
+            if n.map.uses(n.own, d, r) { used_here = true }
+        }
+        if !used_here { continue }
+        for p in s.peers { if p.name == gateway && p.path != "offline" { up = true } }
+        let used = r.kind != ROUTE_EXIT || n.exit == gateway
+        s.routes.push(RouteStatus {
+            name: r.name.clone(), kind: if r.kind == ROUTE_EXIT { "exit" } else if r.kind == ROUTE_LAN { "lan" } else { "mesh" },
+            range: if r.kind == ROUTE_EXIT { "public addresses" } else { n.shim.local_range(r.range).text() }, gateway,
+            state: if r.via == n.own.ip && !n.consent.permits(r) { "not allowed" } else if !up { "unreachable" } else if used { "used" } else { "available" },
+        })
+    }
+    s
+}
+
+priv fn Node.on_member_part(mut n: Node, now: u64, b: [u8]) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if b.len <= 12 { return }
+    let key = u64_le(b, 0)
+    let at = n.members_in.len()
+    for i in 0..n.members_in.len() { if n.members_in[i].key == key { at = i } }
+    if at == n.members_in.len() {
+        if at >= MAX_WANTS {
+            let _ = try n.members_in.remove(0)
+            at -= 1
+        }
+        n.members_in.push(Assembly { key, parts: [] })
+    }
+    let record = n.members_in[at].add(b, 10) ?? return
+    let _ = try n.members_in.remove(at)
+    // Only a ticket in the admin's list makes a record valid. The server cannot forge one.
+    let e = Member.open(n.map, record.view_of(), n.wall, now)?
+    if !n.map.meets(e.device, n.own) || e.device.wg == n.own.wg { return }
+    let ip = e.device.ip
+    let wg = e.device.wg
+    let name = e.device.name.clone()
+    n.members.retain(|o| o.device.ip != ip && o.device.wg != wg && !same_name(o.device.name, name))
+    n.members.push(e)
+    n.regroup()?
+}
+
+/// Follows a new map or the passing of time. Fails when this device's own ticket has ended.
+priv fn Node.check_members(mut n: Node, now: u64) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let segments = n.own.segments
+    match n.ticket {
+        .Some(t) => {
+            let i = n.map.ticket(t, n.wall) ?? fail Error.Expired
+            segments = n.map.tickets[i].segments
+        }
+        .None => { for d in n.map.devices { if d.same(n.own) { segments = d.segments } } }
+    }
+    let moved = segments != n.own.segments
+    n.own.segments = segments
+    if prune(mut n.members, n.map, n.wall, now, .Some(0)) || moved { n.regroup()? }
+}
+
+pub fn Node.on_map_part(mut n: Node, b: [u8]) needs { Native, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if b.len <= 12 || u64_le(b, 0) <= n.version { return }
+    let whole = n.map_in.add(b, 1000) ?? return
+    // Only the admin's signatures make a map valid. The server cannot forge or roll back one.
+    let m = NetMap.open(n.admin.view_of(), whole.view_of())?
+    if m.version <= n.version || m.count > 0 && !m.compact || n.map.compact && !m.compact { return }
+    if m.compact {
+        if !n.map.devices[0].same(m.devices[0]) { fail Error.BadPacket }
+        if n.ticket.is_none() {
+            let own = find_self(m, n.key)?
+            if !own.same(n.own) { fail Error.BadPacket }
+            n.own.segments = own.segments
+        }
+        n.named = 0
+        // A gateway can keep its address while the other endpoint loses our proof.
+        // Retire both sides' session state together on a directory change.
+        while n.remotes.len() > 1 {
+            let r = n.remotes.pop() ?? break
+            r.t.wipe()
+        }
+        n.active.clear()
+        n.members.clear()
+        n.members_in.clear()
+        n.demand = Demand.new()
+        n.flows = Map.new<Flow, u64>()
+    }
+    n.version = m.version
+    n.map = m
+    // A full disk must not keep a revoked device in the network. After a restart the server sends the list again.
+    try { replace_file("${n.dir}/network.map", whole.view_of())? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot save version ${n.version} of the network") }
+    std.sys.Stdio.write_out("map version ${n.version}\n")?
+    n.regroup()?
+    // The next tick follows changes to tickets and segments.
+    n.next_hello = 0
+}
+
+/// Reads this machine's addresses and returns whether they changed.
+priv fn Node.scan_local(mut n: Node) -> bool needs { Native } {
+    let found: Vec<std.sys.SocketAddr> = []
+    let ips: Vec<u32> = []
+    for _ in 0..MAX_CANDIDATES - 1 { ips.push(0) }
+    let count = Native.system_addresses(mut ips.items.slice_mut(0, MAX_CANDIDATES - 1))
+    for i in 0..count.to_u64() { found.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ips[i]), n.port)) }
+    if found == n.local { return false }
+    n.local = found
+    true
+}
+
+priv fn Node.hello(mut n: Node, now: u64) needs { Native } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(HELLO)
+    b.push_u64_le(n.version)
+    b.push_byte(n.local.len().to_u8())
+    for a in n.local { put_addr(mut b, a) }
+    if n.map.compact {
+        for r in n.remotes {
+            if r.device.ip != n.server_ip && b.len() < 1024 { b.push_u32_le(r.device.ip) }
+        }
+    }
+    if n.find(n.server_ip) is .Some(i) {
+        if !n.remotes[i].t.ready(now) { return }
+        n.remotes[i].t.send_service(now, b.view_of())?
+        if n.map.compact {
+            for j in 0..n.remotes.len() {
+                if j == i || n.remotes[j].t.ready(now) { continue }
+                let ip = n.remotes[j].device.ip
+                for route in n.map.routes {
+                    if route.via != ip { continue }
+                    let lookup = std.bytes.Bytes.new()
+                    lookup.push_byte(LOOKUP)
+                    lookup.push_u32_le(ip)
+                    n.remotes[i].t.send_service(now, lookup.view_of())?
+                    break
+                }
+            }
+        }
+        // A server that restarted does not know this session, and cannot say so.
+        n.remotes[i].t.expect_answer(now)
+    }
+}
+
+/// Runs the timers of every tunnel, the probes and the reports to the server.
+priv fn Node.tick(mut n: Node, fd: std.os.Fd, now: u64) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    n.wall = std.sys.Clock.wall().ns.to_u64()
+    if now >= n.next_hello {
+        if n.map.compact {
+            let before = n.active.len()
+            n.active.retain(|p| now - p.last < ACTIVE_IDLE)
+            if before != n.active.len() { n.regroup()? }
+        }
+        n.next_hello = now + 1000 * MS
+        n.check_members(now)?
+        if n.retry_at == 1 { n.retry_at = now + 10000 * MS } else if n.retry_at > 0 && now >= n.retry_at { n.refresh()? }
+        if n.scan_local() {
+            for i in 0..n.remotes.len() { if n.remotes[i].device.ip != n.server_ip { n.set_path(i, now, .None) } }
+            n.next_probe = 0
+            // Links keep the source address of the old network.
+            n.renew_links()
+            // The new network may use a range that the mesh also uses.
+            n.refresh()?
+        }
+        n.hello(now)?
+    }
+    if n.map.compact && n.fresh(now) { n.drain(fd, now) }
+    let probing = now >= n.next_probe
+    if probing { n.next_probe = now + 1000 * MS }
+    let wall = n.wall
+    for i in 0..n.remotes.len() {
+        let is_server = n.remotes[i].device.ip == n.server_ip
+        if n.remotes[i].addr.is_some() && now - n.remotes[i].seen > DIRECT_TIMEOUT { n.set_path(i, now, .None) }
+        // A device that cannot be reached at all would only collect failed handshakes.
+        if is_server || n.remotes[i].online || n.remotes[i].addr.is_some() {
+            // A device whose keys do not work fails alone.
+            let _ = (try n.remotes[i].t.tick(now, wall)).is_ok() && (try n.remotes[i].t.ask(now, wall)).is_ok()
+        }
+        if !is_server && probing && n.remotes[i].t.ready(now) { n.probe(fd, i, now)? }
+        n.flush(fd, i)
+    }
+}
+
+/// When `tick` or `refresh_links` next has something to do.
+priv fn Node.due(n: Node) -> u64 {
+    let at = std.num.min<u64>(n.next_hello, std.num.min<u64>(n.next_probe, n.next_links))
+    for r in n.remotes {
+        if r.addr.is_some() { at = std.num.min<u64>(at, r.seen + DIRECT_TIMEOUT) }
+        if r.device.ip == n.server_ip || r.online || r.addr.is_some() { at = std.num.min<u64>(at, r.t.due(true)) }
+    }
+    at
+}
+
+/// Handles the datagrams of one batch and hands their packets to this machine.
+priv fn Node.deliver(mut n: Node, fd: std.os.Fd, tun: i32, now: u64, mut b: Batch, mut out: Vec<u32>) needs { Native, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    out.clear()
+    let here = std.sys.SocketAddr.unspecified(0)
+    for i in 0..b.count {
+        let start = b.start(i)
+        let end = b.end(i)
+        let from = b.from(i)
+        if end - start < 4 { continue }
+        let kind = u32_le(b.data.view_of(), start)
+        if kind == RELAY_UNKNOWN && from == n.server {
+            n.next_hello = 0
+            continue
+        }
+        let path: Option<std.sys.SocketAddr> = .Some(from)
+        if kind == RELAY {
+            if from != n.server || end - start < RELAY_HEADER { continue }
+            start += RELAY_HEADER
+            path = .None
+        }
+        let len = try { n.receive(fd, now, path, mut b.data.slice_mut(start, end))? } catch { _ => 0u64 }
+        if len == 0 { continue }
+        let p = b.data.slice_mut(start + 16, start + 16 + len)
+        if n.zone.is_answer(p) && !n.zone.localize(mut p, n.shim) { continue }
+        n.shim.to_local(mut p)
+        list(mut out, start + 16, len, here)
+    }
+    if out.len() > 0 { Native.tun_write(tun, b.data.view_of(), out.view_of()) }
+}
+
+/// Encrypts the packets of one batch where they lie and sends them.
+priv fn Node.forward(mut n: Node, fd: std.os.Fd, now: u64, mut b: Batch, mut out: Vec<u32>) needs { Native } {
+    out.clear()
+    for i in 0..b.count {
+        let start = b.start(i)
+        let len = b.end(i) - start
+        if len < 20 || b.data.view_of()[start] >> 4 != 4 { continue }
+        n.shim.to_mesh(mut b.data.slice_mut(start, start + len))
+        if !n.serves(u32_be(b.data.view_of(), start + 12)) { continue }
+        let target = u32_be(b.data.view_of(), start + 16)
+        if n.map.compact && n.defer_packet(now, b.data.view_of()[start..start + len]) { continue }
+        if !n.fresh(now) { continue }
+        if target == n.zone.server {
+            match n.zone.query(b.data.view_of()[start..start + len], n.shim, mut n.frame) {
+                .Answer => {
+                    let size = n.frame.len()
+                    n.shim.to_local(mut n.frame.slice_mut(0, size))
+                    Native.tun_write(n.tun, n.frame.view_of(), [0, size.to_u32(), 0, 0])
+                    continue
+                }
+                .Ask { server } => {
+                    dns_readdress(mut b.data.slice_mut(start, start + len), 16, server)
+                    target = server
+                }
+                .Drop => continue,
+            }
+        }
+        let to = n.next_hop(target) ?? continue
+        if n.map.compact {
+            let via = n.remotes[to].device.ip
+            if !n.remotes[to].t.ready(now) {
+                n.queue_via(now, via, b.data.view_of()[start..start + len])
+                continue
+            }
+            n.touch(via, now)
+        }
+        if !n.map.shares(n.own.segments, n.remotes[to].device.segments) { note_flow(mut n.flows, n.map, n.own.segments, b.data.view_of()[start..start + len], now) }
+        let size = try { n.remotes[to].t.send_in_place(now, mut b.data.slice_mut(start - 16, start + len + 32), len)? } catch { _ => 0u64 }
+        if size == 0 { continue }
+        let direct = if n.remotes[to].device.ip == n.server_ip { Option<std.sys.SocketAddr>.Some(n.server) } else { n.remotes[to].addr }
+        if direct is .Some(a) { list(mut out, start - 16, size, a) } else {
+            let header = b.data.slice_mut(start - 24, start - 16)
+            put_u32_le(mut header, 0, RELAY)
+            put_u32_le(mut header, 4, n.remotes[to].device.ip)
+            list(mut out, start - 24, size + RELAY_HEADER, n.server)
+        }
+    }
+    if out.len() > 0 { n.xmit_batch(fd.borrow().raw_fd(), b.data.view_of(), out.view_of()) }
+}
+
+/// Joins the network and moves packets between the TUN device and the other devices.
+priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    need_owner(dir)?
+    // The helper of a mesh that just ended keeps the device until it has put the settings back.
+    let userspace = tun_name.starts_with("fd:")
+    let android = tun_name.starts_with("fd:vpn:")
+    let tun = if userspace { Native.packet_fd(std.bytes.of_str(tun_name).view_of()) } else { Native.tun_open(std.bytes.of_str(tun_name).view_of()) }
+    if userspace && tun < 0 { refuse("expected a connected Unix datagram socket from an unprivileged process")? }
+    for _ in 0..500u64 {
+        if tun >= 0 { break }
+        pause()?
+        tun = Native.tun_open(std.bytes.of_str(tun_name).view_of())
+    }
+    if tun < 0 {
+        std.sys.Stdio.eprintln("cannot open the tunnel device (this needs root)")
+        fail Error.Reported
+    }
+    // Before the keys are read, so that the helper never has them in its memory.
+    let system = if android { -3 } else if userspace { -2 } else { Native.system_start(tun) }
+    if !userspace && system < 0 {
+        std.sys.Stdio.eprintln("cannot start the helper that changes network settings")
+        fail Error.Reported
+    }
+    // Before anything that can end this program, such as a ticket that has expired.
+    let exit = setting("${dir}/exit")?
+    if userspace && !android && exit != "" { refuse("clear the configured exit before using a userspace device")? }
+    if !userspace && exit != "" && Native.system_apply(system, b"exit\n") != 0 { std.sys.Stdio.eprintln("cannot block internet traffic until the exit works") }
+    let consent = if userspace { Consent { exit: false, ranges: [] } } else { Consent.parse(setting("${dir}/allow")?)? }
+    let key = load_key(dir)?
+    let admin = load("${dir}/admin.pub")?
+    let map = load("${dir}/network.map")?
+    let m = NetMap.open(admin.view_of(), map.view_of())?
+    if m.count > 0 && !m.compact {
+        let local = if std.sys.Fs.exists("${dir}/member")? { 0u32 } else { find_self(m, key)?.ip }
+        let tree = Directory.build(m)?
+        let small = tree.compact(m, map.view_of(), local)?
+        m = NetMap.open(admin.view_of(), small.view_of())?
+        map.clear()
+    }
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    let ticket: Option<[u8; 32]> = .None
+    let own = if std.sys.Fs.exists("${dir}/member")? {
+        let e = Member.open(m, load("${dir}/member")?.view_of(), wall, 0)?
+        if e.device.wg != public_key(key.wg)? { fail Error.UnknownPeer }
+        ticket = .Some(e.ticket)
+        e.device.clone()
+    } else { find_self(m, key)? }
+    let server_ip = m.devices[0].ip
+    let version = m.version
+    let remotes: Vec<Remote> = []
+    apply_map(mut remotes, roster(m, [], own), key, own, false)?
+
+    let pinned = setting("${dir}/alias")?
+    let shim = Shim { aliases: [] }
+    if pinned != "" { shim.aliases.push(Alias { real: Range.of(own.ip, 16), local: Range.of(parse_net(pinned)?, 16) }) }
+    let fd = open_socket(0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let socket = fd.borrow().raw_fd()
+    // On Linux only root may do this.
+    let _ = Native.bypass(socket, 0)
+    leave_root(dir)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poll, tun, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let port = std.sys.Net.local_port(fd)?
+    let control = Native.control_open(std.bytes.of_str("${dir}/control").view_of())
+    if control < 0 { std.sys.Stdio.eprintln("mesh status will not work: cannot open ${dir}/control") } else {
+        std.sys.Poll.register(mut poll, control, std.sys.Token { raw: 4 }, std.sys.Interest.of(.Readable))?
+    }
+    let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
+    let n = Node {
+        demand: Demand.new(), active: [], dir: dir.clone(), key, own, admin, version, remotes, server, server_ip, port, local: [], nonce: std.sys.Clock.now(),
+        next_probe: 0, next_hello: 0, map: m, members: [], ticket, wall, named: 0, next_want: 0,
+        map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048),
+        links: [], next_links: 0, shim, zone, consent, asked: "", exit, exit_ip: 0, tun, system, applied: "", inside: [], retry_at: 0, socket, control, flows: Map.new<Flow, u64>(),
+    }
+    n.refresh()?
+    if n.shim.aliases.len() > 0 && pinned == "" && n.shim.local(n.own.ip) != n.own.ip { pin_alias(dir, std.sys.Ipv4Addr.from_bits(n.shim.local(n.own.ip) & 0xffff0000).text())? }
+    std.sys.Stdio.write_out("${n.own.name} is ${std.sys.Ipv4Addr.from_bits(n.shim.local(n.own.ip)).text()}\n")?
+    let batch = Batch.new()
+    let out: Vec<u32> = []
+    let wait = 50 * MS
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        let now = std.sys.Clock.now()
+        batch.read_udp(fd.borrow().raw_fd())
+        n.deliver(fd, tun, now, mut batch, mut out)
+        for i in 0..n.links.len() {
+            batch.read_udp(n.links[i].fd)
+            n.deliver(fd, tun, now, mut batch, mut out)
+        }
+        batch.read_tun(tun)
+        n.forward(fd, now, mut batch, mut out)
+        for e in events { if e.token.raw == 4 { n.serve_control(now)? } }
+        n.tick(fd, now)?
+        if now >= n.next_links {
+            n.next_links = now + 1000 * MS
+            n.refresh_links(mut poll)?
+        }
+        wait = wait_time(now, n.due())
+    }
+}
+
+priv fn link_works() -> bool needs { Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = open_socket(0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let peer = open_socket(0)?
+    defer std.sys.Net.close_quiet(move peer)
+    let other = open_socket(0)?
+    defer std.sys.Net.close_quiet(move other)
+    let home = 0x7f000001u32
+    let port = std.sys.Net.local_port(fd)?
+    let me = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(home), port)
+    let link = Native.link_open(port.to_u32(), home, std.sys.Net.local_port(peer)?.to_u32())
+    if link < 0 { return std.os.target() is .Linux }
+    defer Native.link_close(link)
+    let ok = Native.udp_write(link, 1, b"out", [0, 3, 0, 0]) == 0
+    let at_peer = wait_text(peer)?
+    xmit(other, me, b"other")
+    xmit(peer, me, b"peer")
+    let at_main = wait_text(fd)?
+    let b = Batch.new()
+    for _ in 0..200u64 {
+        b.read_udp(link)
+        if b.count > 0 { break }
+        pause()?
+    }
+    let one = b.count == 1 && b.data.view_of()[b.start(0)..b.end(0)].eq(b"peer")
+    b.read_udp(link)
+    ok && at_peer == "out" && at_main == "other" && one && b.count == 0
+}
+
+/// Runs of equal sizes with a short last one, and single sizes: every case that a system call for many
+/// datagrams has to split correctly.
+priv fn test_size(i: u64) -> u64 { if i % 50 < 40 { if i % 10 == 9 { 700 } else { 1300 } } else { 1 + 29 * (i % 50) } }
+
+/// Sends three batches of 120 datagrams to two sockets, 20 in turn to each, and reads them back.
+priv fn batches_arrive() -> bool needs { Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let from = open_socket(0)?
+    defer std.sys.Net.close_quiet(move from)
+    let left = open_socket(0)?
+    defer std.sys.Net.close_quiet(move left)
+    let right = open_socket(0)?
+    defer std.sys.Net.close_quiet(move right)
+    let to = [left.borrow().raw_fd(), right.borrow().raw_fd()]
+    let ports = [std.sys.Net.local_port(left)?, std.sys.Net.local_port(right)?]
+    let home = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+    let source = std.sys.SocketAddr.v4(home, std.sys.Net.local_port(from)?)
+    let b = Batch.new()
+    let next = [0u64, 0u64]
+    for round in 0..3u64 {
+        let out: Vec<u32> = []
+        for i in 0..120u64 {
+            let k = round * 120 + i
+            let start = i * 2048
+            let d = b.data.slice_mut(start, start + test_size(k))
+            for j in 0..test_size(k) { d[j] = ((k * 7 + j) % 251).to_u8() }
+            list(mut out, start, test_size(k), std.sys.SocketAddr.v4(home, ports[(k / 20) % 2]))
+        }
+        if Native.udp_write(from.borrow().raw_fd(), 0, b.data.view_of(), out.view_of()) != 0 { return false }
+        for side in 0..2u64 {
+            let got = 0u64
+            for _ in 0..200u64 {
+                b.read_udp(to[side])
+                for i in 0..b.count {
+                    let k = next[side]
+                    while (k / 20) % 2 != side { k += 1 }
+                    next[side] = k + 1
+                    if b.end(i) - b.start(i) != test_size(k) || b.from(i) != source { return false }
+                    for j in 0..test_size(k) { if b.data.view_of()[b.start(i) + j] != ((k * 7 + j) % 251).to_u8() { return false } }
+                    got += 1
+                }
+                if got == 60 { break }
+                if b.count == 0 { pause()? }
+            }
+        }
+    }
+    next[0] == 340 && next[1] == 360
+}
+
+/// The main loops read one batch per wait and may then wait for a second. What is left must end that wait.
+priv fn leftovers_end_the_wait() -> bool needs { Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let from = open_socket(0)?
+    defer std.sys.Net.close_quiet(move from)
+    let to = open_socket(0)?
+    defer std.sys.Net.close_quiet(move to)
+    let me = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), std.sys.Net.local_port(to)?)
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, to.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..2 * BATCH + 1 { xmit(from, me, b"x") }
+    pause()?
+    let b = Batch.new()
+    let got = 0u64
+    let reads = 0u64
+    while got < 2 * BATCH + 1 {
+        if std.sys.Poll.wait(mut poll, mut events, .Some(1000 * MS))? == 0 { return false }
+        b.read_udp(to.borrow().raw_fd())
+        got += b.count
+        reads += 1
+    }
+    reads >= 3
+}
+
+priv fn pause() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(5 * MS))?
+}
+
+/// The next datagram on `fd`, or "" after a second. macOS delivers to itself with a short delay.
+priv fn wait_text(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..200u64 {
+        let n = try { let _ = std.sys.Net.recv_from(fd, mut b, 64)?; b.len() } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0 { break }
+        pause()?
+    }
+    (try std.bytes.to_str(b.view_of())).ok() ?? ""
+}
+
+test "a link shares the port and receives from its own peer only" {
+    provide { Native, std.sys.Net.Live, std.sys.Poll.Live } { assert link_works()? }
+}
+
+test "a batch of datagrams arrives complete, in order and with its sizes" {
+    provide { Native, std.sys.Net.Live, std.sys.Poll.Live } { assert batches_arrive()? }
+}
+
+test "datagrams left after a full batch end the next wait at once" {
+    provide { Native, std.sys.Net.Live, std.sys.Poll.Live } { assert leftovers_end_the_wait()? }
+}

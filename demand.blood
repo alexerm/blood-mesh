@@ -1,0 +1,122 @@
+namespace mesh
+
+/// Pending traffic is bounded globally and per destination, including when the server is offline.
+priv const DEMAND_GROUPS: u64 = 128
+priv const DEMAND_PACKETS: u64 = 8
+priv const DEMAND_SIZE: u64 = 2048
+priv const DEMAND_WAIT: u64 = 5000 * MS
+priv const DEMAND_RETRY: u64 = 500 * MS
+
+priv struct Pending {
+    key: std.bytes.Bytes,
+    packets: Vec<std.bytes.Bytes>,
+    born: u64,
+    next: u64,
+    rejected: bool,
+}
+
+pub struct Demand { groups: Vec<Pending> }
+pub fn Demand.new() -> Demand { Demand { groups: [] } }
+
+/// The key is the lookup payload after the kind: an IP, or zero and the local hostname.
+priv fn demand_key(ip: u32, name: [u8]) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    key.push_u32_le(ip)
+    key.push_bytes(name)
+    key
+}
+
+pub fn Demand.add(mut d: Demand, now: u64, key: [u8], p: [u8]) {
+    if p.len > DEMAND_SIZE { return }
+    let i = d.groups.len()
+    for j in 0..d.groups.len() { if d.groups[j].key.view_of().eq(key) { i = j; break } }
+    if i == d.groups.len() {
+        if i >= DEMAND_GROUPS { return }
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(key)
+        d.groups.push(Pending { key: copy, packets: [], born: now, next: 0, rejected: false })
+    }
+    if d.groups[i].packets.len() >= DEMAND_PACKETS { return }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(p)
+    d.groups[i].packets.push(copy)
+}
+
+pub fn Node.defer_packet(mut n: Node, now: u64, p: [u8]) -> bool needs { Native } {
+    if p.len < 20 { return false }
+    let target = u32_be(p, 16)
+    let key = demand_key(target, b"")
+    if target == n.zone.server {
+        let name = n.zone.missing_host(p) ?? return false
+        key = demand_key(0, name.view_of())
+    } else {
+        if !same_net(target, n.own.ip) || target == n.server_ip || target == n.own.ip { return false }
+        if n.find(target) is .Some(i) { if n.remotes[i].t.ready(now) { return false } }
+    }
+    n.demand.add(now, key.view_of(), p)
+    n.request_demand(now)
+    true
+}
+
+/// Keep the original inner destination when looking up a gateway.
+pub fn Node.queue_via(mut n: Node, now: u64, via: u32, p: [u8]) needs { Native } {
+    let key = demand_key(via, b"")
+    n.demand.add(now, key.view_of(), p)
+    n.request_demand(now)
+}
+
+/// At most one request per destination and retry interval, once the server tunnel is ready.
+priv fn Node.request_demand(mut n: Node, now: u64) needs { Native } {
+    let server = n.find(n.server_ip) ?? return
+    if !n.remotes[server].t.ready(now) { return }
+    for i in 0..n.demand.groups.len() {
+        let g = n.demand.groups[i]
+        if g.rejected || now < g.next || now - g.born >= DEMAND_WAIT { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(LOOKUP)
+        b.push_bytes(g.key.view_of())
+        if (try n.remotes[server].t.send_service(now, b.view_of())).is_ok() { n.demand.groups[i].next = now + DEMAND_RETRY }
+    }
+}
+
+pub fn Node.reject_lookup(mut n: Node, now: u64, b: [u8]) needs { Native } {
+    for i in 0..n.demand.groups.len() {
+        if n.demand.groups[i].key.view_of().eq(b) { n.demand.groups[i].rejected = true }
+    }
+}
+
+pub fn Node.drain(mut n: Node, fd: std.os.Fd, now: u64) needs { Native, std.sys.Net } {
+    n.request_demand(now)
+
+    let i = 0u64
+    while i < n.demand.groups.len() {
+        let g = n.demand.groups[i]
+        let ip = u32_le(g.key.view_of(), 0)
+        let expired = g.rejected || now - g.born >= DEMAND_WAIT
+        let ready = false
+        if ip == 0 {
+            let name = (try std.bytes.to_str(g.key.view_of()[4..g.key.len()])).ok() ?? ""
+            for h in n.zone.hosts { if same_name(h.name, name) { ready = true } }
+        } else if n.find(ip) is .Some(to) { ready = n.remotes[to].t.ready(now) }
+        if !ready && !expired { i += 1; continue }
+        let group = (try n.demand.groups.remove(i)).ok() ?? continue
+        for packet in group.packets {
+            let p = packet.view_of()
+            if ip == 0 {
+                if n.zone.query(p, n.shim, mut n.frame) is .Answer {
+                    let size = n.frame.len()
+                    n.shim.to_local(mut n.frame.slice_mut(0, size))
+                    Native.tun_write(n.tun, n.frame.view_of(), [0, size.to_u32(), 0, 0])
+                }
+            } else if ready {
+                let to = n.find(ip) ?? continue
+                if !n.map.shares(n.own.segments, n.remotes[to].device.segments) { note_flow(mut n.flows, n.map, n.own.segments, p, now) }
+                let out = std.bytes.Bytes.new()
+                if (try n.remotes[to].t.send(now, p, mut out)).is_ok() {
+                    n.remotes[to].t.out.push(out)
+                    n.touch(ip, now)
+                }
+            }
+        }
+    }
+}

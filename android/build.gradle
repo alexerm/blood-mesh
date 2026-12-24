@@ -1,0 +1,38 @@
+plugins { id 'com.android.application' version '9.4.1' }
+
+dependencies {
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'androidx.core:core:1.15.0'
+}
+
+android {
+    namespace 'eu.bloodmesh'
+    compileSdk 36
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+        }
+    }
+    defaultConfig {
+        applicationId 'eu.bloodmesh'
+        minSdk 28
+        targetSdk 36
+        versionCode 3
+        versionName '0.3'
+    }
+    sourceSets.main.jniLibs.srcDirs = ['build/native']
+    packaging.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += ['**/libmesh.so']
+    }
+}
+
+tasks.register('buildEngine', Exec) {
+    workingDir '..'
+    inputs.files(fileTree('..') { include '*.blood', '*.c', '*.h', 'release/build.sh', 'release/Dockerfile' })
+    outputs.file('build/native/arm64-v8a/libmesh.so')
+    commandLine 'bash', '-ec', 'mkdir -p .blood/android android/build/native/arm64-v8a; release/build.sh .blood/android arm64; cp .blood/android/mesh-linux-arm64 android/build/native/arm64-v8a/libmesh.so'
+}
+tasks.named('preBuild').configure { dependsOn 'buildEngine' }

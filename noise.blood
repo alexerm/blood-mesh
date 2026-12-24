@@ -1,0 +1,287 @@
+/// WireGuard handshake (Noise_IKpsk2) and transport packets.
+namespace mesh
+
+priv const CONSTRUCTION: [u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+priv const IDENTIFIER: [u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com"
+
+@derive(Copy)
+priv struct Kdf { a: [u8; 32], b: [u8; 32], c: [u8; 32] }
+
+/// HKDF with HMAC-BLAKE2s, returning three outputs.
+priv fn kdf(chain: [u8; 32], input: [u8]) -> Kdf needs { Native } fails { Error } {
+    let prk = hmac(chain[0..32], input)?
+    let one: [u8; 1] = [1u8; 1]
+    let a = hmac(prk[0..32], one[0..1])?
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(a[0..32])
+    buf.push_byte(2)
+    let b = hmac(prk[0..32], buf.view_of())?
+    buf.clear()
+    buf.push_bytes(b[0..32])
+    buf.push_byte(3)
+    let c = hmac(prk[0..32], buf.view_of())?
+    Kdf { a, b, c }
+}
+
+priv fn take32(b: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = b[at + i] }
+    out
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn u64_le(b: [u8], at: u64) -> u64 {
+    u32_le(b, at).to_u64() | (u32_le(b, at + 4).to_u64() << 32)
+}
+
+priv fn mac1(peer: [u8; 32], msg: [u8]) -> [u8; 16] needs { Native } fails { Error } {
+    let key = hash2(b"mac1----", peer[0..32])?
+    mac16(key[0..32], msg)?
+}
+
+/// Initiator state between the first and second handshake messages.
+pub struct Initiator {
+    priv chain: [u8; 32],
+    priv hash: [u8; 32],
+    priv ephemeral: [u8; 32],
+    priv private: [u8; 32],
+    priv psk: [u8; 32],
+    priv index: u32,
+    pub message: std.bytes.Bytes,
+}
+
+/// `unix_ns` becomes the TAI64N timestamp the responder uses to reject replays.
+pub fn Initiator.start(private: [u8; 32], peer: [u8; 32], psk: [u8; 32], index: u32, unix_ns: u64) -> Initiator needs { Native } fails { Error } {
+    let chain = hash2(CONSTRUCTION, b"")?
+    let hash = hash2(chain[0..32], IDENTIFIER)?
+    hash = hash2(hash[0..32], peer[0..32])?
+    let ephemeral = random_key()?
+    let e_pub = public_key(ephemeral)?
+    let m = std.bytes.Bytes.new()
+    m.push_u32_le(1)
+    m.push_u32_le(index)
+    m.push_bytes(e_pub[0..32])
+    chain = kdf(chain, e_pub[0..32])?.a
+    hash = hash2(hash[0..32], e_pub[0..32])?
+
+    let es = dh(ephemeral, peer)?
+    let k1 = kdf(chain, es[0..32])?
+    let s_pub = public_key(private)?
+    let sealed_static = aead_seal(k1.b, 0, hash[0..32], s_pub[0..32])?
+    m.push_bytes(sealed_static.view_of())
+    hash = hash2(hash[0..32], sealed_static.view_of())?
+
+    let ss = dh(private, peer)?
+    let k2 = kdf(k1.a, ss[0..32])?
+    let ts = std.bytes.Bytes.new()
+    ts.push_u64_be(0x400000000000000au64 + unix_ns / 1000000000)
+    ts.push_u32_be((unix_ns % 1000000000).to_u32())
+    let sealed_ts = aead_seal(k2.b, 0, hash[0..32], ts.view_of())?
+    m.push_bytes(sealed_ts.view_of())
+    hash = hash2(hash[0..32], sealed_ts.view_of())?
+
+    let mac = mac1(peer, m.view_of())?
+    m.push_bytes(mac[0..16])
+    for _ in 0..16u64 { m.push_byte(0) }
+    Initiator { chain: k2.a, hash, ephemeral, private, psk, index, message: m }
+}
+
+/// Keys and counters for one established session.
+pub struct Session {
+    priv send: [u8; 32],
+    priv recv: [u8; 32],
+    priv peer_index: u32,
+    priv index: u32,
+    priv counter: u64,
+    /// A responder may send only after the initiator's first valid packet proves it has the keys.
+    priv confirmed: bool,
+    priv replay: Replay,
+    /// The pre-shared key it was made with, and whether that key came from ML-KEM.
+    priv psk: [u8; 32],
+    priv quantum: bool,
+    /// The peer's public key, for sessions this side accepted.
+    priv remote: [u8; 32],
+    priv born: u64,
+    priv live: bool,
+}
+
+priv fn Session.make(send: [u8; 32], recv: [u8; 32], peer_index: u32, index: u32, confirmed: bool) -> Session {
+    Session { send, recv, peer_index, index, counter: 0, confirmed, replay: Replay.new(), psk: [0u8; 32], quantum: false, remote: [0u8; 32], born: 0, live: true }
+}
+
+/// An empty slot.
+pub fn Session.empty() -> Session {
+    let s = Session.make([0u8; 32], [0u8; 32], 0, 0, false)
+    s.live = false
+    s
+}
+
+pub fn Session.wipe(mut s: Session) needs { Native } {
+    wipe32(mut s.send)
+    wipe32(mut s.recv)
+    wipe32(mut s.psk)
+    s.live = false
+}
+
+pub fn Initiator.wipe(mut s: Initiator) needs { Native } {
+    wipe32(mut s.chain)
+    wipe32(mut s.ephemeral)
+    wipe32(mut s.private)
+    wipe32(mut s.psk)
+}
+
+pub fn Initiator.finish(s: Initiator, r: [u8]) -> Session needs { Native } fails { Error } {
+    if r.len != 92 || u32_le(r, 0) != 2 || u32_le(r, 8) != s.index { fail .BadPacket }
+    let mac = mac1(public_key(s.private)?, r[0..60])?
+    if !std.crypto.ct_eq(mac[0..16], r[60..76]) { fail .Auth }
+    let er = take32(r, 12)
+    let hash = hash2(s.hash[0..32], er[0..32])?
+    let chain = kdf(s.chain, er[0..32])?.a
+    let ee = dh(s.ephemeral, er)?
+    chain = kdf(chain, ee[0..32])?.a
+    let se = dh(s.private, er)?
+    chain = kdf(chain, se[0..32])?.a
+    let k = kdf(chain, s.psk[0..32])?
+    hash = hash2(hash[0..32], k.b[0..32])?
+    let _ = aead_open(k.c, 0, hash[0..32], r[44..60])?
+    let keys = kdf(k.a, b"")?
+    Session.make(keys.a, keys.b, u32_le(r, 4), s.index, true)
+}
+
+/// A peer that may connect to us.
+pub struct Peer { priv public: [u8; 32], priv psk: [u8; 32], priv last_timestamp: [u8; 12], priv quantum: bool }
+
+pub fn Peer.new(public: [u8; 32], psk: [u8; 32]) -> Peer {
+    Peer { public, psk, last_timestamp: [0u8; 12], quantum: false }
+}
+
+/// A new session and the handshake response that completes it.
+pub struct Accepted { pub peer: u64, pub session: Session, pub response: std.bytes.Bytes }
+
+/// Whether big-endian timestamp `a` is later than `b`.
+priv fn later(a: [u8], b: [u8; 12]) -> bool {
+    for i in 0..12u64 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+/// A handshake initiation whose sender key has been read but not yet proven.
+@derive(Copy)
+priv struct Opened { remote: [u8; 32], chain: [u8; 32], hash: [u8; 32], ephemeral: [u8; 32] }
+
+priv fn open_initiation(private: [u8; 32], m: [u8]) -> Opened needs { Native } fails { Error } {
+    if m.len != 148 || u32_le(m, 0) != 1 { fail .BadPacket }
+    let own = public_key(private)?
+    let mac = mac1(own, m[0..116])?
+    if !std.crypto.ct_eq(mac[0..16], m[116..132]) { fail .Auth }
+
+    let ei = take32(m, 8)
+    let chain = hash2(CONSTRUCTION, b"")?
+    let hash = hash2(chain[0..32], IDENTIFIER)?
+    hash = hash2(hash[0..32], own[0..32])?
+    hash = hash2(hash[0..32], ei[0..32])?
+    chain = kdf(chain, ei[0..32])?.a
+    let es = dh(private, ei)?
+    let k1 = kdf(chain, es[0..32])?
+    let static_bytes = aead_open(k1.b, 0, hash[0..32], m[40..88])?
+    let remote = take32(static_bytes.view_of(), 0)
+    hash = hash2(hash[0..32], m[40..88])?
+    Opened { remote, chain: k1.a, hash, ephemeral: ei }
+}
+
+/// Answers a handshake initiation from one of `peers`. It keeps no state for a refused one.
+pub fn respond(private: [u8; 32], mut peers: Vec<Peer>, m: [u8], index: u32) -> Accepted needs { Native } fails { Error } {
+    let o = open_initiation(private, m)?
+    let remote = o.remote
+    let ei = o.ephemeral
+    let hash = o.hash
+    let at = 0u64
+    while at < peers.len() && peers[at].public != remote { at += 1 }
+    if at == peers.len() { fail .UnknownPeer }
+    let ss = dh(private, remote)?
+    let k2 = kdf(o.chain, ss[0..32])?
+    let ts = aead_open(k2.b, 0, hash[0..32], m[88..116])?
+    hash = hash2(hash[0..32], m[88..116])?
+    if !later(ts.view_of(), peers[at].last_timestamp) { fail .Replayed }
+    let stamp: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { stamp[i] = ts.view_of()[i] }
+    peers[at].last_timestamp = stamp
+
+    let ephemeral = random_key()?
+    let er = public_key(ephemeral)?
+    let r = std.bytes.Bytes.with_capacity(92)
+    r.push_u32_le(2)
+    r.push_u32_le(index)
+    r.push_bytes(m[4..8])
+    r.push_bytes(er[0..32])
+    hash = hash2(hash[0..32], er[0..32])?
+    let chain = kdf(k2.a, er[0..32])?.a
+    let ee = dh(ephemeral, ei)?
+    chain = kdf(chain, ee[0..32])?.a
+    let se = dh(ephemeral, remote)?
+    chain = kdf(chain, se[0..32])?.a
+    let psk = peers[at].psk
+    let k = kdf(chain, psk[0..32])?
+    hash = hash2(hash[0..32], k.b[0..32])?
+    r.push_bytes(aead_seal(k.c, 0, hash[0..32], b"")?.view_of())
+    let out_mac = mac1(remote, r.view_of())?
+    r.push_bytes(out_mac[0..16])
+    r.resize(92, 0)
+    let keys = kdf(k.a, b"")?
+    let session = Session.make(keys.b, keys.a, u32_le(m, 4), index, false)
+    session.psk = psk
+    session.quantum = peers[at].quantum
+    session.remote = remote
+    Accepted { peer: at, session, response: r }
+}
+
+/// Encrypts `packet` into `out`.
+pub fn Session.seal(mut s: Session, packet: [u8], mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    out.clear()
+    out.resize(16, 0)
+    out.push_bytes(packet)
+    let end = 32 + (packet.len + 15) / 16 * 16
+    out.resize(end, 0)
+    let _ = s.seal_in_place(mut out.slice_mut(0, end), packet.len)?
+}
+
+/// Encrypts the packet of `len` bytes that starts at byte 16 of `m`, and returns the length of the
+/// datagram that now starts at byte 0. `m` must have 32 free bytes after the packet.
+pub fn Session.seal_in_place(mut s: Session, mut m: [u8], len: u64) -> u64 needs { Native } fails { Error } {
+    if !s.confirmed { fail .Unconfirmed }
+    if s.counter >= REJECT_AFTER { fail .Exhausted }
+    let end = 32 + (len + 15) / 16 * 16
+    if m.len < end { fail .BadPacket }
+    put_u32_le(mut m, 0, 4)
+    put_u32_le(mut m, 4, s.peer_index)
+    put_u32_le(mut m, 8, (s.counter & 0xffffffff).to_u32())
+    put_u32_le(mut m, 12, (s.counter >> 32).to_u32())
+    for i in 16 + len..end { m[i] = 0 }
+    if Native.seal_in_place(s.send[0..32], s.counter, mut m[16..end]) != 0 { fail .Crypto }
+    s.counter += 1
+    end
+}
+
+pub fn put_u32_le(mut b: [u8], at: u64, v: u32) {
+    b[at] = (v & 0xff).to_u8()
+    b[at + 1] = ((v >> 8) & 0xff).to_u8()
+    b[at + 2] = ((v >> 16) & 0xff).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+/// Decrypts one transport packet inside `m` and returns the plaintext length. The plaintext starts
+/// at byte 16. The replay window moves only for packets that authenticate.
+pub fn Session.open(mut s: Session, mut m: [u8]) -> u64 needs { Native } fails { Error } {
+    let n = m.len
+    if n < 32 || u32_le(m, 0) != 4 || u32_le(m, 4) != s.index { fail .BadPacket }
+    let counter = u64_le(m, 8)
+    if !s.replay.fresh(counter) { fail .Replayed }
+    if Native.open_in_place(s.recv[0..32], counter, mut m[16..n]) != 0 { fail .Auth }
+    s.replay.mark(counter)
+    s.confirmed = true
+    n - 32
+}

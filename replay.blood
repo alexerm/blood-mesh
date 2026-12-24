@@ -1,0 +1,55 @@
+/// Anti-replay window over packet counters (RFC 6479), with the same size as wireguard-go.
+namespace mesh
+
+priv const BLOCKS: u64 = 128
+priv const WINDOW: u64 = 8128
+/// Counters from here on are refused; the session must be replaced first.
+pub const REJECT_AFTER: u64 = 0xffffffffffffdfffu64
+
+pub struct Replay { priv last: u64, priv ring: [u64; 128] }
+
+pub fn Replay.new() -> Replay { Replay { last: 0, ring: [0u64; 128] } }
+
+/// Whether `n` is new and recent enough. Call `mark` only after the packet authenticates.
+pub fn Replay.fresh(r: Replay, n: u64) -> bool {
+    if n >= REJECT_AFTER { return false }
+    if n > r.last { return true }
+    if r.last - n > WINDOW { return false }
+    r.ring[(n >> 6) % BLOCKS] & (1u64 << (n % 64)) == 0
+}
+
+pub fn Replay.mark(mut r: Replay, n: u64) {
+    if n > r.last {
+        let current = r.last >> 6
+        let steps = std.num.min<u64>((n >> 6) - current, BLOCKS)
+        for i in 0..steps { r.ring[(current + 1 + i) % BLOCKS] = 0 }
+        r.last = n
+    }
+    let at = (n >> 6) % BLOCKS
+    r.ring[at] = r.ring[at] | (1u64 << (n % 64))
+}
+
+priv fn accept(mut r: Replay, n: u64) -> bool {
+    if !r.fresh(n) { return false }
+    r.mark(n)
+    true
+}
+
+test "replay window follows the wireguard-go vectors" {
+    let r = Replay.new()
+    let t = WINDOW + 1
+    let top = REJECT_AFTER
+    let yes: Vec<u64> = [0, 1, 9, 8, 7, t, t - 1, t - 2, 2, t + 16, t * 4, t * 4 - (t - 1), t * 4 - (t - 2), top - 1, top - 2, top - 3]
+    let no_after: Vec<Vec<u64>> = [[0], [1], [9], [8], [7], [t], [t - 1], [t - 2], [2], [3, t + 16], [10], [10, t * 3, t * 3 - 1], [t * 3 + 1, 0, top], [top, top - 1], [top + 1, top + 2, top - 2], [top - 3, 0]]
+    for i in 0..yes.len() {
+        assert accept(mut r, yes[i])
+        for n in no_after[i] { assert !accept(mut r, n) }
+    }
+}
+
+test "replay window accepts reversed order and refuses what fell out" {
+    let r = Replay.new()
+    for i in 0..WINDOW + 1 { assert accept(mut r, WINDOW + 1 - i) }
+    for i in 0..WINDOW + 1 { assert !accept(mut r, WINDOW + 1 - i) }
+    assert !accept(mut r, 0)
+}

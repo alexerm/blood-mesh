@@ -1,0 +1,45 @@
+namespace mesh
+
+test "approved addresses and ticket addresses stay disjoint above 50000 records" {
+    provide { Native } {
+        let net = test_net()?
+        net.m.count = 50000
+        net.m.next_ip = 0x0a4d0000 + 50001
+        assert !member_ip(net.m, 0x0a4d0000 + 50000)
+        for _ in 0..128u64 { assert member_ip(net.m, random_ip(net.m.devices[0].ip)?) }
+    }
+}
+
+test "a sparse client requires current coordination before passing application traffic" {
+    provide { Native } {
+        let net = test_net()?
+        let own = net.m.devices[1].clone()
+        let n = test_node("", net.m, own, -1)?
+        assert n.fresh(500)
+        n.map.compact = true
+        assert !n.fresh(500)
+        n.named = 500
+        assert n.fresh(501)
+        assert !n.fresh(500 + UNNAMED_LIMIT)
+    }
+}
+
+test "the coordinator releases idle approved sessions and keeps their directory entries" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        net.m.count = net.m.devices.len()
+        let c = catalog(net.m)?
+        let own = net.m.devices[0].clone()
+        let key = DeviceKey { wg: random_key()?, sign: random_key()? }
+        let rs: Vec<Remote> = []
+        apply_map(mut rs, roster(net.m, [], own), key, own, true)?
+        rs[0].seen = 100
+        rs[1].seen = 200
+        let now = ACTIVE_IDLE + 100
+        assert dormant(rs[0], now) && !dormant(rs[1], now)
+        let keep = server_devices(net.m, c, rs, [], own, now)
+        assert keep.len() == 1 && keep[0] == net.m.devices[2]
+        apply_map(mut rs, keep, key, own, true)?
+        assert rs.len() == 1 && c.tree.ips.contains(net.m.devices[1].ip)
+    }
+}

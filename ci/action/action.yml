@@ -1,0 +1,37 @@
+name: Join Blood Mesh
+description: Join a mesh for the duration of a Linux job using GitHub OIDC
+inputs:
+  broker-url:
+    description: HTTPS origin of the ticket broker
+    required: true
+  audience:
+    description: Audience for the GitHub OIDC token
+    required: true
+  mesh-path:
+    description: Path to a trusted local mesh executable
+    required: true
+  server:
+    description: Mesh coordination server as IP:port
+    required: true
+  device-name:
+    description: Unique mesh device name for this job
+    required: true
+  target-host:
+    description: Mesh address or name to verify over TCP
+    required: true
+  target-port:
+    description: TCP port to verify
+    required: true
+  interface:
+    description: Linux TUN interface name
+    required: false
+    default: mesh0
+  timeout-seconds:
+    description: Time to wait for TCP reachability
+    required: false
+    default: '30'
+runs:
+  using: node24
+  main: index.js
+  post: index.js
+  post-if: always()

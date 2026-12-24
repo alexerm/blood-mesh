@@ -1,0 +1,53 @@
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["qrcode[pil]==8.2"]
+# ///
+"""Create a private QR invitation from a coordinator address and ticket."""
+
+import argparse
+import base64
+import ipaddress
+import os
+from pathlib import Path
+
+import qrcode
+
+
+def invitation(address: str, ticket: bytes) -> str:
+    host, separator, port = address.partition(":")
+    try:
+        ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("address must be an IPv4 address and port") from exc
+    if not separator or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("port must be a number from 1 to 65535")
+    if len(ticket) != 148:
+        raise ValueError("ticket must contain exactly 148 bytes")
+    encoded = base64.urlsafe_b64encode(ticket).rstrip(b"=").decode("ascii")
+    return f"bloodmesh:v1:{host}:{port}:{encoded}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("address", help="coordinator IPv4:port")
+    parser.add_argument("ticket", type=Path, help="148-byte ticket file")
+    parser.add_argument("output", type=Path, help="new PNG file")
+    args = parser.parse_args()
+    try:
+        with args.ticket.open("rb") as source:
+            payload = invitation(args.address, source.read(149))
+        image = qrcode.make(payload)
+        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                image.save(output, format="PNG")
+        except BaseException:
+            args.output.unlink(missing_ok=True)
+            raise
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"invite: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

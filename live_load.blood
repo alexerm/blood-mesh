@@ -1,0 +1,98 @@
+/// In-process load of the production tunnel state machine, with a simulated clock.
+namespace mesh
+
+priv const LOAD_SEC: u64 = 1000000000
+
+priv struct LoadLink { client: Tunnel, server: Tunnel }
+
+/// Carry every handshake and control datagram, as in tunnel_tests.blood.
+priv fn load_settle(mut l: LoadLink, now: u64) needs { Native } fails { Error } {
+    for _ in 0..12u64 {
+        l.client.tick(now, now)?
+        l.server.tick(now, now)?
+        l.server.ask(now, now)?
+        let a = std.mem.replace(mut l.client.out, [])
+        let b = std.mem.replace(mut l.server.out, [])
+        if a.len() + b.len() == 0 { return }
+        for i in 0..a.len() {
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(a[i].view_of())
+            let _ = try l.server.receive(now, mut m.slice_mut(0, m.len()))
+        }
+        for i in 0..b.len() {
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(b[i].view_of())
+            let _ = try l.client.receive(now, mut m.slice_mut(0, m.len()))
+        }
+    }
+    fail Error.NotReady
+}
+
+priv fn load_message(mut sender: Tunnel, mut receiver: Tunnel, now: u64) needs { Native } fails { Error } {
+    let body = b"blood-mesh live-load"
+    sender.send_service(now, body)?
+    let out = std.mem.replace(mut sender.out, [])
+    if out.len() != 1 { fail Error.BadPacket }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(out[0].view_of())
+    let n = receiver.receive(now, mut m.slice_mut(0, m.len()))?
+    if n != 28 + body.len || udp_port(m.view_of()[16..16 + n]) != SERVICE_PORT { fail Error.BadPacket }
+    if m.view_of()[44..44 + body.len] != body { fail Error.BadPacket }
+}
+
+/// All pairs coexist in one process. One virtual millisecond separates joins; final verification
+/// advances to the rekey window while keeping every original session inside its reject deadline.
+priv fn live_load(count: u64) needs { Native, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if count == 0 || count > 50000 { fail Error.Usage }
+    let started = std.sys.Clock.now()
+    let server_key = random_key()?
+    let server_public = public_key(server_key)?
+    let server_sign = random_key()?
+    let server_id = device_id(Sig.MlDsa87.public(server_sign)?.view_of())?
+    let timers = Timers.scaled(120 * LOAD_SEC)
+    let links: Vec<LoadLink> = []
+    std.sys.Stdio.write_out("live-load: ${count} in-process hybrid tunnel pairs; simulated clock, 1 ms between joins\n")?
+    for i in 0..count {
+        let key = random_key()?
+        let sign = random_key()?
+        let id = device_id(Sig.MlDsa87.public(sign)?.view_of())?
+        let psk = random_key()?
+        let ip = 0x0a4d0002u32 + i.to_u32()
+        let client = Config { private: key, peer: server_public, psk, local_ip: ip, peer_ip: 0x0a4d0001, dial: true, quantum: true, sign_seed: sign, peer_id: server_id, timers }
+        let server = Config { private: server_key, peer: public_key(key)?, psk, local_ip: 0x0a4d0001, peer_ip: ip, dial: false, quantum: true, sign_seed: server_sign, peer_id: id, timers }
+        let l = LoadLink { client: Tunnel.new(client)?, server: Tunnel.new(server)? }
+        let now = LOAD_SEC + i * (LOAD_SEC / 1000)
+        load_settle(mut l, now)?
+        if !l.client.ready(now) || !l.server.ready(now) || l.client.quantum_sessions == 0 || l.server.quantum_sessions == 0 { fail Error.NotReady }
+        links.push(l)
+        let done = i + 1
+        if done % 1000 == 0 || done == count {
+            let elapsed = (std.sys.Clock.now() - started) / LOAD_SEC
+            let eta = elapsed * (count - done) / done
+            std.sys.Stdio.write_out("established ${done}/${count}; elapsed ${elapsed}s; estimated remaining ${eta}s\n")?
+        }
+    }
+    let now = LOAD_SEC + count * (LOAD_SEC / 1000) + 120 * LOAD_SEC
+    let verify_start = std.sys.Clock.now()
+    for i in 0..count {
+        // Check before ticking: an expired connection must never be counted as still live.
+        if !links[i].client.ready(now) || !links[i].server.ready(now) { fail Error.Expired }
+        let before = links[i].client.quantum_sessions
+        load_settle(mut links[i], now)?
+        if !links[i].client.ready(now) || !links[i].server.ready(now) || links[i].client.quantum_sessions <= before { fail Error.NotReady }
+        load_message(mut links[i].client, mut links[i].server, now)?
+        load_message(mut links[i].server, mut links[i].client, now)?
+        let done = i + 1
+        if done % 1000 == 0 || done == count {
+            let elapsed = (std.sys.Clock.now() - verify_start) / LOAD_SEC
+            let eta = elapsed * (count - done) / done
+            std.sys.Stdio.write_out("rekeyed and verified ${done}/${count}; elapsed ${elapsed}s; estimated remaining ${eta}s\n")?
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - started) / LOAD_SEC
+    std.sys.Stdio.write_out("${count} simultaneous simulated-clock tunnel pairs retained, rekeyed and verified in both directions; ${elapsed}s\n")?
+}
+
+test "live load retains and rekeys real tunnels" {
+    provide { Native, std.sys.Host } { live_load(2)? }
+}

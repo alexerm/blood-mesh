@@ -1,0 +1,47 @@
+namespace mesh
+
+test "Android routes public traffic only to an approved selected exit" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        net.m.routes.push(exit_route(net.m.devices[2].ip))
+        let own = net.m.devices[1].clone()
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        n.system = -3
+        n.exit = "db"
+        n.regroup()?
+        assert n.exit_ip == 0x0a4d0003 && n.next_hop(0x08080808).is_some()
+        assert n.remotes[n.find(n.exit_ip) ?? 0].t.exit
+        assert n.choose_exit("off")? == "error: restart the Android VPN to change the exit\n" && n.exit == "db"
+        n.map.routes.clear()
+        n.refresh()?
+        assert n.exit_ip == 0 && n.next_hop(0x08080808).is_none() && n.exit == "db"
+        n.system = -2
+        assert n.choose_exit("db")? == "error: exit selection requires a system interface\n"
+    }
+}
+
+test "Android exit works with a signed compact map and requires fresh coordination" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        net.m.routes.push(exit_route(net.m.devices[2].ip))
+        net.m.count = net.m.devices.len()
+        let ed = random_key()?
+        let dsa = random_key()?
+        let admin = Sig.Ed25519.public(ed)?
+        admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
+        let full = net.m.sign(ed, dsa)?
+        let opened = NetMap.open(admin.view_of(), full.view_of())?
+        let tree = Directory.build(opened)?
+        let own = opened.devices[1].clone()
+        let subset = tree.compact(opened, full.view_of(), own.ip)?
+        let compact = NetMap.open(admin.view_of(), subset.view_of())?
+        let n = test_node("/nonexistent", compact, own, -1)?
+        n.system = -3
+        n.exit = "db"
+        n.regroup()?
+        assert n.map.compact && n.exit_ip == 0x0a4d0003 && n.next_hop(0x08080808).is_some()
+        assert !n.fresh(500)
+        n.named = 500
+        assert n.fresh(501) && !n.fresh(500 + UNNAMED_LIMIT)
+    }
+}

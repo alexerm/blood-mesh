@@ -1,0 +1,215 @@
+/// Authenticated device directory. Leaves preserve map order and parents duplicate an odd last child.
+namespace mesh
+
+priv const DIRECTORY_MAGIC: [u8] = b"BMDIR5!!"
+priv const DIRECTORY_CONTEXT: [u8] = b"blood-mesh map v5"
+priv const LEAF_CONTEXT: [u8] = b"blood-mesh directory leaf v1"
+priv const NODE_CONTEXT: [u8] = b"blood-mesh directory node v1"
+
+pub struct Directory { priv levels: Vec<Vec<[u8; 32]>>, priv ips: Map<u32, u64> }
+
+priv fn device_bytes(d: Device) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_name(mut b, d.name)
+    b.push_u32_le(d.ip)
+    b.push_bytes(d.wg[0..32])
+    b.push_bytes(d.id[0..32])
+    b.push_u64_le(d.segments)
+    b
+}
+
+priv fn device_read(b: [u8], at: u64, end: u64) -> Device fails { Error } {
+    let name = get_name(b, at, DEVICE_LEN, end)?
+    let p = at + 1 + name.len()
+    Device { name, ip: u32_le(b, p), wg: take32(b, p + 4), id: take32(b, p + 36), segments: u64_le(b, p + 68) }
+}
+
+priv fn directory_leaf(d: Device) -> [u8; 32] needs { Native } fails { Error } {
+    hash2(LEAF_CONTEXT, device_bytes(d).view_of())?
+}
+
+priv fn directory_node(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { Native } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(a[0..32])
+    bytes.push_bytes(b[0..32])
+    hash2(NODE_CONTEXT, bytes.view_of())?
+}
+
+pub fn Directory.build(m: NetMap) -> Directory needs { Native } fails { Error } {
+    let levels: Vec<Vec<[u8; 32]>> = []
+    let ips: Map<u32, u64> = Map.new<u32, u64>()
+    let leaves: Vec<[u8; 32]> = []
+    if m.count == 0 && m.devices.len() <= 256 { return Directory { levels, ips } }
+    if m.compact { fail .BadPacket }
+    for i in 0..m.devices.len() {
+        let d = m.devices[i]
+        if !valid_name(d.name) || ips.contains(d.ip) { fail .BadPacket }
+        ips.insert(d.ip, i)
+        leaves.push(directory_leaf(d)?)
+    }
+    if leaves.len() > 0 {
+        levels.push(leaves)
+        while levels[levels.len() - 1].len() > 1 {
+            let prev = levels[levels.len() - 1]
+            let next: Vec<[u8; 32]> = []
+            let i = 0u64
+            while i < prev.len() {
+                let other = if i + 1 < prev.len() { prev[i + 1] } else { prev[i] }
+                next.push(directory_node(prev[i], other)?)
+                i += 2
+            }
+            levels.push(next)
+        }
+    }
+    Directory { levels, ips }
+}
+
+priv fn directory_root(t: Directory) -> [u8; 32] fails { Error } {
+    if t.levels.len() == 0 { fail .BadPacket }
+    t.levels[t.levels.len() - 1][0]
+}
+
+pub fn Directory.proof(tree: Directory, m: NetMap, i: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if i >= m.devices.len() || tree.levels.len() == 0 || tree.levels[0].len() != m.devices.len() { fail .BadPacket }
+    if directory_leaf(m.devices[i])? != tree.levels[0][i] { fail .BadPacket }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(i)
+    out.push_bytes(device_bytes(m.devices[i]).view_of())
+    let index = i
+    for level in 0..tree.levels.len() - 1 {
+        let nodes = tree.levels[level]
+        let sibling = index ^ 1
+        out.push_bytes(nodes[if sibling < nodes.len() { sibling } else { index }][0..32])
+        index = index / 2
+    }
+    out
+}
+
+pub fn NetMap.proven(m: NetMap, b: [u8]) -> Device needs { Native } fails { Error } {
+    if m.count == 0 || b.len < 9 + DEVICE_LEN { fail .BadPacket }
+    let index = u64_le(b, 0)
+    if index >= m.count { fail .BadPacket }
+    let d = device_read(b, 8, b.len)?
+    let at = 9 + d.name.len() + DEVICE_LEN
+    let value = directory_leaf(d)?
+    let width = m.count
+    while width > 1 {
+        if at + 32 > b.len { fail .BadPacket }
+        let sibling = take32(b, at)
+        if index & 1 == 1 { value = directory_node(sibling, value)? }
+        else {
+            if index + 1 == width && sibling != value { fail .BadPacket }
+            value = directory_node(value, sibling)?
+        }
+        index = index / 2
+        width = width / 2 + width % 2
+        at += 32
+    }
+    if at != b.len || value != m.root { fail .BadPacket }
+    d
+}
+
+priv fn directory_policy(m: NetMap) -> std.bytes.Bytes fails { Error } {
+    if m.devices.len() == 0 { fail .BadPacket }
+    let policy = NetMap { version: m.version, next_ip: m.next_ip, name: m.name.clone(), devices: [m.devices[0].clone()], tickets: m.tickets.clone(), segments: m.segments.clone(), routes: m.routes.clone(), isolated: m.isolated, rules: m.rules.clone(), root: [0u8; 32], count: 0, compact: false }
+    map_body(policy)
+}
+
+priv fn directory_sign(m: NetMap, ed: [u8; 32], dsa: [u8; 32]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let tree = Directory.build(m)?
+    let policy = directory_policy(m)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(DIRECTORY_MAGIC)
+    out.push_u32_le(policy.len().to_u32())
+    out.push_u64_le(m.devices.len())
+    out.push_bytes(directory_root(tree)?[0..32])
+    out.push_bytes(policy.view_of())
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(DIRECTORY_CONTEXT)
+    signed.push_bytes(out.view_of())
+    out.push_bytes(Sig.Ed25519.sign(ed, signed.view_of())?.view_of())
+    out.push_bytes(Sig.MlDsa87.sign(dsa, signed.view_of())?.view_of())
+    out.push_byte(0)
+    for d in m.devices { out.push_bytes(device_bytes(d).view_of()) }
+    out
+}
+
+priv fn directory_open(admin: [u8], b: [u8]) -> NetMap needs { Native } fails { Error } {
+    if admin.len != ADMIN_PUBLIC_LEN || b.len < 52 + MAP_HEADER + MAP_SIGNATURES + 1 { fail .BadPacket }
+    let policy_len = u32_le(b, 8).to_u64()
+    if policy_len > b.len - 52 - MAP_SIGNATURES - 1 { fail .BadPacket }
+    let end = 52 + policy_len
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(DIRECTORY_CONTEXT)
+    signed.push_bytes(b[0..end])
+    Sig.Ed25519.verify(admin[0..32], signed.view_of(), b[end..end + 64])?
+    Sig.MlDsa87.verify(admin[32..ADMIN_PUBLIC_LEN], signed.view_of(), b[end + 64..end + MAP_SIGNATURES])?
+    let m = map_decode(b[52..end])?
+    if m.devices.len() != 1 { fail .BadPacket }
+    m.count = u64_le(b, 12)
+    m.root = take32(b, 20)
+    if m.count == 0 { fail .BadPacket }
+    let at = end + MAP_SIGNATURES + 1
+    let mode = b[at - 1]
+    if mode == 0 {
+        let devices: Vec<Device> = []
+        for _ in 0..m.count {
+            let d = device_read(b, at, b.len)?
+            at += 1 + d.name.len() + DEVICE_LEN
+            devices.push(d)
+        }
+        if at != b.len || devices[0] != m.devices[0] { fail .BadPacket }
+        m.devices = devices
+        let tree = Directory.build(m)?
+        if directory_root(tree)? != m.root { fail .BadPacket }
+    } else if mode == 1 {
+        m.compact = true
+        while at < b.len {
+            if at + 4 > b.len { fail .BadPacket }
+            let len = u32_le(b, at).to_u64()
+            at += 4
+            if len > b.len - at { fail .BadPacket }
+            let d = m.proven(b[at..at + len])?
+            for previous in m.devices { if previous.ip == d.ip { fail .BadPacket } }
+            m.devices.push(d)
+            at += len
+        }
+        for route in m.routes {
+            let found = false
+            for d in m.devices { if d.ip == route.via { found = true } }
+            if !found { fail .BadPacket }
+        }
+    } else { fail .BadPacket }
+    m
+}
+
+pub fn Directory.compact(tree: Directory, m: NetMap, full: [u8], own_ip: u32) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if full.len < 52 + MAP_SIGNATURES + 1 || full[0..8] != DIRECTORY_MAGIC { fail .BadPacket }
+    let end = 52 + u32_le(full, 8).to_u64()
+    if end > full.len - MAP_SIGNATURES - 1 || full[end + MAP_SIGNATURES] != 0 { fail .BadPacket }
+    if u64_le(full, 12) != m.devices.len() || take32(full, 20) != directory_root(tree)? { fail .BadPacket }
+    if directory_policy(m)?.view_of() != full[52..end] { fail .BadPacket }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(full[0..end + MAP_SIGNATURES])
+    out.push_byte(1)
+    let included: Set<u32> = Set.new<u32>()
+    included.insert(m.devices[0].ip)
+    if own_ip != 0 {
+        if tree.ips.lookup(own_ip) is .Some(i) {
+            if included.insert(own_ip) {
+                let p = tree.proof(m, i)?
+                out.push_u32_le(p.len().to_u32())
+                out.push_bytes(p.view_of())
+            }
+        }
+    }
+    for route in m.routes {
+        if included.insert(route.via) {
+            let i = match tree.ips.lookup(route.via) { .Some(i) => i, .None => fail .BadPacket }
+            let p = tree.proof(m, i)?
+            out.push_u32_le(p.len().to_u32())
+            out.push_bytes(p.view_of())
+        }
+    }
+    out
+}

@@ -1,0 +1,635 @@
+/// One peer's tunnel: handshakes, key rotation and the post-quantum exchange. It does no I/O and
+/// reads no clock: callers pass the time and send the datagrams it leaves in `out`.
+///
+/// WireGuard itself is unchanged. The dialer sends a fresh WireGuard public key and a fresh
+/// ML-KEM-1024 public key through the encrypted tunnel, and the peer answers with an ML-KEM
+/// ciphertext. Both derive a new pre-shared key, and the dialer handshakes again as the new key.
+/// The new public key tells the peer which pre-shared key applies, so a restart cannot mix them up.
+/// Each side signs its half with its device's ML-DSA-87 key, so authentication needs both that key
+/// and the X25519 key of the handshake.
+namespace mesh
+
+/// UDP port, inside the tunnel, of the post-quantum exchange.
+pub const CONTROL_PORT: u16 = 51821
+/// UDP port, inside the tunnel, of messages between mesh programs.
+pub const SERVICE_PORT: u16 = 51822
+priv const OFFER_LEN: u64 = 1600
+priv const KEM_LEN: u64 = 1568
+priv const SIGN_KEY_LEN: u64 = 2592
+priv const SIGNATURE_LEN: u64 = 4627
+/// Both exchange messages are zero-padded to PARTS * PART_LEN bytes.
+priv const PARTS: u64 = 8
+priv const PART_LEN: u64 = 1103
+priv const CONTROL_HEADER: u64 = 36
+priv const REKEY_AFTER: u64 = 0x1000000000000000u64
+
+/// Durations in nanoseconds.
+@derive(Copy)
+pub struct Timers {
+    pub rekey: u64,
+    pub reject: u64,
+    pub retry: u64,
+    pub exchange_retry: u64,
+    pub keepalive: u64,
+    pub persistent: u64,
+    pub dead: u64,
+}
+
+/// WireGuard's timers, all scaled so that a rekey happens every `rekey` nanoseconds (120 s is standard).
+pub fn Timers.scaled(rekey: u64) -> Timers {
+    Timers {
+        rekey,
+        reject: rekey / 2 * 3,
+        retry: rekey / 24,
+        exchange_retry: rekey / 120,
+        keepalive: rekey / 12,
+        persistent: rekey / 24 * 5,
+        dead: rekey / 8,
+    }
+}
+
+/// Exactly one side of a tunnel has `dial` set; it starts handshakes and rotations. The other side
+/// can ask it to with `Tunnel.ask`.
+/// `quantum` refuses all traffic until a post-quantum key is in use.
+@derive(Copy)
+pub struct Config {
+    pub private: [u8; 32],
+    pub peer: [u8; 32],
+    pub psk: [u8; 32],
+    pub local_ip: u32,
+    pub peer_ip: u32,
+    pub dial: bool,
+    pub quantum: bool,
+    /// This device's ML-DSA-87 seed, and the hash of the peer's ML-DSA-87 public key.
+    pub sign_seed: [u8; 32],
+    pub peer_id: [u8; 32],
+    pub timers: Timers,
+}
+
+/// The key pair and pre-shared key the dialer handshakes with.
+@derive(Copy)
+priv struct Identity { private: [u8; 32], psk: [u8; 32], quantum: bool }
+
+/// The short name of an ML-DSA-87 public key.
+pub fn device_id(sign_public: [u8]) -> [u8; 32] needs { Native } fails { Error } {
+    hash2(b"blood-mesh device v1", sign_public)?
+}
+
+/// An exchange message arriving in parts.
+priv struct Parts { id: u32, seen: u32, data: std.bytes.Bytes }
+
+priv fn Parts.new() -> Parts { Parts { id: 0, seen: 0, data: std.bytes.Bytes.new() } }
+
+/// Adds a part and returns whether the message is complete. A new `id` starts over.
+priv fn Parts.add(mut p: Parts, id: u32, part: u64, chunk: [u8]) -> bool {
+    if p.id != id || p.data.len() == 0 {
+        p.id = id
+        p.seen = 0
+        p.data.clear()
+        p.data.resize(PARTS * PART_LEN, 0)
+    }
+    let into = p.data.slice_mut(part * PART_LEN, (part + 1) * PART_LEN)
+    for i in 0..PART_LEN { into[i] = chunk[i] }
+    p.seen = p.seen | (1u32 << part.to_u32())
+    p.seen == (1u32 << PARTS.to_u32()) - 1
+}
+
+/// The dialer's half of one post-quantum exchange.
+priv struct Exchange { id: u32, base: [u8; 32], private: [u8; 32], public: [u8; 32], kem: KemKey, request: std.bytes.Bytes, reply: Parts, sent: u64 }
+
+pub struct Tunnel {
+    priv config: Config,
+    priv own_public: [u8; 32],
+    priv sign_public: std.bytes.Bytes,
+    priv index: u32,
+    priv wall: u64,
+    priv identity: Identity,
+    priv dialing: bool,
+    priv handshake: Option<Initiator>,
+    priv handshake_sent: u64,
+    priv exchange: Option<Exchange>,
+    priv peers: Vec<Peer>,
+    priv request: Parts,
+    priv answered: u32,
+    priv answer: std.bytes.Bytes,
+    priv current: Session,
+    priv previous: Session,
+    priv next: Session,
+    priv last_sent: u64,
+    priv owe_reply: u64,
+    priv waiting: u64,
+    /// Ranges behind the peer. Their packets come through this tunnel with their own addresses.
+    pub behind: Vec<Range>,
+    /// Whether the peer is this device's exit, so packets from public addresses may come through it.
+    pub exit: bool,
+    /// Datagrams to send to the peer. The caller sends and clears them.
+    pub out: Vec<std.bytes.Bytes>,
+    /// Sessions that became current, and how many of those had a post-quantum key.
+    pub sessions: u64,
+    pub quantum_sessions: u64,
+}
+
+pub fn Tunnel.new(config: Config) -> Tunnel needs { Native } fails { Error } {
+    let start = random_key()?
+    Tunnel {
+        config,
+        own_public: public_key(config.private)?,
+        sign_public: Sig.MlDsa87.public(config.sign_seed)?,
+        index: u32_le(start[0..4], 0) & 0x7fffffff,
+        wall: 0,
+        identity: Identity { private: config.private, psk: config.psk, quantum: false },
+        dialing: config.dial,
+        handshake: .None,
+        handshake_sent: 0,
+        exchange: .None,
+        peers: [Peer.new(config.peer, config.psk)],
+        request: Parts.new(),
+        answered: 0,
+        answer: std.bytes.Bytes.new(),
+        current: Session.empty(),
+        previous: Session.empty(),
+        next: Session.empty(),
+        last_sent: 0,
+        owe_reply: 0,
+        waiting: 0,
+        behind: [],
+        exit: false,
+        out: [],
+        sessions: 0,
+        quantum_sessions: 0,
+    }
+}
+
+/// Whether user traffic may flow.
+pub fn Tunnel.ready(t: Tunnel, now: u64) -> bool {
+    t.current.live && now - t.current.born < t.config.timers.reject && (t.current.quantum || !t.config.quantum)
+}
+
+priv fn Tunnel.next_index(mut t: Tunnel) -> u32 {
+    t.index = (t.index + 1) & 0x7fffffff
+    t.index
+}
+
+/// Forgets every rotated key and connects again with the configured ones.
+priv fn Tunnel.redial(mut t: Tunnel) needs { Native } {
+    t.drop_handshake()
+    t.drop_exchange()
+    t.identity = Identity { private: t.config.private, psk: t.config.psk, quantum: false }
+    t.dialing = true
+    t.waiting = 0
+}
+
+priv fn Tunnel.drop_handshake(mut t: Tunnel) needs { Native } {
+    if std.mem.take(mut t.handshake) is .Some(h) { h.wipe() }
+}
+
+priv fn Tunnel.drop_exchange(mut t: Tunnel) needs { Native } {
+    if std.mem.take(mut t.exchange) is .Some(e) {
+        wipe32(mut e.private)
+        wipe32(mut e.base)
+        e.kem.wipe()
+    }
+}
+
+/// Runs every timer. `now` is monotonic and `wall` is Unix time, both in nanoseconds.
+pub fn Tunnel.tick(mut t: Tunnel, now: u64, wall: u64) needs { Native } fails { Error } {
+    let timers = t.config.timers
+    if t.current.live && now - t.current.born >= timers.reject { t.current.wipe() }
+    if t.previous.live && now - t.previous.born >= timers.reject { t.previous.wipe() }
+    if t.next.live && now - t.next.born >= timers.reject { t.next.wipe() }
+
+    if t.current.live {
+        let owed = t.owe_reply > 0 && now - t.owe_reply >= timers.keepalive
+        let idle = t.config.dial && now - t.last_sent >= timers.persistent
+        if owed || idle { t.push(now, b"")? }
+    }
+    if !t.config.dial { return }
+
+    let lost = t.waiting > 0 && now - t.waiting >= timers.dead
+    if lost || (!t.current.live && (!t.dialing || t.identity.quantum)) { t.redial() }
+    if t.dialing {
+        if t.handshake.is_none() || now - t.handshake_sent >= timers.retry {
+            t.drop_handshake()
+            t.wall = std.num.max<u64>(wall, t.wall + 1)
+            let index = t.next_index()
+            let h = Initiator.start(t.identity.private, t.config.peer, t.identity.psk, index, t.wall)?
+            let m = std.bytes.Bytes.new()
+            m.push_bytes(h.message.view_of())
+            t.out.push(m)
+            t.handshake = .Some(h)
+            t.handshake_sent = now
+        }
+        return
+    }
+    let due = now - t.current.born >= timers.rekey || t.current.counter >= REKEY_AFTER
+    if !t.config.quantum {
+        if due {
+            t.dialing = true
+            t.tick(now, wall)?
+        }
+        return
+    }
+    if due || !t.current.quantum { t.drive_exchange(now)? }
+}
+
+/// The time from which `tick` has something to do, or `ask` too when the caller uses it. Zero means now.
+/// Any datagram, in or out, can change it.
+pub fn Tunnel.due(t: Tunnel, asks: bool) -> u64 {
+    let timers = t.config.timers
+    let at = 0xffffffffffffffffu64
+    if t.current.live { at = std.num.min<u64>(at, t.current.born + timers.reject) }
+    if t.previous.live { at = std.num.min<u64>(at, t.previous.born + timers.reject) }
+    if t.next.live { at = std.num.min<u64>(at, t.next.born + timers.reject) }
+    if t.current.live && t.owe_reply > 0 { at = std.num.min<u64>(at, t.owe_reply + timers.keepalive) }
+    if !t.config.dial {
+        if !asks || t.current.live || t.next.live { return at }
+        return if t.handshake_sent == 0 { 0u64 } else { std.num.min<u64>(at, t.handshake_sent + timers.retry) }
+    }
+    if t.current.live { at = std.num.min<u64>(at, t.last_sent + timers.persistent) }
+    if t.waiting > 0 { at = std.num.min<u64>(at, t.waiting + timers.dead) }
+    if !t.current.live && (!t.dialing || t.identity.quantum) { return 0 }
+    if t.dialing {
+        return if t.handshake.is_none() { 0u64 } else { std.num.min<u64>(at, t.handshake_sent + timers.retry) }
+    }
+    let rotate = if t.config.quantum && !t.current.quantum { 0u64 } else { t.current.born + timers.rekey }
+    if t.exchange is .Some(e) {
+        if e.base == t.current.psk { rotate = std.num.max<u64>(rotate, e.sent + timers.exchange_retry) }
+    }
+    std.num.min<u64>(at, rotate)
+}
+
+/// Asks the dialer for a session when this side has none, for example after a restart. The request
+/// is a WireGuard handshake: it proves who asks and cannot be replayed. The dialer answers with a
+/// handshake of its own.
+pub fn Tunnel.ask(mut t: Tunnel, now: u64, wall: u64) needs { Native } fails { Error } {
+    if t.config.dial || t.current.live || t.next.live { return }
+    if t.handshake_sent > 0 && now - t.handshake_sent < t.config.timers.retry { return }
+    t.wall = std.num.max<u64>(wall, t.wall + 1)
+    let index = t.next_index()
+    let h = Initiator.start(t.config.private, t.config.peer, t.config.psk, index, t.wall)?
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(h.message.view_of())
+    h.wipe()
+    t.out.push(m)
+    t.handshake_sent = now
+}
+
+/// The other side has no session and asks for one.
+priv fn Tunnel.asked(mut t: Tunnel, now: u64, m: [u8]) needs { Native } fails { Error } {
+    let a = respond(t.config.private, mut t.peers, m, 0)?
+    a.session.wipe()
+    // The request may have crossed the handshake that already gave the other side its session.
+    if t.current.live && now - t.current.born < t.config.timers.retry { return }
+    // A handshake still under way went to a device that did not know this one yet, or crosses the
+    // request, which costs one more handshake.
+    t.redial()
+}
+
+/// Notes that the peer must answer what was just sent. Without any answer the dialer connects again.
+pub fn Tunnel.expect_answer(mut t: Tunnel, now: u64) {
+    if t.waiting == 0 { t.waiting = now }
+}
+
+/// Sends the exchange request, or sends it again when no reply came in time.
+priv fn Tunnel.drive_exchange(mut t: Tunnel, now: u64) needs { Native } fails { Error } {
+    let stale = match t.exchange {
+        .Some(e) => e.base != t.current.psk,
+        .None => true,
+    }
+    if stale {
+        t.drop_exchange()
+        let private = random_key()?
+        let public = public_key(private)?
+        let kem = KemKey.generate()?
+        let offer = std.bytes.Bytes.with_capacity(OFFER_LEN)
+        offer.push_bytes(public[0..32])
+        offer.push_bytes(kem.public.view_of())
+        let signed = transcript(b"blood-mesh request v1", t.own_public, t.config.peer, offer.view_of(), b"")
+        let request = t.signed_body(offer.view_of(), signed.view_of())?
+        t.exchange = .Some(Exchange { id: u32_le(public[0..4], 0), base: t.current.psk, private, public, kem, request, reply: Parts.new(), sent: 0 })
+    }
+    let e = std.mem.take(mut t.exchange) ?? return
+    if stale || now - e.sent >= t.config.timers.exchange_retry {
+        e.sent = now
+        t.push_control(now, 1, e.id, e.request.view_of())?
+    }
+    t.exchange = .Some(e)
+}
+
+/// Encrypts `packet` on the current session and queues it.
+priv fn Tunnel.push(mut t: Tunnel, now: u64, packet: [u8]) needs { Native } fails { Error } {
+    let m = std.bytes.Bytes.with_capacity(packet.len + 48)
+    t.current.seal(packet, mut m)?
+    t.out.push(m)
+    t.last_sent = now
+    t.owe_reply = 0
+}
+
+/// What a signature covers: its purpose, both devices, and the exchange so far.
+priv fn transcript(purpose: [u8], dialer: [u8; 32], other: [u8; 32], offer: [u8], ciphertext: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(purpose)
+    b.push_bytes(dialer[0..32])
+    b.push_bytes(other[0..32])
+    b.push_bytes(offer)
+    b.push_bytes(ciphertext)
+    b
+}
+
+/// `content`, this device's signing key and its signature over `signed`, padded to a full message.
+priv fn Tunnel.signed_body(t: Tunnel, content: [u8], signed: [u8]) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(PARTS * PART_LEN)
+    b.push_bytes(content)
+    b.push_bytes(t.sign_public.view_of())
+    b.push_bytes(Sig.MlDsa87.sign(t.config.sign_seed, signed)?.view_of())
+    b.resize(PARTS * PART_LEN, 0)
+    b
+}
+
+/// Checks that the key and signature after `at` belong to the expected device and cover `signed`.
+priv fn Tunnel.check_signed(t: Tunnel, body: [u8], at: u64, signed: [u8]) needs { Native } fails { Error } {
+    let key = body[at..at + SIGN_KEY_LEN]
+    if device_id(key)? != t.config.peer_id { fail .Auth }
+    Sig.MlDsa87.verify(key, signed, body[at + SIGN_KEY_LEN..at + SIGN_KEY_LEN + SIGNATURE_LEN])?
+}
+
+/// An IPv4 UDP packet to the peer, with the same port at both ends.
+priv fn Tunnel.udp(t: Tunnel, port: u16, body: [u8]) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(28 + body.len)
+    p.push_u16_be(0x4500)
+    p.push_u16_be((28 + body.len).to_u16())
+    p.push_u32_be(0)
+    p.push_u32_be(0x40110000)
+    p.push_u32_be(t.config.local_ip)
+    p.push_u32_be(t.config.peer_ip)
+    let sum = checksum(p.view_of())
+    put_u16(mut p, 10, sum)
+    p.push_u16_be(port)
+    p.push_u16_be(port)
+    p.push_u16_be((8 + body.len).to_u16())
+    p.push_u16_be(0)
+    p.push_bytes(body)
+    p
+}
+
+/// Queues a message for the mesh program at the other end.
+pub fn Tunnel.send_service(mut t: Tunnel, now: u64, body: [u8]) needs { Native } fails { Error } {
+    if !t.ready(now) { fail .NotReady }
+    let p = t.udp(SERVICE_PORT, body)
+    t.push(now, p.view_of())?
+}
+
+/// Sends an exchange message in parts.
+priv fn Tunnel.push_control(mut t: Tunnel, now: u64, kind: u8, id: u32, body: [u8]) needs { Native } fails { Error } {
+    for part in 0..PARTS {
+        let b = std.bytes.Bytes.with_capacity(8 + PART_LEN)
+        b.push_byte(kind)
+        b.push_byte(part.to_u8())
+        b.push_u16_be(0)
+        b.push_u32_le(id)
+        b.push_bytes(body[part * PART_LEN..(part + 1) * PART_LEN])
+        let p = t.udp(CONTROL_PORT, b.view_of())
+        t.push(now, p.view_of())?
+    }
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// The destination port of an unfragmented UDP packet with a plain header, or 0.
+priv fn udp_port(p: [u8]) -> u16 {
+    if p.len < 28 || p[0] != 0x45 || p[9] != 17 { return 0 }
+    (p[22].to_u16() << 8) | p[23].to_u16()
+}
+
+/// Whether `m`, a WireGuard datagram from the network, belongs to this tunnel.
+pub fn Tunnel.owns(t: Tunnel, m: [u8]) -> bool {
+    if m.len < 32 { return false }
+    if u32_le(m, 0) == 2 {
+        let index = u32_le(m, 8)
+        return match t.handshake { .Some(h) => h.index == index, .None => false }
+    }
+    let index = u32_le(m, 4)
+    (t.current.live && t.current.index == index) || (t.next.live && t.next.index == index) || (t.previous.live && t.previous.index == index)
+}
+
+/// Whether the peer may handshake as `public`.
+pub fn Tunnel.knows(t: Tunnel, public: [u8; 32]) -> bool {
+    for p in t.peers { if p.public == public { return true } }
+    false
+}
+
+/// Encrypts one IPv4 packet from this machine into `out`.
+pub fn Tunnel.send(mut t: Tunnel, now: u64, packet: [u8], mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    t.check_outgoing(now, packet)?
+    t.current.seal(packet, mut out)?
+    t.sent(now)
+}
+
+/// Like `send`, for a packet that lies in a larger buffer. See `Session.seal_in_place`.
+pub fn Tunnel.send_in_place(mut t: Tunnel, now: u64, mut m: [u8], len: u64) -> u64 needs { Native } fails { Error } {
+    t.check_outgoing(now, m[16..16 + len])?
+    let n = t.current.seal_in_place(mut m, len)?
+    t.sent(now)
+    n
+}
+
+priv fn Tunnel.check_outgoing(t: Tunnel, now: u64, packet: [u8]) fails { Error } {
+    if !t.ready(now) { fail .NotReady }
+    let port = udp_port(packet)
+    // Only mesh programs may use these ports, so a user program cannot pose as one.
+    if packet.len < 20 || packet[0] >> 4 != 4 || port == CONTROL_PORT || port == SERVICE_PORT { fail .BadPacket }
+}
+
+priv fn Tunnel.sent(mut t: Tunnel, now: u64) {
+    t.last_sent = now
+    t.owe_reply = 0
+    t.expect_answer(now)
+}
+
+/// Handles one datagram. Returns the length of the IPv4 packet now at byte 16 of `m`, or 0 when
+/// there is nothing to deliver. A datagram that returns without failing came from the peer.
+pub fn Tunnel.receive(mut t: Tunnel, now: u64, mut m: [u8]) -> u64 needs { Native } fails { Error } {
+    if m.len < 32 { fail .BadPacket }
+    match u32_le(m, 0) {
+        1 => { t.accept(now, m)?; 0 }
+        2 => { t.complete(now, m)?; 0 }
+        4 => t.receive_data(now, mut m)?,
+        _ => fail .BadPacket,
+    }
+}
+
+priv fn Tunnel.accept(mut t: Tunnel, now: u64, m: [u8]) needs { Native } fails { Error } {
+    if t.config.dial {
+        t.asked(now, m)?
+        return
+    }
+    let index = t.next_index()
+    let a = respond(t.config.private, mut t.peers, m, index)?
+    let s = a.session
+    s.born = now
+    t.next.wipe()
+    t.next = s
+    t.out.push(a.response)
+}
+
+priv fn Tunnel.complete(mut t: Tunnel, now: u64, m: [u8]) needs { Native } fails { Error } {
+    let s = match t.handshake {
+        .Some(h) => h.finish(m)?,
+        .None => fail .BadPacket,
+    }
+    t.drop_handshake()
+    s.born = now
+    s.psk = t.identity.psk
+    s.quantum = t.identity.quantum
+    t.promote(s)
+    t.dialing = false
+    t.waiting = 0
+    // The first packet lets the peer switch to this session.
+    t.push(now, b"")?
+}
+
+priv fn Tunnel.promote(mut t: Tunnel, move s: Session) needs { Native } {
+    t.sessions += 1
+    if s.quantum { t.quantum_sessions += 1 }
+    t.previous.wipe()
+    t.previous = std.mem.replace(mut t.current, s)
+}
+
+priv fn Tunnel.receive_data(mut t: Tunnel, now: u64, mut m: [u8]) -> u64 needs { Native } fails { Error } {
+    let index = u32_le(m, 4)
+    let reject = t.config.timers.reject
+    let on_current = false
+    let quantum = false
+    let n = 0u64
+    if t.current.live && t.current.index == index {
+        if now - t.current.born >= reject { fail .Expired }
+        n = t.current.open(mut m)?
+        on_current = true
+        quantum = t.current.quantum
+    } else if t.next.live && t.next.index == index {
+        if now - t.next.born >= reject { fail .Expired }
+        n = t.next.open(mut m)?
+        on_current = true
+        quantum = t.next.quantum
+        let s = std.mem.replace(mut t.next, Session.empty())
+        t.keep_peer(s.remote)
+        t.promote(s)
+    } else if t.previous.live && t.previous.index == index {
+        if now - t.previous.born >= reject { fail .Expired }
+        n = t.previous.open(mut m)?
+        quantum = t.previous.quantum
+    } else { fail .BadPacket }
+    t.waiting = 0
+    if n == 0 { return 0 }
+
+    let p = m[16..16 + n]
+    if n < 20 || p[0] >> 4 != 4 { fail .BadPacket }
+    let own = t.is_own(p)
+    if !own && !t.carries(u32_be(p, 12)) { fail .BadPacket }
+    if own && udp_port(p) == CONTROL_PORT {
+        if on_current && t.config.quantum { t.control(now, p)? }
+        return 0
+    }
+    if t.config.quantum && !quantum { fail .NotReady }
+    if t.owe_reply == 0 { t.owe_reply = now }
+    let total = (p[2].to_u64() << 8) | p[3].to_u64()
+    if total < 20 || total > n { fail .BadPacket }
+    total
+}
+
+/// Whether a packet from the peer is between the two devices themselves. Only then can it be a
+/// message of the mesh programs.
+pub fn Tunnel.is_own(t: Tunnel, p: [u8]) -> bool { u32_be(p, 12) == t.config.peer_ip && u32_be(p, 16) == t.config.local_ip }
+
+/// Whether the peer may send packets from `source`.
+priv fn Tunnel.carries(t: Tunnel, source: u32) -> bool {
+    if source == t.config.peer_ip { return true }
+    for r in t.behind { if r.has(source) { return true } }
+    t.exit && is_public(source)
+}
+
+/// Drops rotated peer keys other than `public`. The configured key at position 0 always stays.
+priv fn Tunnel.keep_peer(mut t: Tunnel, public: [u8; 32]) needs { Native } {
+    let at = t.peers.len()
+    while at > 1 {
+        at -= 1
+        if t.peers[at].public != public {
+            wipe32(mut t.peers[at].psk)
+            let _ = try t.peers.remove(at)
+        }
+    }
+}
+
+/// The next pre-shared key. It depends on the previous one, so earlier secrets keep counting.
+priv fn next_psk(base: [u8; 32], secret: [u8; 32], public: [u8; 32]) -> [u8; 32] needs { Native } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"blood-mesh psk v1")
+    b.push_bytes(secret[0..32])
+    b.push_bytes(public[0..32])
+    let k = kdf(base, b.view_of())?.a
+    b.zeroize()
+    k
+}
+
+priv fn Tunnel.control(mut t: Tunnel, now: u64, p: [u8]) needs { Native } fails { Error } {
+    let kind: u8 = if t.config.dial { 2 } else { 1 }
+    if p.len < CONTROL_HEADER + PART_LEN || p[28] != kind || p[29].to_u64() >= PARTS { fail .BadPacket }
+    let part = p[29].to_u64()
+    let id = u32_le(p, 32)
+    let chunk = p[CONTROL_HEADER..CONTROL_HEADER + PART_LEN]
+    if t.config.dial { t.on_reply(id, part, chunk)? } else { t.on_request(now, id, part, chunk)? }
+}
+
+priv fn Tunnel.on_request(mut t: Tunnel, now: u64, id: u32, part: u64, chunk: [u8]) needs { Native } fails { Error } {
+    if t.answer.len() == 0 || t.answered != id {
+        if !t.request.add(id, part, chunk) { return }
+        let request = std.mem.replace(mut t.request, Parts.new())
+        let offer = request.data.view_of()[0..OFFER_LEN]
+        let signed = transcript(b"blood-mesh request v1", t.config.peer, t.own_public, offer, b"")
+        t.check_signed(request.data.view_of(), OFFER_LEN, signed.view_of())?
+        let public = take32(offer, 0)
+        let sent = kem_encap(offer[32..OFFER_LEN])?
+        let reply = transcript(b"blood-mesh reply v1", t.config.peer, t.own_public, offer, sent.ciphertext.view_of())
+        t.answer = t.signed_body(sent.ciphertext.view_of(), reply.view_of())?
+        t.answered = id
+        let keep = t.current.remote
+        t.keep_peer(keep)
+        let peer = Peer.new(public, next_psk(t.current.psk, sent.secret, public)?)
+        peer.quantum = true
+        t.peers.push(peer)
+        wipe32(mut sent.secret)
+    } else if part != 0 { return }
+    let body = std.mem.take(mut t.answer)
+    defer t.answer = body
+    t.push_control(now, 2, id, body.view_of())?
+}
+
+priv fn Tunnel.on_reply(mut t: Tunnel, id: u32, part: u64, chunk: [u8]) needs { Native } fails { Error } {
+    let e = std.mem.take(mut t.exchange) ?? return
+    if e.id != id || e.base != t.current.psk || !e.reply.add(id, part, chunk) {
+        t.exchange = .Some(e)
+        return
+    }
+    // From here a failure drops this exchange, and the next tick starts a new one.
+    defer e.kem.wipe()
+    let ciphertext = e.reply.data.view_of()[0..KEM_LEN]
+    let signed = transcript(b"blood-mesh reply v1", t.own_public, t.config.peer, e.request.view_of()[0..OFFER_LEN], ciphertext)
+    t.check_signed(e.reply.data.view_of(), KEM_LEN, signed.view_of())?
+    let secret = e.kem.decap(ciphertext)?
+    t.identity = Identity { private: e.private, psk: next_psk(e.base, secret, e.public)?, quantum: true }
+    wipe32(mut secret)
+    t.dialing = true
+}
+
+pub fn Tunnel.wipe(mut t: Tunnel) needs { Native } {
+    t.drop_handshake()
+    t.drop_exchange()
+    t.current.wipe()
+    t.previous.wipe()
+    t.next.wipe()
+    wipe32(mut t.identity.psk)
+    wipe32(mut t.identity.private)
+    t.keep_peer([0u8; 32])
+}

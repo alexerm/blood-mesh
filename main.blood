@@ -1,0 +1,345 @@
+namespace mesh
+
+priv fn checksum(b: [u8]) -> u16 {
+    let sum: u32 = 0
+    for i in 0..b.len / 2 { sum += (b[2 * i].to_u32() << 8) | b[2 * i + 1].to_u32() }
+    if b.len % 2 == 1 { sum += b[b.len - 1].to_u32() << 8 }
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    (0xffff - sum).to_u16()
+}
+
+priv fn put_u16(mut b: std.bytes.Bytes, at: u64, v: u16) {
+    let s = b.slice_mut(at, at + 2)
+    s[0] = (v >> 8).to_u8()
+    s[1] = (v & 0xff).to_u8()
+}
+
+/// An ICMP echo request from 10.77.0.2 to 10.77.0.1.
+priv fn echo_request(seq: u16) -> std.bytes.Bytes {
+    let ip = std.bytes.Bytes.new()
+    ip.push_bytes(b"\x45\x00\x00\x2c\x00\x01\x00\x00\x40\x01\x00\x00\x0a\x4d\x00\x02\x0a\x4d\x00\x01")
+    let h = checksum(ip.view_of())
+    put_u16(mut ip, 10, h)
+    ip.push_bytes(b"\x08\x00\x00\x00\x00\x07\x00\x00blood-mesh ping!")
+    put_u16(mut ip, 26, seq)
+    let c = checksum(ip.view_of()[20..44])
+    put_u16(mut ip, 22, c)
+    ip
+}
+
+priv fn parse_key(s: str) -> [u8; 32] fails { Error } {
+    let v = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => fail .Usage }
+    if v.len() != 32 { fail .Usage }
+    take32(v.view_of(), 0)
+}
+
+/// Turns the IPv4 echo request in `ip` into its reply. Returns the packet length, or 0 for other packets.
+priv fn echo_reply(mut ip: [u8]) -> u64 {
+    if ip.len < 28 || ip[0] != 0x45 || ip[9] != 1 || ip[20] != 8 { return 0 }
+    let total = (ip[2].to_u64() << 8) | ip[3].to_u64()
+    if total < 28 || total > ip.len { return 0 }
+    for i in 12..16u64 {
+        let b = ip[i]
+        ip[i] = ip[i + 4]
+        ip[i + 4] = b
+    }
+    ip[20] = 0
+    ip[22] = 0
+    ip[23] = 0
+    let sum = checksum(ip[20..total])
+    ip[22] = (sum >> 8).to_u8()
+    ip[23] = (sum & 0xff).to_u8()
+    total
+}
+
+/// Runs a tunnel over UDP. With `pings` it sends that many, one per millisecond once the tunnel
+/// is ready, prints a summary and returns. Otherwise it answers pings until it is stopped.
+priv fn run(config: Config, port: u16, pings: u64) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    if !config.dial { std.sys.Stdio.write_out("${std.sys.Net.local_port(fd)?}\n")? }
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let t = Tunnel.new(config)?
+    // The peer's address follows its last authentic packet, so it can change networks.
+    let addr = std.sys.SocketAddr.localhost(port)
+    let known = config.dial
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let tx = std.bytes.Bytes.with_capacity(2048)
+    let start = std.sys.Clock.now()
+    let next_ping = 0u64
+    let sent = 0u64
+    let answered = 0u64
+    let last = start
+    while true {
+        let now = std.sys.Clock.now()
+        t.tick(now, std.sys.Clock.wall().ns.to_u64())?
+        if sent < pings && now >= next_ping && t.ready(now) {
+            t.send(now, echo_request((sent % 65536).to_u16()).view_of(), mut tx)?
+            let _ = std.sys.Net.send_to(fd, addr, tx.view_of())?
+            sent += 1
+            next_ping = now + 1000000
+            last = now
+        }
+        if pings > 0 && (answered == pings || (sent == pings && now - last > 300000000) || now - start > 5000000000 + pings * 3000000) {
+            std.sys.Stdio.write_out("sent ${sent} answered ${answered} sessions ${t.sessions} quantum ${t.quantum_sessions}\n")?
+            if answered == 0 { fail .NotReady }
+            return
+        }
+        if known { for m in t.out { let _ = std.sys.Net.send_to(fd, addr, m.view_of())? } }
+        t.out.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(500000))? == 0 { continue }
+        rx.clear()
+        let from = std.sys.Net.recv_from(fd, mut rx, 2048)?
+        let n = try { t.receive(now, mut rx.slice_mut(0, rx.len()))? } catch { e => {
+            std.sys.Stdio.eprintln("refused: ${e}")
+            continue
+        } }
+        addr = from.addr
+        known = true
+        if n >= 28 && rx.view_of()[25] == 1 && rx.view_of()[36] == 0 { answered += 1 }
+        let reply = if n > 0 { echo_reply(mut rx.slice_mut(16, 16 + n)) } else { 0u64 }
+        if reply > 0 {
+            t.send(now, rx.view_of()[16..16 + reply], mut tx)?
+            let _ = std.sys.Net.send_to(fd, addr, tx.view_of())?
+        }
+    }
+}
+
+priv fn parse_mode(s: str) -> bool fails { Error } {
+    if s == "quantum" { return true }
+    if s == "plain" { return false }
+    fail .Usage
+}
+
+priv struct Pair { a: Session, b: Session }
+
+/// Two sessions connected by a handshake in this process.
+priv fn pair() -> Pair needs { Native } fails { Error } {
+    let ka = random_key()?
+    let kb = random_key()?
+    let psk = random_key()?
+    let peers: Vec<Peer> = [Peer.new(public_key(ka)?, psk)]
+    let hs = Initiator.start(ka, public_key(kb)?, psk, 7, 1)?
+    let accepted = respond(kb, mut peers, hs.message.view_of(), 9)?
+    let a = hs.finish(accepted.response.view_of())?
+    Pair { a, b: accepted.session }
+}
+
+/// Times encryption, and encryption plus decryption, of 1420-byte packets on one core.
+priv fn bench() needs { Native, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let p = pair()?
+    let packet = std.bytes.Bytes.new()
+    packet.resize(1420, 65)
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let count: u64 = 200000
+    for _ in 0..5u64 {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..count { p.a.seal(packet.view_of(), mut buf)? }
+        let t1 = std.sys.Clock.now()
+        for _ in 0..count {
+            p.a.seal(packet.view_of(), mut buf)?
+            let _ = p.b.open(mut buf.slice_mut(0, buf.len()))?
+        }
+        let t2 = std.sys.Clock.now()
+        let seal = (t1 - t0) / count
+        let both = (t2 - t1) / count
+        std.sys.Stdio.write_out("seal ${seal} ns, open ${both - seal} ns\n")?
+    }
+}
+
+priv const USAGE: str = "usage:
+  mesh sparse DIR              enable the signed on-demand directory
+  mesh export DIR NAME         write a compact map to DIR/NAME.map
+  mesh keygen DIR              create this device's keys and print its card
+  mesh init DIR NAME SERVER_CARD [NET]
+                               create a network and its admin key. NET is a private /16 such as
+                               10.77.0.0 (default: a random one). Devices are called DEVICE.NAME.mesh
+  mesh add DIR NAME CARD [SEGMENTS]
+                               approve a device. Devices connect only when they share a segment.
+                               SEGMENTS is a list such as web,db, or all (default main)
+  mesh ticket DIR NAME LIFETIME IDLE SEGMENTS
+                               let devices join by themselves for LIFETIME (30s, 10m, 24h, 7d). Each is
+                               removed after it was offline for IDLE (0 for never, or 30s and up) and
+                               when the ticket ends
+  mesh segments DIR NAME SEGMENTS
+                               move a device, or a ticket and its devices, to other segments
+  mesh isolate DIR SEGMENT on|off
+                               keep the devices of SEGMENT apart, so that only rules let them connect
+  mesh rule DIR SEGMENT TARGET PORTS|none
+                               let devices in SEGMENT open PORTS, such as tcp/5432,udp/8000-8100, on
+                               TARGET: a device, or an address or range behind a gateway
+  mesh route DIR DEVICE mesh NAME RANGE
+                               DEVICE, which is also in the mesh NAME, connects both. The admin of
+                               NAME must approve this mesh's range in the same way
+  mesh route DIR DEVICE lan NAME RANGE
+                               DEVICE gives access to a private network, such as 192.168.1.0/24
+  mesh route DIR DEVICE exit   DEVICE can carry the internet traffic of others
+  mesh unroute DIR DEVICE [NAME]
+                               remove a route of DEVICE, or all of them
+  mesh list DIR                show the approved devices, routes and tickets
+  mesh revoke DIR NAME         remove a device, or a ticket and its devices
+  mesh join DIR SERVER:PORT TICKET_FILE NAME
+                               join with a ticket, then use mesh up
+  mesh fallback server TCP_PORT MESH_UDP_PORT
+  mesh fallback client SERVER_IPV4 TCP_PORT MESH_UDP_PORT LOCAL_UDP_PORT
+  mesh up DIR SERVER:PORT fd:N use a connected packet socket without root
+  mesh server DIR PORT         run the coordination server and relay
+  mesh up DIR SERVER:PORT TUN  join the network (needs root to start, then continues as the owner of
+                               DIR; TUN is utun on macOS)
+  mesh status DIR [json]       show the running network of DIR
+  mesh exit DIR DEVICE|off     send internet traffic through DEVICE. It stays blocked while DEVICE
+                               cannot be reached and after mesh up has ended, until off
+  mesh allow DIR RANGE|exit|none
+                               let this device be a gateway to a private range or an exit. The admin's
+                               route has no effect without this
+  mesh alias DIR NET           use NET on this machine in place of the network's own range. Needed
+                               only on a gateway between two meshes with the same range
+  mesh install up|server ...   run mesh up or mesh server with these arguments from system start
+  mesh uninstall DIR           stop that service and remove it
+  mesh bench                   time packet encryption
+  mesh sparse-bench DIR COUNT  measure directory lookups and create a disposable test network
+  mesh live-load COUNT         exercise simulated encrypted sessions
+tests:
+  mesh connect PORT PRIVATE PEER PSK plain|quantum REKEY_MS PINGS SIGN_SEED PEER_ID
+  mesh serve PRIVATE PEER PSK plain|quantum REKEY_MS SIGN_SEED PEER_ID"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, Fallback } {
+        try {
+            let a = std.os.args()
+            if a.len() == 2 && a[0] == "sparse" {
+                enable_sparse(a[1])?
+            } else if a.len() == 3 && a[0] == "export" {
+                export_sparse(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "sparse-bench" {
+                sparse_bench(a[1], std.num.parse_u64(a[2])?)?
+            } else if a.len() == 2 && a[0] == "live-load" {
+                live_load(std.num.parse_u64(a[1])?)?
+            } else if a.len() == 8 && a[0] == "serve" {
+                let c = Config { private: parse_key(a[1])?, peer: parse_key(a[2])?, psk: parse_key(a[3])?, local_ip: 0x0a4d0001, peer_ip: 0x0a4d0002, dial: false, quantum: parse_mode(a[4])?, sign_seed: parse_key(a[6])?, peer_id: parse_key(a[7])?, timers: Timers.scaled(std.num.parse_u64(a[5])? * 1000000) }
+                run(c, 0, 0)?
+            } else if a.len() == 10 && a[0] == "connect" {
+                let c = Config { private: parse_key(a[2])?, peer: parse_key(a[3])?, psk: parse_key(a[4])?, local_ip: 0x0a4d0002, peer_ip: 0x0a4d0001, dial: true, quantum: parse_mode(a[5])?, sign_seed: parse_key(a[8])?, peer_id: parse_key(a[9])?, timers: Timers.scaled(std.num.parse_u64(a[6])? * 1000000) }
+                run(c, std.num.parse_u64(a[1])?.to_u16(), std.num.parse_u64(a[7])?)?
+            } else if a.len() >= 2 && a[0] == "fallback" {
+                fallback_command(a)?
+            } else if a.len() == 2 && a[0] == "keygen" {
+                keygen(a[1])?
+            } else if (a.len() == 4 || a.len() == 5) && a[0] == "init" {
+                admin_init(a[1], a[2], a[3], if a.len() == 5 { a[4] } else { "" })?
+            } else if a.len() == 6 && a[0] == "route" {
+                admin_route(a[1], a[2], a[3], a[4], a[5])?
+            } else if a.len() == 4 && a[0] == "route" && a[3] == "exit" {
+                admin_route(a[1], a[2], "exit", "exit", "")?
+            } else if (a.len() == 3 || a.len() == 4) && a[0] == "unroute" {
+                admin_unroute(a[1], a[2], if a.len() == 4 { a[3] } else { "" })?
+            } else if a.len() == 2 && a[0] == "status" {
+                ask_running(a[1], "status")?
+            } else if a.len() == 3 && a[0] == "status" && a[2] == "json" {
+                ask_running(a[1], "json")?
+            } else if a.len() == 3 && a[0] == "exit" {
+                exit_command(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "allow" {
+                allow(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "alias" {
+                pin_alias(a[1], a[2])?
+            } else if a.len() >= 4 && a[0] == "install" {
+                install(a)?
+            } else if a.len() == 2 && a[0] == "uninstall" {
+                uninstall(a[1])?
+            } else if (a.len() == 4 || a.len() == 5) && a[0] == "add" {
+                admin_add(a[1], a[2], a[3], if a.len() == 5 { a[4] } else { DEFAULT_SEGMENT })?
+            } else if a.len() == 6 && a[0] == "ticket" {
+                admin_ticket(a[1], a[2], a[3], a[4], a[5])?
+            } else if a.len() == 4 && a[0] == "segments" {
+                admin_segments(a[1], a[2], a[3])?
+            } else if a.len() == 5 && a[0] == "rule" {
+                admin_rule(a[1], a[2], a[3], a[4])?
+            } else if a.len() == 4 && a[0] == "isolate" && (a[3] == "on" || a[3] == "off") {
+                admin_isolate(a[1], a[2], a[3] == "on")?
+            } else if a.len() == 2 && a[0] == "list" {
+                admin_list(a[1])?
+            } else if a.len() == 5 && a[0] == "join" {
+                join(a[1], std.sys.SocketAddr.parse(a[2])?, a[3], a[4])?
+            } else if a.len() == 3 && a[0] == "revoke" {
+                admin_revoke(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "server" {
+                server(a[1], std.num.parse_u64(a[2])?.to_u16())?
+            } else if a.len() == 4 && a[0] == "up" {
+                node(a[1], std.sys.SocketAddr.parse(a[2])?, a[3])?
+            } else if a.len() == 1 && a[0] == "bench" {
+                bench()?
+            } else { fail Error.Usage }
+            0
+        } catch {
+            Error.NotReady => { std.sys.Stdio.eprintln("no connection"); 1 }
+            Error.Usage => { std.sys.Stdio.eprintln(USAGE); 2 }
+            Error.Expired => { std.sys.Stdio.eprintln("the ticket has expired or was revoked"); 3 }
+            Error.Reported => 1
+            Error.Auth => { std.sys.Stdio.eprintln("a signature or key does not match"); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("a file or network operation failed"); 1 }
+            _ => { std.sys.Stdio.eprintln("error: network or protocol failure"); 2 }
+        }
+    }
+}
+
+test "checksum covers an odd last byte" {
+    assert checksum(b"\x12\x34\x56") == 0x97cb
+}
+
+test "a responder waits for the initiator before sending" {
+    provide { Native } {
+        let p = pair()?
+        let buf = std.bytes.Bytes.new()
+        assert (try p.b.seal(b"early", mut buf)).err() == .Some(Error.Unconfirmed)
+        p.a.seal(b"hello", mut buf)?
+        assert p.b.open(mut buf.slice_mut(0, buf.len()))? == 16
+        assert buf.view_of()[16..21].eq(b"hello")
+        p.b.seal(b"reply", mut buf)?
+        assert p.a.open(mut buf.slice_mut(0, buf.len()))? == 16
+        assert buf.view_of()[16..21].eq(b"reply")
+    }
+}
+
+test "a replayed or forged packet is refused and a forged counter does not move the window" {
+    provide { Native } {
+        let p = pair()?
+        let buf = std.bytes.Bytes.new()
+        p.a.seal(b"hello", mut buf)?
+        let again = std.bytes.Bytes.new()
+        again.push_bytes(buf.view_of())
+        let forged = std.bytes.Bytes.new()
+        forged.push_bytes(buf.view_of())
+        put_u16(mut forged, 10, 0xffff)
+        assert (try p.b.open(mut forged.slice_mut(0, forged.len()))).err() == .Some(Error.Auth)
+        let _ = p.b.open(mut buf.slice_mut(0, buf.len()))?
+        assert (try p.b.open(mut again.slice_mut(0, again.len()))).err() == .Some(Error.Replayed)
+    }
+}
+
+test "a replayed handshake and an unknown peer are refused" {
+    provide { Native } {
+        let ka = random_key()?
+        let kb = random_key()?
+        let psk = random_key()?
+        let peers: Vec<Peer> = [Peer.new(public_key(ka)?, psk)]
+        let hs = Initiator.start(ka, public_key(kb)?, psk, 7, 1)?
+        let _ = respond(kb, mut peers, hs.message.view_of(), 1)?
+        assert (try respond(kb, mut peers, hs.message.view_of(), 2)).err() == .Some(Error.Replayed)
+        let stranger = Initiator.start(random_key()?, public_key(kb)?, psk, 7, 2)?
+        assert (try respond(kb, mut peers, stranger.message.view_of(), 3)).err() == .Some(Error.UnknownPeer)
+    }
+}
+
+test "ML-KEM-1024 gives both sides the same secret" {
+    provide { Native } {
+        let key = KemKey.generate()?
+        let sent = kem_encap(key.public.view_of())?
+        let got = key.decap(sent.ciphertext.view_of())?
+        assert got == sent.secret
+        let other = KemKey.generate()?
+        assert other.decap(sent.ciphertext.view_of())? != sent.secret
+    }
+}

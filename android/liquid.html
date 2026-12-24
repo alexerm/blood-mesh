@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blood Mesh · Liquid</title>
+<style>
+body{margin:0;color:var(--foreground,#eee);font-family:system-ui;color-scheme:dark}
+main{max-width:760px;margin:auto}
+section{position:relative;overflow:hidden;border-radius:20px;background:radial-gradient(ellipse,#49030d 0%,#21060a 52%,#0e0609 85%);color:#fff;padding:16px}
+canvas{display:block;width:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header{font-weight:600;letter-spacing:-.03em}
+svg{vertical-align:middle;margin-right:7px}
+small{font-size:12px;color:#dfb7ba;font-weight:400;letter-spacing:0}
+button{color:white;background:#ffffff12;border:1px solid #ffffff24;border-radius:50px;min-height:44px;font:600 14px system-ui;padding:0 16px;cursor:pointer}
+button:hover{background:#ffffff24}
+#link{background:#dc142b;border:none;min-width:120px}
+#link:hover{background:#fb1933}
+@media(max-width:480px){footer{gap:3px}button{padding:0 6px;font-size:12px}#link{min-width:78px}}
+</style>
+<main><section>
+<header><span><svg width="20" height="26" viewBox="0 0 20 26" aria-hidden="true"><path fill="#fa1635" d="M10 0Q20 12 20 16A10 10 0 1 1 0 16Q0 12 10 0"/></svg>Blood Mesh</span><small>Drag to rotate</small></header>
+<canvas width="480" height="316" tabindex="0" aria-label="Liquid connection. Rotate with arrow keys."></canvas>
+<footer><button id="pause">Pause</button><button id="top">Top</button><button id="reset">Front</button><button id="link">Disconnect</button></footer>
+</section></main>
+<script src="src/main/assets/liquid-solver.js"></script>
+<script src="src/main/assets/liquid.js"></script>
+<script>
+const motion=createLiquid(1),link=document.querySelector('#link');
+let connected=true;
+motion.play(!matchMedia('(prefers-reduced-motion: reduce)').matches);
+document.querySelector('#pause').onclick=()=>motion.play(!motion.isPlaying());
+link.onclick=()=>{
+  connected=!connected;
+  link.textContent=connected?'Disconnect':'Connect';
+  motion.update(connected,true);
+};
+document.querySelector('#top').onclick=()=>motion.view(true);
+document.querySelector('#reset').onclick=()=>motion.view(false);
+</script>

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Usage: own [PROGRAM ARGS...]. mesh refuses a folder that belongs to root, and a mounted folder does so here.
+# Copies /d to /m, once, for the user 1000, then runs PROGRAM. A server also gets every later network.map of /d.
+set -e
+[ -d /m ] || { cp -r /d /m.new; chown -R 1000:1000 /m.new; mv /m.new /m; }
+follow() { cmp -s /d/network.map /m/network.map || { cp /d/network.map /m/new; chown 1000:1000 /m/new; mv /m/new /m/network.map; }; }
+if [ "$2" = server ]; then follow; (while sleep 0.1; do follow; done) & fi
+[ $# = 0 ] || exec "$@"

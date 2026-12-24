@@ -1,0 +1,121 @@
+namespace mesh
+
+priv fn dispatch_remote(move t: Tunnel, name: str, ip: u32) -> Remote {
+    Remote { device: Device { name: name.clone(), ip, wg: t.config.peer, id: t.config.peer_id, segments: 1 }, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
+}
+
+test "dispatch follows real handshakes and tunnel index changes" {
+    provide { std.sys.Host, Native } {
+        let l = link(false, false, 0)?
+        let key = DeviceKey { wg: l.b.config.private, sign: l.b.config.sign_seed }
+        let spare = Tunnel.new(l.b.config)?
+        let t = std.mem.replace(mut l.b, spare)
+        let remotes: Vec<Remote> = [dispatch_remote(t, "Laptop", 0x0a4d0002)]
+        let d = Dispatch.new()
+        d.update(remotes, 0)
+        assert d.by_name("lApToP") == .Some(0u64)
+        assert d.by_ip(0x0a4d0002) == .Some(0u64)
+        l.a.tick(l.now, l.now)?
+        let init = l.a.out[0].view_of()
+        assert d.route(remotes, key, init)? == 0
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(init)
+        let _ = remotes[0].t.receive(l.now, mut b.slice_mut(0, b.len()))?
+        d.update(remotes, 0)
+        let response = remotes[0].t.out[0].view_of()
+        let reply = std.bytes.Bytes.new()
+        reply.push_bytes(response)
+        let _ = l.a.receive(l.now, mut reply.slice_mut(0, reply.len()))?
+        let data = l.a.out[1].view_of()
+        assert d.route(remotes, key, data)? == 0
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(data)
+        let _ = remotes[0].t.receive(l.now, mut b.slice_mut(0, b.len()))?
+        d.update(remotes, 0)
+        assert d.route(remotes, key, data)? == 0
+        remotes[0].t.current.live = false
+        d.update(remotes, 0)
+        assert (try d.route(remotes, key, data)).is_err()
+    }
+}
+
+test "dispatch authenticates collisions without moving replay windows" {
+    provide { std.sys.Host, Native } {
+        let a = link(false, false, 0)?
+        let b = link(false, false, 0)?
+        a.settle()?
+        b.settle()?
+        let key = DeviceKey { wg: a.b.config.private, sign: a.b.config.sign_seed }
+        b.b.current.index = a.b.current.index
+        b.a.current.peer_index = a.b.current.index
+        let spare_a = Tunnel.new(a.b.config)?
+        let spare_b = Tunnel.new(b.b.config)?
+        let ta = std.mem.replace(mut a.b, spare_a)
+        let tb = std.mem.replace(mut b.b, spare_b)
+        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", 1), dispatch_remote(tb, "two", 2)]
+        let d = Dispatch.new()
+        d.rebuild(remotes)
+        let msg = std.bytes.Bytes.new()
+        b.a.send(b.now, packet(0x0a4d0002, 0x0a4d0001).view_of(), mut msg)?
+        assert d.route(remotes, key, msg.view_of())? == 1
+        assert d.route(remotes, key, msg.view_of())? == 1
+        assert remotes[1].t.receive(b.now, mut msg.slice_mut(0, msg.len()))? == 30
+    }
+}
+
+test "dispatch selects a handshake response when receiver indices collide" {
+    provide { std.sys.Host, Native } {
+        let a = link(false, false, 0)?
+        let b = link(false, false, 0)?
+        a.a.index = 123
+        b.a.index = 123
+        a.a.tick(a.now, a.now)?
+        b.a.tick(b.now, b.now)?
+        let request = std.bytes.Bytes.new()
+        request.push_bytes(b.a.out[0].view_of())
+        let _ = b.b.receive(b.now, mut request.slice_mut(0, request.len()))?
+        let reply = b.b.out[0].view_of()
+        let key = DeviceKey { wg: a.a.config.private, sign: a.a.config.sign_seed }
+        let spare_a = Tunnel.new(a.a.config)?
+        let spare_b = Tunnel.new(b.a.config)?
+        let ta = std.mem.replace(mut a.a, spare_a)
+        let tb = std.mem.replace(mut b.a, spare_b)
+        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", 1), dispatch_remote(tb, "two", 2)]
+        let d = Dispatch.new()
+        d.rebuild(remotes)
+        assert d.route(remotes, key, reply)? == 1
+    }
+}
+
+test "relay tracks authenticated endpoint changes" {
+    provide { std.sys.Host, Native } {
+        let l = link(false, false, 0)?
+        let spare = Tunnel.new(l.a.config)?
+        let t = std.mem.replace(mut l.a, spare)
+        let r = dispatch_remote(t, "one", 1)
+        let spare = Tunnel.new(l.b.config)?
+        let t = std.mem.replace(mut l.b, spare)
+        let s = dispatch_remote(t, "two", 2)
+        let remotes: Vec<Remote> = [r, s]
+        let old = std.sys.SocketAddr.localhost(1234)
+        let new = std.sys.SocketAddr.localhost(1235)
+        let to = std.sys.SocketAddr.localhost(1236)
+        remotes[0].online = true
+        remotes[0].addr = .Some(old)
+        remotes[1].online = true
+        remotes[1].addr = .Some(to)
+        let d = Dispatch.new()
+        d.rebuild(remotes)
+        let fd = open_socket(0)?
+        defer std.sys.Net.close_quiet(move fd)
+        let m: [u8; 8] = [0u8; 8]
+        put_u32_le(mut m[0..8], 4, 2)
+        assert d.relay(remotes, fd, old, mut m[0..8]) == .Some(to)
+        assert u32_le(m[0..8], 4) == 1
+        remotes[0].addr = .Some(new)
+        d.update(remotes, 0)
+        put_u32_le(mut m[0..8], 4, 2)
+        assert d.relay(remotes, fd, old, mut m[0..8]).is_none()
+        assert d.relay(remotes, fd, new, mut m[0..8]) == .Some(to)
+    }
+}

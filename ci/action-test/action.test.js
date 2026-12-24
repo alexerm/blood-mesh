@@ -1,0 +1,162 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { main, cleanup } = require('../action/index.js');
+
+const root = process.env.ACTION_TEST_DIR;
+if (!root) throw new Error('Set ACTION_TEST_DIR to a new empty directory');
+let serial = 0;
+function fixture() {
+  const tmp = fs.mkdtempSync(path.join(root, `case-${++serial}-`));
+  const state = path.join(tmp, 'state');
+  fs.writeFileSync(state, '');
+  const env = {
+    RUNNER_TEMP: tmp, GITHUB_STATE: state,
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.example/oidc?api=1',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-secret',
+    INPUT_BROKER_URL: 'https://broker.example', INPUT_AUDIENCE: 'audience /?',
+    INPUT_MESH_PATH: '/trusted/mesh', INPUT_SERVER: '192.0.2.1:51820',
+    INPUT_DEVICE_NAME: 'job-123', INPUT_TARGET_HOST: '10.77.0.2', INPUT_TARGET_PORT: '5432',
+  };
+  const calls = [];
+  const io = {
+    platform: 'linux',
+    async request(url, options) {
+      calls.push(['request', url.toString(), options]);
+      return url.hostname === 'github.example' ? Buffer.from('{"value":"oidc-secret"}') : Buffer.from([0, 255, 13, 10, 4]);
+    },
+    command(program, args) {
+      calls.push(['command', program, args]);
+      assert.equal(program, '/trusted/mesh');
+      if (args[0] === 'status') return;
+      assert.equal(args[0], 'join');
+      assert.deepEqual(fs.readFileSync(args[3]), Buffer.from([0, 255, 13, 10, 4]));
+      assert.equal(fs.statSync(args[3]).mode & 0o777, 0o600);
+    },
+    start(program, args) {
+      calls.push(['start', program, args]);
+      fs.writeFileSync(args[6], '999999999');
+      return 999999998;
+    },
+    async connect(host, port) { calls.push(['connect', host, port]); return true; },
+    async sleep() {},
+  };
+  return { env, io, calls, state };
+}
+test('accepts the hyphenated input keys emitted by Actions', async () => {
+  const f = fixture();
+  for (const key of Object.keys(f.env)) {
+    if (!key.startsWith('INPUT_')) continue;
+    const actual = 'INPUT_' + key.slice(6).replaceAll('_', '-');
+    if (actual === key) continue;
+    f.env[actual] = f.env[key];
+    delete f.env[key];
+  }
+  await main(f.env, f.io);
+  await cleanup(dir(f), f.io);
+});
+
+function dir(f) { return fs.readFileSync(f.state, 'utf8').split('\n').find(line => line.startsWith('dir='))?.slice(4); }
+
+test('obtains OIDC with the audience, sends raw ticket to mesh, verifies TCP and cleans up', async () => {
+  const f = fixture();
+  await main(f.env, f.io);
+  const requests = f.calls.filter(c => c[0] === 'request');
+  assert.equal(new URL(requests[0][1]).searchParams.get('audience'), 'audience /?');
+  assert.equal(requests[0][2].headers.Authorization, 'Bearer github-secret');
+  assert.ok(requests[0][2].headers['User-Agent']);
+  assert.equal(requests[0][2].headers.Accept, 'application/json');
+  assert.equal(requests[1][1], 'https://broker.example/v1/join');
+  assert.equal(requests[1][2].method, 'POST');
+  assert.equal(requests[1][2].headers.Authorization, 'Bearer oidc-secret');
+  const started = f.calls.find(c => c[0] === 'start');
+  assert.equal(started[1], 'sudo');
+  assert.deepEqual(started[2].slice(7), ['/trusted/mesh', 'up', path.join(dir(f), 'device'), '192.0.2.1:51820', 'mesh0']);
+  assert.deepEqual(f.calls.at(-1), ['connect', '10.77.0.2', 5432]);
+  assert.equal(fs.existsSync(path.join(dir(f), 'ticket')), false);
+  await cleanup(dir(f), f.io);
+  assert.equal(fs.existsSync(dir(f)), false);
+  await cleanup(dir(f), f.io);
+});
+
+for (const stage of ['oidc', 'broker', 'join', 'start', 'reachability']) {
+  test(`cleans up after ${stage} fails`, async () => {
+    const f = fixture();
+    const original = f.io.request;
+    if (stage === 'oidc' || stage === 'broker') f.io.request = async (url, opts) => {
+      if ((url.hostname === 'github.example') === (stage === 'oidc')) throw new Error('secret response');
+      return original(url, opts);
+    };
+    if (stage === 'join') f.io.command = () => { throw new Error('secret ticket'); };
+    if (stage === 'start') f.io.start = () => { throw new Error('start failed'); };
+    if (stage === 'reachability') f.io.connect = () => { throw new Error('probe failed'); };
+    await assert.rejects(main(f.env, f.io), error => !error.message.includes('secret'));
+    assert.equal(fs.existsSync(dir(f)), false);
+  });
+}
+
+test('rejects insecure broker and missing OIDC before any network call', async () => {
+  for (const change of [{ INPUT_BROKER_URL: 'http://broker.example' }, { ACTIONS_ID_TOKEN_REQUEST_TOKEN: '' }]) {
+    const f = fixture(); Object.assign(f.env, change);
+    await assert.rejects(main(f.env, f.io));
+    assert.equal(f.calls.length, 0);
+    assert.match(fs.readFileSync(f.state, 'utf8'), /^post=true\n/);
+  }
+});
+
+test('post without setup state does not run setup again', () => {
+  const child = spawnSync(process.execPath, [path.join(__dirname, '../action/index.js')], {
+    env: { STATE_post: 'true' }, encoding: 'utf8',
+  });
+  assert.equal(child.status, 0);
+  assert.equal(child.stderr, '');
+});
+
+test('times out when the target never accepts a connection and removes state', async () => {
+  const f = fixture();
+  f.env.INPUT_TIMEOUT_SECONDS = '1';
+  f.io.connect = async () => false;
+  f.io.sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await assert.rejects(main(f.env, f.io), /not reachable/);
+  assert.equal(fs.existsSync(dir(f)), false);
+});
+
+test('rejects an empty ticket and malformed OIDC response', async () => {
+  for (const result of ['oidc', 'ticket']) {
+    const f = fixture();
+    f.io.request = async url => url.hostname === 'github.example'
+      ? Buffer.from(result === 'oidc' ? '{}' : '{"value":"valid"}') : Buffer.alloc(0);
+    await assert.rejects(main(f.env, f.io));
+    assert.equal(fs.existsSync(dir(f)), false);
+  }
+});
+
+test('refuses to signal an unrelated live process and preserves the state for investigation', async () => {
+  const f = fixture();
+  const work = fs.mkdtempSync(path.join(f.env.RUNNER_TEMP, 'blood-mesh-'));
+  fs.writeFileSync(path.join(work, 'pid'), String(process.pid));
+  f.io.procExists = () => true;
+  f.io.readProc = () => Buffer.from('unrelated\0process\0');
+  await assert.rejects(cleanup(work, f.io), /identity changed/);
+  assert.equal(fs.existsSync(work), true);
+});
+
+test('signals the matching mesh process and waits for it to stop', async () => {
+  const f = fixture();
+  const work = fs.mkdtempSync(path.join(f.env.RUNNER_TEMP, 'blood-mesh-'));
+  fs.writeFileSync(path.join(work, 'pid'), '12345');
+  let alive = true;
+  f.io.procExists = () => alive;
+  f.io.readProc = () => Buffer.from(`/trusted/mesh\0up\0${path.join(work, 'device')}\0`);
+  f.io.command = (program, args) => {
+    assert.equal(program, 'sudo');
+    assert.deepEqual(args, ['-n', '--', 'kill', '-TERM', '12345']);
+    alive = false;
+  };
+  await cleanup(work, f.io);
+  assert.equal(fs.existsSync(work), false);
+});

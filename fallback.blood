@@ -1,0 +1,21 @@
+namespace mesh
+
+pub shareable extern service Fallback {
+    priv fn run(server: u32, host: [u8], tcp: u32, udp: u32, local: u32) -> i32 = "bm_fallback"
+}
+
+/// A separate transport proxy. Existing server, join and up commands remain unchanged.
+priv fn fallback_command(a: Vec<str>) needs { Fallback, std.sys.Stdio } fails { Error } {
+    if a.len() == 4 && a[1] == "server" {
+        let tcp = std.num.parse_u64(a[2]) catch { _ => fail Error.Usage }
+        let udp = std.num.parse_u64(a[3]) catch { _ => fail Error.Usage }
+        if tcp == 0 || tcp > 65535 || udp == 0 || udp > 65535 { fail Error.Usage }
+        if Fallback.run(1, b"", tcp.to_u32(), udp.to_u32(), 0) != 0 { fail Error.Reported }
+    } else if a.len() == 6 && a[1] == "client" {
+        let tcp = std.num.parse_u64(a[3]) catch { _ => fail Error.Usage }
+        let udp = std.num.parse_u64(a[4]) catch { _ => fail Error.Usage }
+        let local = std.num.parse_u64(a[5]) catch { _ => fail Error.Usage }
+        if tcp == 0 || tcp > 65535 || udp == 0 || udp > 65535 || local == 0 || local > 65535 { fail Error.Usage }
+        if Fallback.run(0, std.bytes.of_str(a[2]).view_of(), tcp.to_u32(), udp.to_u32(), local.to_u32()) != 0 { fail Error.Reported }
+    } else { fail Error.Usage }
+}

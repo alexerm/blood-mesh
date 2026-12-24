@@ -1,0 +1,427 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+)
+
+const nic = 1
+
+type network struct {
+	stack  *stack.Stack
+	link   *channel.Endpoint
+	conn   net.Conn
+	cancel context.CancelFunc
+	dns    netip.Addr
+}
+
+func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
+	if !ip.Is4() {
+		return nil, errors.New("mesh address must be IPv4")
+	}
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	link := channel.New(1024, 1280, "")
+	if err := s.CreateNIC(nic, link); err != nil {
+		return nil, fmt.Errorf("create NIC: %s", err)
+	}
+	addr := tcpip.AddrFrom4(ip.As4())
+	if err := s.AddProtocolAddress(nic, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 32}}, stack.AddressProperties{}); err != nil {
+		return nil, fmt.Errorf("add address: %s", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nic}})
+	d := ip.As4()
+	d[2] = 255
+	d[3] = 253
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &network{stack: s, link: link, conn: conn, cancel: cancel, dns: netip.AddrFrom4(d)}
+	go func() {
+		defer cancel()
+		b := make([]byte, 65535)
+		for {
+			size, err := conn.Read(b)
+			if err != nil {
+				return
+			}
+			if size < 20 || b[0]>>4 != 4 {
+				continue
+			}
+			p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b[:size])})
+			link.InjectInbound(ipv4.ProtocolNumber, p)
+			p.DecRef()
+		}
+	}()
+	go func() {
+		defer cancel()
+		for {
+			p := link.ReadContext(ctx)
+			if p == nil {
+				return
+			}
+			view := p.ToView()
+			_, err := conn.Write(view.AsSlice())
+			view.Release()
+			p.DecRef()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return n, nil
+}
+func (n *network) Close() { n.cancel(); n.conn.Close(); n.link.Close(); n.stack.Close() }
+func (n *network) dialIP(ctx context.Context, ip netip.Addr, port uint16) (net.Conn, error) {
+	if !ip.Is4() {
+		return nil, errors.New("only IPv4 destinations are supported")
+	}
+	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(ip.As4()), Port: port}, ipv4.ProtocolNumber)
+}
+func (n *network) resolve(ctx context.Context, host string) (netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !ip.Is4() {
+			return netip.Addr{}, errors.New("IPv6 is not supported")
+		}
+		return ip, nil
+	}
+	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		if strings.HasPrefix(network, "tcp") {
+			return n.dialIP(ctx, n.dns, 53)
+		}
+		return gonet.DialUDP(n.stack, nil, &tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(n.dns.As4()), Port: 53}, ipv4.ProtocolNumber)
+	}}
+	ips, err := resolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if len(ips) == 0 {
+		return netip.Addr{}, errors.New("no IPv4 address")
+	}
+	return ips[0], nil
+}
+func (n *network) dial(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	ip, err := n.resolve(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return n.dialIP(ctx, ip, port)
+}
+
+type dialFunc func(context.Context, string, uint16) (net.Conn, error)
+
+func socks(c net.Conn, dial dialFunc) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	h := make([]byte, 2)
+	if _, err := io.ReadFull(c, h); err != nil || h[0] != 5 {
+		return
+	}
+	methods := make([]byte, int(h[1]))
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return
+	}
+	found := false
+	for _, m := range methods {
+		if m == 0 {
+			found = true
+		}
+	}
+	if !found {
+		c.Write([]byte{5, 255})
+		return
+	}
+	if _, err := c.Write([]byte{5, 0}); err != nil {
+		return
+	}
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(c, req); err != nil {
+		return
+	}
+	if req[0] != 5 || req[2] != 0 {
+		return
+	}
+	if req[1] != 1 {
+		reply(c, 7)
+		return
+	}
+	var host string
+	switch req[3] {
+	case 1:
+		a := make([]byte, 4)
+		if _, err := io.ReadFull(c, a); err != nil {
+			return
+		}
+		host = net.IP(a).String()
+	case 3:
+		b := make([]byte, 1)
+		if _, err := io.ReadFull(c, b); err != nil || b[0] == 0 {
+			return
+		}
+		a := make([]byte, int(b[0]))
+		if _, err := io.ReadFull(c, a); err != nil {
+			return
+		}
+		host = string(a)
+	case 4:
+		reply(c, 8)
+		return
+	default:
+		reply(c, 8)
+		return
+	}
+	p := make([]byte, 2)
+	if _, err := io.ReadFull(c, p); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(p)
+	if port == 0 {
+		reply(c, 1)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	remote, err := dial(ctx, host, port)
+	if err != nil {
+		reply(c, 5)
+		return
+	}
+	defer remote.Close()
+	if err = reply(c, 0); err != nil {
+		return
+	}
+	c.SetDeadline(time.Time{})
+	done := make(chan struct{}, 1)
+	go func() {
+		io.Copy(remote, c)
+		if w, ok := remote.(interface{ CloseWrite() error }); ok {
+			w.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	io.Copy(c, remote)
+	if w, ok := c.(interface{ CloseWrite() error }); ok {
+		w.CloseWrite()
+	}
+	<-done
+}
+func reply(c net.Conn, code byte) error {
+	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
+	return err
+}
+func loopback(address string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, errors.New("listen address must be a loopback IP")
+	}
+	return net.Listen("tcp", address)
+}
+func socketPair() (net.Conn, *os.File, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	a := os.NewFile(uintptr(fds[0]), "userspace")
+	b := os.NewFile(uintptr(fds[1]), "mesh")
+	conn, err := net.FileConn(a)
+	a.Close()
+	if err != nil {
+		b.Close()
+		return nil, nil, err
+	}
+	return conn, b, nil
+}
+func waitAddress(ctx context.Context, mesh, dir string, exited chan error) (netip.Addr, error) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cmd := exec.CommandContext(ctx, mesh, "status", dir, "json")
+		out, err := cmd.Output()
+		if err == nil {
+			var status struct {
+				Address string `json:"address"`
+			}
+			if json.Unmarshal(out, &status) == nil {
+				if ip, e := netip.ParseAddr(status.Address); e == nil && ip.Is4() {
+					return ip, nil
+				}
+			}
+		}
+		select {
+		case err := <-exited:
+			exited <- err
+			return netip.Addr{}, fmt.Errorf("mesh exited: %v", err)
+		case <-ctx.Done():
+			return netip.Addr{}, fmt.Errorf("waiting for mesh status: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+func run() error {
+	mesh := flag.String("mesh", "mesh", "path to mesh executable")
+	dir := flag.String("dir", "", "mesh device directory")
+	server := flag.String("server", "", "mesh server host:port")
+	listen := flag.String("listen", "127.0.0.1:1080", "SOCKS5 loopback address")
+	var forwards listFlag
+	flag.Var(&forwards, "forward", "loopback-address=mesh-host:port (repeatable)")
+	flag.Parse()
+	if *dir == "" || *server == "" {
+		return errors.New("-dir and -server are required")
+	}
+	if _, _, err := net.SplitHostPort(*server); err != nil {
+		return fmt.Errorf("server: %w", err)
+	}
+	listener, err := loopback(*listen)
+	if err != nil {
+		return fmt.Errorf("SOCKS listener: %w", err)
+	}
+	defer listener.Close()
+	type forward struct {
+		listener net.Listener
+		host     string
+		port     uint16
+	}
+	var fs []forward
+	for _, spec := range forwards {
+		parts := strings.SplitN(spec, "=", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("invalid forward %q", spec)
+		}
+		host, p, e := net.SplitHostPort(parts[1])
+		if e != nil {
+			return e
+		}
+		n, e := strconv.ParseUint(p, 10, 16)
+		if e != nil || n == 0 {
+			return fmt.Errorf("invalid port %q", p)
+		}
+		l, e := loopback(parts[0])
+		if e != nil {
+			return e
+		}
+		defer l.Close()
+		fs = append(fs, forward{l, host, uint16(n)})
+	}
+	conn, child, err := socketPair()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	cmd := exec.Command(*mesh, "up", *dir, *server, "fd:3")
+	cmd.ExtraFiles = []*os.File{child}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err = cmd.Start(); err != nil {
+		child.Close()
+		return err
+	}
+	child.Close()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	defer func() { cmd.Process.Kill(); <-exited }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ip, err := waitAddress(ctx, *mesh, *dir, exited)
+	cancel()
+	if err != nil {
+		return err
+	}
+	n, err := newNetwork(ip, conn)
+	if err != nil {
+		return err
+	}
+	defer n.Close()
+	log.Printf("SOCKS5 listening on %s (mesh %s)", listener.Addr(), ip)
+	for _, f := range fs {
+		go func(f forward) {
+			for {
+				c, e := f.listener.Accept()
+				if e != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					remote, e := n.dial(ctx, f.host, f.port)
+					if e != nil {
+						log.Printf("forward: %v", e)
+						return
+					}
+					defer remote.Close()
+					done := make(chan struct{}, 1)
+					go func() {
+						io.Copy(remote, c)
+						if w, ok := remote.(interface{ CloseWrite() error }); ok {
+							w.CloseWrite()
+						}
+						done <- struct{}{}
+					}()
+					io.Copy(c, remote)
+					if w, ok := c.(interface{ CloseWrite() error }); ok {
+						w.CloseWrite()
+					}
+					<-done
+				}()
+			}
+		}(f)
+	}
+	go func() {
+		for {
+			c, e := listener.Accept()
+			if e != nil {
+				return
+			}
+			go socks(c, n.dial)
+		}
+	}()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	select {
+	case <-sig:
+		return nil
+	case err := <-exited:
+		exited <- err
+		if err == nil {
+			return errors.New("mesh exited")
+		}
+		return fmt.Errorf("mesh exited: %w", err)
+	}
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
