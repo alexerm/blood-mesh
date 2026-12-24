@@ -28,6 +28,26 @@ static map and Unix datagram pairs in place of privileged TUN devices.
   tunnel handshake and encryption. TURN sees endpoint addresses, timing,
   sizes and encrypted tunnel messages.
 
+## Local benchmark
+
+Run `MESH_TURN_BENCH=1 bash spike/turn/check.sh` for timing with the Go race
+detector disabled. Two invocations on an Apple M4 Max gave these medians.
+
+| Path | Runs | Payload Mbps (range) | Median RTT | Expired |
+| --- | ---: | ---: | ---: | ---: |
+| Direct UDP | 8 | 415 (375-437) | 121 µs | 0.07% |
+| TURN/UDP | 4 | 224 (224-235) | 200 µs | 0.18% |
+| TURN/TLS | 4 | 238 (229-252) | 199 µs | 0.15% |
+
+Each phase measures 200 sequential round trips after 20 warmups, then sends
+1,200-byte UDP payloads one way for 1.5 seconds with four packets in flight.
+Throughput counts matching payloads received before expiry. The test expires
+outstanding packets after 20 ms, so the percentage includes local queue drops
+and delays. RTT is the median of per-phase medians. Both paths include the
+Python driver, Unix sockets, Mesh peers and Go adapters on one host. The
+window, local queues and harness constrain throughput. Internet latency,
+link capacity and sustained file transfer speeds require separate tests.
+
 ## Deployment decision
 
 Keep registration separate from data forwarding. Prefer direct UDP and support

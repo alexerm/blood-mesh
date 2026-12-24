@@ -18,4 +18,8 @@ PATCH
   blood test --db "$tmp/store"
   blood build --db "$tmp/store" --release -o mesh-core
 )
-MESH_CORE="$tmp/mesh-core" go test -race -v -count=1 -timeout 65s .
+if [[ ${MESH_TURN_BENCH:-0} == 1 ]]; then
+  MESH_CORE="$tmp/mesh-core" go test -v -count=1 -timeout 90s .
+else
+  MESH_CORE="$tmp/mesh-core" go test -race -v -count=1 -timeout 65s .
+fi
