@@ -140,12 +140,14 @@ mesh enrollment ci backend-tests \
 
 </details>
 
-## Give the team staging and the on-call engineer production
+## Share staging with the team and limit production access
 
 Let everyone try the new checkout on staging. Give the on-call engineer
 access to the production dashboard from a laptop or phone. With
 [port rules](OPERATIONS.md#open-single-ports-only), you can share a dashboard
 while keeping SSH and the database private.
+
+![Everyone can open staging. Only the on-call engineer can open the production dashboard.](art/permissions.svg)
 
 On a laptop, point just your browser at the [Mesh proxy](rootless.md).
 Your other apps keep using their usual connection.
@@ -312,8 +314,10 @@ before treating a removal as complete.
 ![A courier with a laptop watches red cables span two mountaintop relay stations.](art/relay.webp)
 
 Peers connect directly whenever their networks allow it. Otherwise your
-coordinator relays the encrypted traffic. You can run the whole network
-on your own infrastructure.
+coordinator forwards the packets. On either route, only the two peers
+can read the contents.
+
+![A laptop connects to a server directly or through your coordinator. Both routes use end-to-end encryption.](art/paths.svg)
 
 The owner signs a network map containing devices, segments, routes and access
 rules. Each peer verifies that signature. The coordinator distributes the map

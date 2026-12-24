@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="422" viewBox="0 0 1200 422" role="img" aria-labelledby="title desc">
+  <title id="title">Who can open each dashboard?</title>
+  <desc id="desc">The team and the on-call engineer can open staging. Only the on-call engineer can open the production dashboard.</desc>
+  <defs>
+    <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#141522"/>
+    </pattern>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path d="M1 0v7" stroke="#131421" stroke-width="2"/>
+    </pattern>
+    <g id="laptop" stroke="#111320" stroke-width="4" stroke-linejoin="round">
+      <path fill="#778098" d="M-65 29l8-70 9-6h109l-8 76 25 14-9 8H-72l-6-9z"/>
+      <path fill="#ffe1b4" d="M-60 29l8-76H62l-8 76z"/>
+      <path fill="#171a28" d="M-50 20l6-58H52l-6 58z"/>
+      <path d="M-42-34H48l-4 50z" fill="#303345" stroke="none"/>
+      <path fill="none" stroke="#ff4832" stroke-width="5" d="M-40-7h20l6-11 7 24 9-36L9 0l6-7h24"/>
+      <path fill="#ffe1b4" d="M-60 29H54l24 14H-78z"/>
+      <path fill="url(#hatch)" stroke="none" d="M-51 31H45l12 8H-62z"/>
+      <path d="M-12 44h27" stroke="#f34733"/>
+    </g>
+    <g id="browser">
+      <rect x="-163" y="-62" width="326" height="124" rx="10" fill="#262939" stroke="#ffe2b8" stroke-width="5"/>
+      <path d="M-163-33h326" stroke="#ffe2b8" stroke-width="4"/>
+      <path d="M-146-47h6m10 0h6m10 0h6" stroke="#ff5036" stroke-width="8"/>
+    </g>
+    <g id="phone" stroke="#121421" stroke-width="5">
+      <rect x="-48" y="-80" width="105" height="168" rx="17" fill="#988375"/>
+      <rect x="-52" y="-83" width="102" height="166" rx="14" fill="#ffe2b8"/>
+      <path fill="#292c40" d="M-42-66H40V60H-42Z"/>
+      <path d="M-41 12h16l8-21 11 39L6-34 16 9l8-9h16" fill="none" stroke="#ff5036" stroke-width="7"/>
+      <path d="M-13 71h24"/>
+    </g>
+  </defs>
+  <rect width="1200" height="422" fill="#121421"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" text-anchor="middle">
+
+    <path d="M270 183v106q0 23 23 23h140" fill="none" stroke="#9496aa" stroke-dasharray="11 10" stroke-width="6"/>
+    <circle cx="344" cy="312" r="36" fill="#121421"/>
+    <path d="M321 289l46 46m0-46-46 46" stroke="#ff5036" stroke-width="12"/>
+    <path d="M167 183h80q23 0 23-23v-30q0-24 24-24h25l11-22 12 48 14-63 13 47 10-10h60M1050 183h-97q-23 0-23-23v-30q0-24-24-24h-25l-11-22-12 48-14-63-13 47-10-10h-60M930 160v129q0 23-23 23h-26l-11-22-12 48-14-63-13 47-10-10h-60" fill="none" stroke="#ff5036" stroke-width="10" stroke-linejoin="round"/>
+    <path d="M167 183h80q23 0 23-23v-30q0-24 24-24h25l11-22 12 48 14-63 13 47 10-10h60M1050 183h-97q-23 0-23-23v-30q0-24-24-24h-25l-11-22-12 48-14-63-13 47-10-10h-60M930 160v129q0 23-23 23h-26l-11-22-12 48-14-63-13 47-10-10h-60" fill="none" stroke="#ffb57d" stroke-width="2"/>
+    <use xlink:href="#laptop" transform="translate(140 183) scale(1.14)"/>
+    <use xlink:href="#phone" transform="translate(1060 183) scale(1)"/>
+    <use xlink:href="#browser" transform="translate(600 106) scale(1)"/>
+    <use xlink:href="#browser" transform="translate(600 312) scale(1)"/>
+    <text x="140" y="292" font-size="39" fill="#ffe2b8">Team</text>
+    <text x="1060" y="323" font-size="39" fill="#ffe2b8">On call</text>
+    <text x="600" y="134" font-size="41" fill="#ffe2b8">Staging</text>
+    <text x="600" y="340" font-size="41" fill="#ffe2b8">Production</text>
+  </g>
+</svg>
