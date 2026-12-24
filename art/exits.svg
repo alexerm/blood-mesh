@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="404" viewBox="0 0 1200 404" role="img" aria-labelledby="title desc">
+  <title id="title">Choose which IP a website sees</title>
+  <desc id="desc">From the same hotel Wi-Fi, select the office gateway or the home gateway. Public IPv4 traffic leaves through the selected machine.</desc>
+  <defs>
+    <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#141522"/>
+    </pattern>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path d="M1 0v7" stroke="#131421" stroke-width="2"/>
+    </pattern>
+    <g id="laptop" stroke="#111320" stroke-width="4" stroke-linejoin="round">
+      <path fill="#778098" d="M-65 29l8-70 9-6h109l-8 76 25 14-9 8H-72l-6-9z"/>
+      <path fill="#ffe1b4" d="M-60 29l8-76H62l-8 76z"/>
+      <path fill="#171a28" d="M-50 20l6-58H52l-6 58z"/>
+      <path d="M-42-34H48l-4 50z" fill="#303345" stroke="none"/>
+      <path fill="none" stroke="#ff4832" stroke-width="5" d="M-40-7h20l6-11 7 24 9-36L9 0l6-7h24"/>
+      <path fill="#ffe1b4" d="M-60 29H54l24 14H-78z"/>
+      <path fill="url(#hatch)" stroke="none" d="M-51 31H45l12 8H-62z"/>
+      <path d="M-12 44h27" stroke="#f34733"/>
+    </g>
+  </defs>
+  <rect width="1200" height="404" fill="#121421"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" text-anchor="middle">
+
+  <use xlink:href="#laptop" transform="translate(141 173) scale(1.25)"/><text x="141" y="296" font-size="34" fill="#ffe2b8">Hotel Wi-Fi</text>
+  <g transform="translate(0 110)">
+    <path d="M224 63h61q20 0 20 -20V20Q305 0 325 0h46l12-22 14 46 14-24h300" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M224 63h61q20 0 20 -20V20Q305 0 325 0h46l12-22 14 46 14-24h300" stroke="#ffac76" stroke-width="2" fill="none"/>
+    <path d="M688-17l30 17-30 17z" fill="#ff5036"/>
+    <g transform="translate(545 0)"><g stroke="#121421" stroke-width="5"><path d="M-78 49V-18h46v-57h68v39h41v85" fill="#ffe2b8"/><path d="M-32-75l22-12h63v52H36v-40M36-36l18-11h42v96H77v-85" fill="#9f8879"/><path d="M-21-56h46m-46 17h46m-46 17h46M-21-5h46M-21 12h46M-21 29h46M-68-5h25m-25 17h25m-25 17h25M48-21h17M48-4h17M48 13h17M48 30h17" stroke-width="8"/></g></g>
+    <text x="545" y="87" font-size="34" fill="#ffe2b8">Office</text>
+    <text x="950" y="-11" font-size="32" fill="#c3c6d6">Website sees</text><text x="950" y="39" font-size="44" fill="#ffe2b8">Your office IP</text>
+  </g>
+<g transform="translate(0 300)">
+    <path d="M224 -127h61q20 0 20 20V-20Q305 0 325 0h46l12-22 14 46 14-24h300" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M224 -127h61q20 0 20 20V-20Q305 0 325 0h46l12-22 14 46 14-24h300" stroke="#ffac76" stroke-width="2" fill="none"/>
+    <path d="M688-17l30 17-30 17z" fill="#ff5036"/>
+    <g transform="translate(545 0)"><g stroke="#121421" stroke-width="5"><path fill="#ffe2b8" d="M-75 50v-65l56-55 54 55v65z"/><path fill="#ac9283" d="M35-15h55v65H35z"/><path fill="#ff5036" d="M-94-12l75-74h59l68 74H30l-49-49-50 49z"/><path d="M-19-86l66 74h61" fill="url(#hatch)"/><path d="M-33 50V0h29v50M48 1h28v26H48z" fill="#121421"/></g></g>
+    <text x="545" y="87" font-size="34" fill="#ffe2b8">Home</text>
+    <text x="950" y="-11" font-size="32" fill="#c3c6d6">Website sees</text><text x="950" y="39" font-size="44" fill="#ffe2b8">Your home IP</text>
+  </g>
+  <path d="M340 207h837" stroke="#525469" stroke-width="2" stroke-dasharray="8 8"/>
+  </g>
+</svg>

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="424" viewBox="0 0 1200 424" role="img" aria-labelledby="title desc">
+  <title id="title">Two databases share an IP</title>
+  <desc id="desc">Both databases use 10.77.0.2. In the lab, the gateway alias gives db.work.mesh the address 10.99.0.2.</desc>
+  <defs>
+    <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#141522"/>
+    </pattern>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path d="M1 0v7" stroke="#131421" stroke-width="2"/>
+    </pattern>
+    <g id="disk" stroke="#10121e" stroke-width="4">
+      <path d="M-66 0v36c0 25 132 25 132 0V0" fill="#ffe0b2"/>
+      <path d="M9 10v43q47-2 55-16V8z" fill="#a38b7d" stroke="none"/>
+      <path d="M9 10v43q47-2 55-16V8z" fill="url(#hatch)" stroke="none"/>
+      <ellipse rx="66" ry="18" fill="#ffebc7"/>
+      <ellipse rx="47" ry="10" fill="#bba08a" stroke-width="2"/>
+      <path d="M-51 31l22 5" stroke="#db2819" stroke-width="7"/>
+      <path d="M-22 37h13" stroke-width="5"/>
+    </g>
+    <g id="server">
+      <use xlink:href="#disk" y="21"/><use xlink:href="#disk" y="-20"/><use xlink:href="#disk" y="-61"/>
+    </g>
+  </defs>
+  <rect width="1200" height="424" fill="#121421"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" text-anchor="middle">
+
+  <path d="M0 0h620l-33 74H0Z" fill="#ffe2b8"/><path d="M627 0h573v74H594Z" fill="#ff5036"/>
+  <text x="300" y="51" font-size="40" fill="#121421">On each network</text><text x="900" y="51" font-size="40" fill="#121421">From the lab</text>
+  <g transform="translate(0 166)">
+  <use xlink:href="#server" transform="translate(107 0) scale(0.84)"/>
+  <text x="357" y="13" font-size="43" fill="#ffe2b8">10.77.0.2</text>
+  <path d="M492 0h186" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M492 0h186" stroke="#ffac76" stroke-width="2" fill="none"/>
+  <path fill="#ff5036" d="M664-17l29 17-29 17z"/>
+  <text x="931" y="-12" font-size="37" fill="#c3c6d6">db.lab.mesh</text>
+  <text x="931" y="43" font-size="45" fill="#ffe2b8">10.77.0.2</text>
+  </g>
+<g transform="translate(0 335)">
+  <use xlink:href="#server" transform="translate(107 0) scale(0.84)"/>
+  <text x="357" y="13" font-size="43" fill="#ffe2b8">10.77.0.2</text>
+  <path d="M492 0h47l12-24 13 47 15-54 13 31h86" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M492 0h47l12-24 13 47 15-54 13 31h86" stroke="#ffac76" stroke-width="2" fill="none"/>
+  <path fill="#ff5036" d="M664-17l29 17-29 17z"/>
+  <text x="931" y="-12" font-size="37" fill="#c3c6d6">db.work.mesh</text>
+  <text x="931" y="43" font-size="45" fill="#ffe2b8">10.<tspan fill="#ff6447">99</tspan>.0.2</text>
+  </g>
+  <path d="M24 247h1152" stroke="#525469" stroke-width="2"/>
+  </g>
+</svg>

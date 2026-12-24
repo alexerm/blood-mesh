@@ -19,10 +19,11 @@ as it needs them.
 
 ## Open your agent in one tab and its work in the next
 
-Ask a coding agent to fix the checkout page. Open its private dashboard at
-`agent.home.mesh:8080` to follow along. In the next tab, open
-`agent.home.mesh:3000` and try the fix yourself. Both services run in the
-cloud sandbox. Both stay off the public internet.
+Ask a coding agent to fix the checkout page. Follow along in its private
+dashboard, then try the fix in your browser. Both tabs reach the same
+cloud sandbox over Mesh. Both services stay off the public internet.
+
+![A laptop opens the agent dashboard at agent.home.mesh:8080 and the checkout preview at agent.home.mesh:3000 on one private sandbox.](art/sandbox.svg)
 
 **Set up the sandbox template once.** Include Mesh in the image and mount a
 ticket at boot. Every new sandbox joins with its own keys, name and private
@@ -156,6 +157,8 @@ Pick the office Linux machine as your [exit gateway](OPERATIONS.md#send-internet
 and your public IPv4 traffic leaves from the office. Switch to your home
 gateway when you want to browse from home.
 
+![From hotel Wi-Fi, select the office gateway so websites see your office IP, or the home gateway so they see your home IP.](art/exits.svg)
+
 Scan an invitation on [Android](android/README.md) and tap **Exit gateway**.
 On [Linux or macOS](#join-a-network), use `mesh exit DIR NAME` with the full tunnel.
 
@@ -165,6 +168,8 @@ Your lab and office both use `10.77.0.0/16`. Keep both address ranges and
 both sets of admins. [Set up aliases on a Linux gateway](OPERATIONS.md#bridge-two-networks)
 and have both owners approve the routes. Now you can reach `db.work.mesh`
 from the lab, even if a lab machine has the same IP.
+
+![Both databases use 10.77.0.2. In the lab, db.lab.mesh resolves to 10.77.0.2 and db.work.mesh resolves to the alias 10.99.0.2.](art/bridge.svg)
 
 ## Try a local network
 

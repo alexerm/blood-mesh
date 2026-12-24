@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="442" viewBox="0 0 1200 442" role="img" aria-labelledby="title desc">
+  <title id="title">Two tabs, one private sandbox</title>
+  <desc id="desc">The laptop opens the agent on port 8080 and the checkout preview on port 3000 of the same sandbox.</desc>
+  <defs>
+    <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.25" fill="#141522"/>
+    </pattern>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path d="M1 0v7" stroke="#131421" stroke-width="2"/>
+    </pattern>
+    <g id="laptop" stroke="#111320" stroke-width="4" stroke-linejoin="round">
+      <path fill="#778098" d="M-65 29l8-70 9-6h109l-8 76 25 14-9 8H-72l-6-9z"/>
+      <path fill="#ffe1b4" d="M-60 29l8-76H62l-8 76z"/>
+      <path fill="#171a28" d="M-50 20l6-58H52l-6 58z"/>
+      <path d="M-42-34H48l-4 50z" fill="#303345" stroke="none"/>
+      <path fill="none" stroke="#ff4832" stroke-width="5" d="M-40-7h20l6-11 7 24 9-36L9 0l6-7h24"/>
+      <path fill="#ffe1b4" d="M-60 29H54l24 14H-78z"/>
+      <path fill="url(#hatch)" stroke="none" d="M-51 31H45l12 8H-62z"/>
+      <path d="M-12 44h27" stroke="#f34733"/>
+    </g>
+    <g id="scout" stroke="#10121f" stroke-width="4">
+      <path d="M-38-25l-26-17-12 6 22 23m16 39-26 16-12-6 22-23" fill="#8990a1"/>
+      <rect x="-76" y="-13" width="39" height="26" rx="4" fill="#f3c995"/>
+      <path d="M-66-12v24m7-24v24" stroke-width="3"/>
+      <ellipse cx="0" cy="0" rx="57" ry="51" fill="#ffe0b0"/>
+      <path d="M-54-9Q-14 40 54 7Q41 55-5 50Q-50 45-54-9" fill="#9d8272" stroke="none"/>
+      <path d="M-54-9Q-14 40 54 7Q41 55-5 50Q-50 45-54-9" fill="url(#dots)" stroke="none"/>
+      <path d="M-7-48Q-46-5-13 47M6-49Q-32-2 0 49" stroke="#f43920" stroke-width="8" fill="none"/>
+      <ellipse cx="30" cy="-2" rx="32" ry="39" fill="#9d8b7b"/>
+      <ellipse cx="33" cy="-3" rx="27" ry="33" fill="#181926"/>
+      <ellipse cx="39" cy="-4" rx="15" ry="20" fill="#ef3728"/>
+      <ellipse cx="43" cy="-8" rx="8" ry="11" fill="#fff2cd" stroke="none"/>
+      <circle cx="-38" cy="-8" r="7" fill="#747887"/>
+      <path d="M-46 11l13 7m-9-1 10 6" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="1200" height="442" fill="#121421"/>
+  <g font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" text-anchor="middle">
+
+  <path d="M165 210h55q30 0 30-30v-46q0-30 30-30h642q30 0 30 30v46q0 30 30 30h80M250 180v100q0 30 30 30h642q30 0 30-30V180" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M165 210h55q30 0 30-30v-46q0-30 30-30h642q30 0 30 30v46q0 30 30 30h80M250 180v100q0 30 30 30h642q30 0 30-30V180" stroke="#ffac76" stroke-width="2" fill="none"/>
+  <use xlink:href="#laptop" transform="translate(130 210) scale(1.22)"/><use xlink:href="#scout" transform="translate(1060 210) scale(1.24)"/>
+  <text x="129" y="331" font-size="36" fill="#ffe2b8">Laptop</text><text x="1062" y="331" font-size="36" fill="#ffe2b8">Sandbox</text>
+  <g transform="translate(321 28)">
+    <path d="M0 56V0h201l27 56H558v103H0Z" fill="#ffe2b8"/>
+    <path d="M7 62h544v90H7z" fill="#242737"/>
+    <text x="105" y="41" font-size="36" fill="#121421">Agent</text>
+    <text x="279" y="120" font-size="42" fill="#ffe2b8">agent.home.mesh:8080</text>
+  </g>
+<g transform="translate(321 234)">
+    <path d="M0 56V0h235l27 56H558v103H0Z" fill="#ff5036"/>
+    <path d="M7 62h544v90H7z" fill="#242737"/>
+    <text x="125" y="41" font-size="36" fill="#121421">Checkout</text>
+    <text x="279" y="120" font-size="42" fill="#ffe2b8">agent.home.mesh:3000</text>
+  </g>
+  </g>
+</svg>
