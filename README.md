@@ -17,13 +17,13 @@ as it needs them.
 > **Source alpha for Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
 > [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
 
-## Open your agent in one tab and its work in the next
+## Run your AI agent in the cloud. Work with it like it’s on your laptop.
 
-Ask a coding agent to fix the checkout page. Follow along in its private
-dashboard, then try the fix in your browser. Both tabs reach the same
-cloud sandbox over Mesh. Both services stay off the public internet.
+Ask the agent for a change in one window and try it in the next.
+Blood Mesh connects your browser to the agent and its live preview
+inside the same remote sandbox. Both stay off the public internet.
 
-![A laptop opens the agent dashboard at agent.home.mesh:8080 and the checkout preview at agent.home.mesh:3000 on one private sandbox.](art/sandbox.svg)
+![On a laptop, the user asks the agent to add a red Buy button. The shop preview shows the new button. An encrypted Blood Mesh connection links both windows to the agent and app in a remote sandbox.](art/sandbox.svg)
 
 **Set up the sandbox template once.** Include Mesh in the image and mount a
 ticket at boot. Every new sandbox joins with its own keys, name and private
