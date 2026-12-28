@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +40,7 @@ type network struct {
 	conn   net.Conn
 	cancel context.CancelFunc
 	dns    netip.Addr
+	failed chan error
 }
 
 func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
@@ -59,13 +61,24 @@ func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
 	d[2] = 255
 	d[3] = 253
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &network{stack: s, link: link, conn: conn, cancel: cancel, dns: netip.AddrFrom4(d)}
+	n := &network{stack: s, link: link, conn: conn, cancel: cancel, dns: netip.AddrFrom4(d), failed: make(chan error, 1)}
+	fail := func(err error) {
+		select {
+		case n.failed <- err:
+		default:
+		}
+	}
 	go func() {
 		defer cancel()
 		b := make([]byte, 65535)
 		for {
 			size, err := conn.Read(b)
+			if errors.Is(err, syscall.ENOBUFS) {
+				time.Sleep(time.Millisecond)
+				continue
+			}
 			if err != nil {
+				fail(fmt.Errorf("mesh packet read: %w", err))
 				return
 			}
 			if size < 20 || b[0]>>4 != 4 {
@@ -85,9 +98,16 @@ func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
 			}
 			view := p.ToView()
 			_, err := conn.Write(view.AsSlice())
+			if errors.Is(err, syscall.ENOBUFS) {
+				// A full Unix datagram queue can recover as soon as the peer reads.
+				// Retry once, then let the transport handle a dropped packet.
+				time.Sleep(time.Millisecond)
+				_, err = conn.Write(view.AsSlice())
+			}
 			view.Release()
 			p.DecRef()
-			if err != nil {
+			if err != nil && !errors.Is(err, syscall.ENOBUFS) {
+				fail(fmt.Errorf("mesh packet write: %w", err))
 				return
 			}
 		}
@@ -248,6 +268,13 @@ func socketPair() (net.Conn, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if runtime.GOOS == "darwin" {
+		// The default 4 KiB queue holds just three full mesh packets.
+		// Keep the system default if local limits prevent enlargement.
+		for _, fd := range fds {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 256<<10)
+		}
+	}
 	a := os.NewFile(uintptr(fds[0]), "userspace")
 	b := os.NewFile(uintptr(fds[1]), "mesh")
 	conn, err := net.FileConn(a)
@@ -407,6 +434,8 @@ func run() error {
 	select {
 	case <-sig:
 		return nil
+	case err := <-n.failed:
+		return err
 	case err := <-exited:
 		exited <- err
 		if err == nil {
