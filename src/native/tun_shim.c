@@ -66,11 +66,47 @@ static int android_tun(const uint8_t *name, size_t n) {
 }
 #endif
 
+#ifdef __APPLE__
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <net/if_utun.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/sys_domain.h>
+
+/* The Mac helper opens the device and owns its routes. Keep the four-byte
+   utun packet header in io_mac.c by leaving bm_raw_fd unset. */
+static int inherited_utun(void) {
+  const int fd = 3;
+  int type;
+  struct sockaddr_ctl peer = {0};
+  struct ctl_info info = {.ctl_name = UTUN_CONTROL_NAME};
+  char name[IFNAMSIZ];
+  socklen_t len = sizeof type, size = sizeof peer, n = sizeof name;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_DGRAM ||
+      getpeername(fd, (struct sockaddr *)&peer, &size) || size != sizeof peer ||
+      peer.sc_family != AF_SYSTEM || peer.ss_sysaddr != AF_SYS_CONTROL ||
+      ioctl(fd, CTLIOCGINFO, &info) || peer.sc_id != info.ctl_id ||
+      getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, name, &n) ||
+      n < 6 || n > sizeof name || name[n-1] || memcmp(name, "utun", 4)) return -1;
+  for (size_t i = 4; i < n-1; ++i) {
+    if (name[i] < '0' || name[i] > '9') return -1;
+  }
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+  return fd;
+}
+#endif
+
 int bm_packet_fd(const uint8_t *spec, size_t n) {
 #ifdef __linux__
   if (n > 7 && !memcmp(spec, "fd:vpn:", 7)) return android_tun(spec + 7, n - 7);
 #endif
   if (n < 4 || n > 13 || memcmp(spec, "fd:", 3) || geteuid() == 0) return -1;
+#ifdef __APPLE__
+  if (n == sizeof("fd:utun:3") - 1 && !memcmp(spec, "fd:utun:3", n)) return inherited_utun();
+#endif
   int fd = 0;
   for (size_t i = 3; i < n; ++i) {
     int digit = spec[i] - '0';
@@ -90,12 +126,6 @@ int bm_packet_fd(const uint8_t *spec, size_t n) {
 }
 
 #if defined(__APPLE__)
-#include <arpa/inet.h>
-#include <net/if_utun.h>
-#include <sys/ioctl.h>
-#include <sys/kern_control.h>
-#include <sys/socket.h>
-#include <sys/sys_domain.h>
 
 /* Opens the device `utunN`, or the next free one for `utun`. It disappears when the descriptor closes. */
 int bm_tun_open(const uint8_t *name, size_t n) {
