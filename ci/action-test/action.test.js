@@ -83,6 +83,45 @@ test('obtains OIDC with the audience, sends raw ticket to mesh, verifies TCP and
   await cleanup(dir(f), f.io);
 });
 
+test('rootless apps bind the ticket to a fresh key, check HTTPS and clean up without sudo', async () => {
+  const f = fixture();
+  f.env.INPUT_ROOTLESS = 'true';
+  f.env.INPUT_POLICY = 'build';
+  f.env.INPUT_TARGET_HOST = 'app.test.example';
+  f.env.INPUT_TARGET_PORT = '443';
+  f.env.GITHUB_ENV = path.join(f.env.RUNNER_TEMP, 'env');
+  const profile = Buffer.from('signed bytes');
+  const signature = Buffer.from('signature');
+  f.io.keygen = (mesh, data) => {
+    fs.mkdirSync(data);
+    return 'aa'.repeat(32) + 'bb'.repeat(32);
+  };
+  const request = f.io.request;
+  f.io.request = async (url, opts) => {
+    if (url.pathname !== '/v1/join') return request(url, opts);
+    assert.equal(opts.headers['X-Mesh-Apps'], 'bb'.repeat(32));
+    return Buffer.from(JSON.stringify({ticket: Buffer.alloc(148).toString('base64'),
+      profile: profile.toString('base64'), signature: signature.toString('base64')}));
+  };
+  f.io.start = () => assert.fail('unexpected privileged launcher');
+  const calls = [];
+  f.io.command = (program, args, home) => {
+    assert.equal(program, '/trusted/mesh');
+    calls.push(args[0]);
+    if (args[0] === 'explain') {
+      assert.equal(home, dir(f));
+      assert.equal(args[1], 'https://app.test.example:443');
+      assert.deepEqual(fs.readFileSync(path.join(home, 'device/apps.json')), profile);
+      assert.deepEqual(fs.readFileSync(path.join(home, 'device/apps.json.sig')), signature);
+    }
+  };
+  await main(f.env, f.io);
+  assert.deepEqual(calls, ['join', 'explain']);
+  assert.equal(fs.readFileSync(f.env.GITHUB_ENV, 'utf8'), 'MESH_HOME=' + dir(f) + '\n');
+  await cleanup(dir(f), f.io);
+  assert.ok(!fs.existsSync(dir(f)));
+});
+
 for (const stage of ['oidc', 'broker', 'join', 'start', 'reachability']) {
   test(`cleans up after ${stage} fails`, async () => {
     const f = fixture();

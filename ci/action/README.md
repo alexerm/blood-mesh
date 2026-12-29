@@ -37,6 +37,31 @@ jobs:
 
 `interface` defaults to `mesh0`; choose a unique Linux interface on a shared runner. `timeout-seconds` defaults to 30 and accepts 1-300. Device names must be unique among simultaneous jobs and valid mesh names. The TCP check confirms that the specified port accepts a connection; it does not authenticate the service.
 
+## Rootless private apps
+
+Use a disposable Linux job with its own network namespace, curl, the installed
+mesh CLI and its companion binaries. Isolate other jobs from its loopback
+listener and device key. Keep cloud credentials and alternate private routes
+outside this job. The owner grants the signed CI policy access to a service
+through an isolated gateway listener.
+
+Set `rootless: 'true'`, `mesh-path: /opt/blood-mesh/bin/mesh` and use the
+approved app hostname and HTTPS port as `target-host` and `target-port`.
+Keep the policy, broker, audience, coordinator and device inputs above.
+This mode creates fresh keys, exchanges the OIDC token for a ticket and a
+device-bound app profile, then probes HTTPS with certificate validation.
+The probe sends HEAD to the origin root. A redirect confirms reachability
+only. Interface and TCP timeout settings apply to the privileged mode.
+
+The action exports MESH_HOME for subsequent job steps. Run
+`mesh run --as backend-tests -- playwright test` with the CLI and Playwright
+on PATH in a writable Chromium project. Use the default playwright.config
+filename. Each command starts its own local proxy and stops it on exit.
+Run commands sequentially per device. Other commands receive ALL_PROXY
+and MESH_PROXY with a socks5h URL and must support proxy-side DNS.
+Use `mesh explain https://app.test.example` for a sanitized status report.
+The post step releases the ticket and deletes the job profile.
+
 The policy test uses OpenSSL and a local HTTPS server. For the mocked runner tests, create a new empty directory and pass its absolute path as `ACTION_TEST_DIR`.
 
 ```sh

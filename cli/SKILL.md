@@ -20,6 +20,21 @@ device as the target. Copy the printed inputs to the GitHub Action and grant
 id-token: write. Run the same owner service for devices and jobs. The action
 releases each ticket at shutdown. The default ticket expires after 15 minutes.
 
+For private apps use mesh app setup --help on the owner and mesh app pair
+--help on the approved gateway. Compare the offered service names, ports,
+resolver and destination networks before pairing. Keep mesh app refresh
+--dir DEVICE running alongside the gateway. Grant an isolated workflow access
+with mesh app grant web-test --environment test --to build --port 443 --ttl 1h.
+Use mesh app revoke web-test --environment test --to build to withdraw it.
+
+On an isolated Linux job set rootless: true in the GitHub Action and use the
+installed mesh CLI as mesh-path. Check mesh explain https://app.test.example
+and run mesh run --as build -- playwright test with a Chromium project.
+The signed subject selects the workflow. Each job needs its own network
+namespace and separate credentials. For an enrolled device use mesh app
+profile NAME --output apps.json on the owner and copy both apps.json and
+apps.json.sig into the device directory over a private channel.
+
 Check mesh enrollment status --devices --json and mesh audit --json.
 Close new admissions with mesh enrollment close NAME. On a device,
 mesh status reports enrollment and mesh doctor --check HOST:PORT tests

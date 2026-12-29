@@ -28,6 +28,10 @@ inputs:
   target-port:
     description: TCP port to verify
     required: true
+  rootless:
+    description: Use an installed mesh CLI and signed app profile in an isolated Linux job. Probe HTTPS through the gateway.
+    required: false
+    default: 'false'
   interface:
     description: Linux TUN interface name
     required: false

@@ -252,6 +252,17 @@ def main():
         argv[:1] == ["status"] and (len(argv) == 1 or argv[1].startswith("-"))
     ):
         raise SystemExit(device_status.show(HOME, CORE, argv))
+    if argv[:1] in (["app"], ["run"], ["explain"]):
+        if not HOME.is_absolute() or HOME == Path("/") or HOME.is_symlink():
+            raise ValueError("set MESH_HOME to an absolute private directory")
+        HOME.mkdir(parents=True, exist_ok=True)
+        if HOME.stat().st_uid != os.getuid() or HOME.stat().st_mode & 0o022:
+            raise ValueError("MESH_HOME must be private and owned by you")
+        if argv[0] == "app":
+            import apps
+            raise SystemExit(apps.main(argv[1:]))
+        import worker
+        raise SystemExit(worker.main(argv, DEVICE, CORE, LIB / "mesh-rootless"))
     advanced = [
         "setup",
         "skill",
@@ -322,6 +333,9 @@ def main():
     sub.add_parser("remove").add_argument("name")
     sub.add_parser("status")
     sub.add_parser("doctor")
+    sub.add_parser("app", help="manage private application access")
+    sub.add_parser("run", help="launch a command with a signed private app profile")
+    sub.add_parser("explain", help="check a private HTTPS service through its gateway")
     client = sub.add_parser("enroll", help="redeem an invitation on this device")
     client.add_argument("invitation", type=Path)
     auth = client.add_mutually_exclusive_group()

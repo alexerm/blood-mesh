@@ -58,8 +58,15 @@ async function request(url, { pin, ...options } = {}) {
   });
 }
 
-function command(program, args) {
-  const result = spawnSync(program, args, { stdio: 'ignore', timeout: 40000 });
+function keygen(mesh, data) {
+  const result = spawnSync(mesh, ['keygen', data], { encoding: 'utf8', timeout: 10000 });
+  if (result.status !== 0) throw new Error('Key generation failed');
+  return result.stdout.trim();
+}
+
+function command(program, args, home) {
+  const result = spawnSync(program, args, { stdio: 'ignore', timeout: 60000,
+    env: home ? { ...process.env, MESH_HOME: home } : process.env });
   if (result.error || result.status !== 0) throw new Error('Command failed');
 }
 
@@ -84,7 +91,7 @@ function connect(host, port) {
   });
 }
 
-const defaults = { request, command, start, connect, sleep: ms => new Promise(r => setTimeout(r, ms)), platform: os.platform(), procExists: fs.existsSync, readProc: p => fs.readFileSync(p) };
+const defaults = { request, command, keygen, start, connect, sleep: ms => new Promise(r => setTimeout(r, ms)), platform: os.platform(), procExists: fs.existsSync, readProc: p => fs.readFileSync(p) };
 const input = (env, name) => (env[`INPUT_${name.toUpperCase()}`] ?? env[`INPUT_${name.replaceAll('-', '_').toUpperCase()}`] ?? '').trim();
 
 function requestFailure(message, cause) {
@@ -113,6 +120,10 @@ async function main(env = process.env, overrides = {}) {
   const host = input(env, 'target-host');
   const port = Number(input(env, 'target-port'));
   const tun = input(env, 'interface') || 'mesh0';
+  const rootless = input(env, 'rootless') === 'true';
+  if (!['', 'false', 'true'].includes(input(env, 'rootless')) ||
+      (rootless && (!policy || !env.GITHUB_ENV || !/^[a-zA-Z0-9.-]+$/.test(host) ||
+        net.isIP(host) || /[\r\n]/.test(server)))) throw new Error('Invalid action inputs');
   const timeout = Number(input(env, 'timeout-seconds') || '30');
   if (!audience || !input(env, 'mesh-path') || !server || !name || !host || !Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(timeout) || timeout < 1 || timeout > 300 || !/^[a-zA-Z0-9_.-]{1,15}$/.test(tun)) throw new Error('Invalid action inputs');
   if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || !env.GITHUB_STATE || !env.RUNNER_TEMP) throw new Error('GitHub OIDC and runner environment are required');
@@ -137,9 +148,19 @@ async function main(env = process.env, overrides = {}) {
     let ticket;
     const headers = { Authorization: `Bearer ${response.value}` };
     if (policy) headers['X-Mesh-Policy'] = policy;
+    if (rootless) {
+      const card = io.keygen(mesh, data);
+      if (!/^[a-f0-9]{128}$/.test(card)) throw new Error('Invalid device card');
+      headers['X-Mesh-Apps'] = card.slice(64);
+    }
     try { ticket = await io.request(new URL('/v1/join', broker), { method: 'POST', headers, pin, minVersion: 'TLSv1.3' }); }
     catch (error) { throw requestFailure('Ticket broker request failed', error); }
     if (!ticket.length) throw new Error('Ticket broker returned an empty ticket');
+    let bundle;
+    if (rootless) {
+      bundle = JSON.parse(ticket.toString('utf8'));
+      ticket = Buffer.from(bundle.ticket, 'base64');
+    }
     if (policy && ticket.length !== 148) throw new Error('Ticket broker returned an invalid ticket');
     if (policy) {
       const secret = crypto.createHash('sha256').update(ticket).digest('hex');
@@ -149,6 +170,16 @@ async function main(env = process.env, overrides = {}) {
     try { io.command(mesh, ['join', data, server, ticketPath, name]); }
     catch { throw new Error('mesh join failed'); }
     fs.unlinkSync(ticketPath);
+    if (rootless) {
+      for (const [file, value] of [['apps.json', bundle.profile], ['apps.json.sig', bundle.signature]]) {
+        if (typeof value !== 'string' || !value) throw new Error('Missing app profile');
+        fs.writeFileSync(path.join(data, file), Buffer.from(value, 'base64'), { flag: 'wx', mode: 0o600 });
+      }
+      fs.writeFileSync(path.join(data, 'endpoint'), server + '\n', { flag: 'wx', mode: 0o600 });
+      io.command(mesh, ['explain', 'https://' + host + ':' + port], dir);
+      fs.appendFileSync(env.GITHUB_ENV, 'MESH_HOME=' + dir + '\n');
+      return;
+    }
     // The shell records its PID and then becomes mesh. The post step checks its command line before signalling it.
     const launcher = io.start('sudo', ['-n', '--', 'sh', '-c', 'echo $$ > "$1"; shift; exec "$@"', 'mesh-start', path.join(dir, 'pid'), mesh, 'up', data, server, tun]);
     if (!launcher) throw new Error('Could not start mesh');
