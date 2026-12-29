@@ -374,6 +374,21 @@ func run() error {
 		defer l.Close()
 		fs = append(fs, forward{l, host, uint16(n)})
 	}
+	var profile []byte
+	if *apps != "" {
+		profile, err = verifiedRecord(*mesh, *dir, *apps)
+		if err != nil {
+			return err
+		}
+		id, e := ownID(*mesh, *dir)
+		if e != nil {
+			return e
+		}
+		mode, err = workerPin(profile, id)
+		if err != nil {
+			return err
+		}
+	}
 	conn, child, err := socketPair()
 	if err != nil {
 		return err
@@ -409,7 +424,7 @@ func run() error {
 	if *apps != "" {
 		appContext, stopApps := context.WithCancel(context.Background())
 		defer stopApps()
-		dial, err = workerDial(appContext, *mesh, *dir, *apps, n)
+		dial, err = workerDial(appContext, *mesh, *dir, profile, n)
 		if err != nil {
 			return err
 		}

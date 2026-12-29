@@ -260,6 +260,7 @@ class Enrollment(unittest.TestCase):
                 self.store.join("build", "oidc", peer)
         profile = json.loads(base64.b64decode(job["profile"]))
         self.assertEqual(profile["Peer"], peer)
+        self.assertEqual(profile["GatewayID"], self.gateway[64:])
         self.assertEqual(profile["Peer"], self.run_core("app-id", self.home / "job"))
 
         def snapshot():

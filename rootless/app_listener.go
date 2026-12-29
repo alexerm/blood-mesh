@@ -73,16 +73,15 @@ func ownID(mesh, dir string) (string, error) {
 // exactly the same verified profile and dialer as the SOCKS listener.
 var nativeApps func(context.Context, string, string, []byte, dialFunc) error
 
-func workerDial(ctx context.Context, mesh, dir, path string, n *network) (dialFunc, error) {
-	data, e := verifiedRecord(mesh, dir, path)
-	if e != nil {
-		return nil, e
+func workerPin(data []byte, id string) (string, error) {
+	var profile struct{ Peer, GatewayID string }
+	if json.Unmarshal(data, &profile) != nil || profile.Peer != id || !appIdentity(id) || !appIdentity(profile.GatewayID) || profile.GatewayID == id {
+		return "", errAppConfig
 	}
-	id, e := ownID(mesh, dir)
-	var profile struct{ Peer string }
-	if e != nil || json.Unmarshal(data, &profile) != nil || profile.Peer != id {
-		return nil, errAppConfig
-	}
+	return "workerfd:3:" + profile.GatewayID, nil
+}
+
+func workerDial(ctx context.Context, mesh, dir string, data []byte, n *network) (dialFunc, error) {
 	dial, err := appDialer(data, n)
 	if err == nil && nativeApps != nil {
 		err = nativeApps(ctx, mesh, dir, data, dial)

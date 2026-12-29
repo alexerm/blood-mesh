@@ -442,12 +442,16 @@ class Owner:
 
     def profile(self, db, subject, job=None):
         entries, protected, active = [], set(), set()
+        gateway = None
         peer = job["Peer"] if job else None
         for row in db.execute("SELECT * FROM app_env WHERE refresh IS NOT NULL"):
             offer = self.binding(row)
             for grant in self.grants(db, offer):
                 if grant["Subject"] != subject or (grant["Peer"] is None) != bool(job):
                     continue
+                if gateway is not None and gateway != offer["Gateway"]:
+                    raise ValueError("use a separate worker profile for each gateway")
+                gateway = offer["Gateway"]
                 actual = self.access(offer, job["Name"] if job else subject)
                 if actual != ("ticket" if job else grant["Peer"]):
                     raise ValueError("worker identity changed")
@@ -490,7 +494,7 @@ class Owner:
             )
         )
         return self.sign(
-            dict(Subject=subject, Peer=peer, Protected=sorted(protected), Apps=entries)
+            dict(Subject=subject, Peer=peer, GatewayID=gateway, Protected=sorted(protected), Apps=entries)
         )
 
     def job(self, db, subject, name, peer, expiry, ticket):

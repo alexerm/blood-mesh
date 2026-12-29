@@ -68,3 +68,17 @@ func TestRecordPublication(t *testing.T) {
 		t.Fatal("failed to load completed record", err)
 	}
 }
+
+func TestWorkerPin(t *testing.T) {
+	peer := strings.Repeat("a", 64)
+	gateway := strings.Repeat("b", 64)
+	profile := []byte(`{"Peer":"` + peer + `","GatewayID":"` + gateway + `"}`)
+	if pin, err := workerPin(profile, peer); err != nil || pin != "workerfd:3:"+gateway {
+		t.Fatal(pin, err)
+	}
+	for _, bad := range [][]byte{[]byte("{}"), []byte(`{"Peer":"` + peer + `"}`), profile} {
+		if _, err := workerPin(bad, gateway); err == nil {
+			t.Fatal("unbound profile")
+		}
+	}
+}
