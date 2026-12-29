@@ -364,8 +364,49 @@ def launch(argv, device, core, helper, path):
             return supervise(cmd, env, child)
 
 
+@contextmanager
+def reap_workload():
+    if sys.platform != "linux":
+        yield
+        return
+
+    # A browser can start another session. Adopt orphaned descendants even
+    # when they leave the command's process group.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    get_subreaper, set_subreaper = 37, 36
+    previous = ctypes.c_int()
+
+    def prctl(option, value):
+        if libc.prctl(option, value, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "worker subreaper unavailable")
+
+    def children():
+        return set(map(int, Path("/proc/thread-self/children").read_text().split()))
+
+    existing = children()
+    prctl(get_subreaper, ctypes.byref(previous))
+    prctl(set_subreaper, 1)
+    try:
+        yield
+    finally:
+        try:
+            # Reaping one generation can adopt the next. Leave the proxy
+            # and any children that predate the workload to their owners.
+            while pending := children() - existing:
+                for pid in pending:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+        finally:
+            prctl(set_subreaper, previous.value)
+
+
 def supervise(cmd, env, child):
-    with sp.Popen(cmd, env=env, start_new_session=True) as proc:
+    with reap_workload(), sp.Popen(cmd, env=env, start_new_session=True) as proc:
         try:
             while child.poll() is None:
                 try:

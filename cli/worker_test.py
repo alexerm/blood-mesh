@@ -1,4 +1,5 @@
 import json
+import sys
 
 from pathlib import Path
 import subprocess as sp
@@ -191,6 +192,70 @@ time.sleep(30)
             with helper.sock:
                 helper.sock.settimeout(2)
                 self.assertEqual(helper.sock.recv(1), b"")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux child subreaper")
+    def test_detached_grandchild_reaped_on_exit_and_proxy_loss(self):
+        import os
+        import signal
+        import socket
+        import sys
+
+        for lost in (True, False):
+            with (
+                self.subTest(lost=lost),
+                tempfile.TemporaryDirectory() as tmp,
+                socket.socket(socket.AF_UNIX) as server,
+            ):
+                endpoint = str(Path(tmp) / "ready")
+                server.bind(endpoint)
+                server.listen()
+                server.settimeout(4)
+
+                class Helper:
+                    sock = None
+
+                    def poll(self):
+                        if self.sock is None:
+                            self.sock, _ = server.accept()
+                            self.pid = int(self.sock.recv(32))
+                        return 1 if lost else None
+
+                helper = Helper()
+                command = [
+                    sys.executable,
+                    "-c",
+                    """
+import subprocess, sys
+p = subprocess.Popen([sys.executable, '-c', '''
+import socket, sys, os, time
+s=socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(str(os.getpid()).encode())
+time.sleep(20)
+''', sys.argv[1]], start_new_session=True)
+if sys.argv[2] == "True":
+    p.wait()
+""",
+                    endpoint,
+                    str(lost),
+                ]
+                try:
+                    if lost:
+                        with self.assertRaises(RuntimeError):
+                            worker.supervise(command, os.environ, helper)
+                    else:
+                        self.assertEqual(
+                            worker.supervise(command, os.environ, helper), 0
+                        )
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(helper.pid, 0)
+                finally:
+                    if helper.sock:
+                        helper.sock.close()
+                        try:
+                            os.kill(helper.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_worker_drops_gateway_credentials(self):
         env = worker.job_environment(
