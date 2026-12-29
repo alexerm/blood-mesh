@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -52,7 +53,9 @@ class Enrollment(unittest.TestCase):
         return self.run_core("keygen", self.home / name)
 
     def setup_gateway(self):
-        return self.owner.setup("test", "gw", 9443, self.services, False, None)
+        return self.owner.setup(
+            "test", "gw", 9443, self.services, "nonproduction", None
+        )
 
     def pair(self, invite):
         return json.loads(
@@ -144,6 +147,124 @@ class Enrollment(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.owner.setup("production", "gw", 9443, self.services, False, None)
 
+    def test_removal_expiry_reuse_and_stale_grants(self):
+        paired = self.pair(self.setup_gateway())
+        self.run_core("policy-segment", self.admin, "apps", "gw:tcp/9443")
+
+        def add(name, key):
+            card = self.card(key)
+            self.run_core("add", self.admin, name, card, "apps")
+            self.owner.grant("test", "web", name, 443, 60)
+            return card
+
+        def peers():
+            record = self.store.claim(
+                apps.gateway_request(CORE, self.home / "gw", paired["token"])
+            )
+            return [
+                g["Peer"]
+                for g in json.loads(base64.b64decode(json.loads(record)["profile"]))[
+                    "Grants"
+                ]
+            ]
+
+        survivor = add("live", "live")[64:]
+        add("old", "old")
+        self.run_core("segments", self.admin, "old", "main")
+        self.assertEqual(peers(), [survivor])
+        self.store.remove("old")
+        self.assertEqual(peers(), [survivor])
+        expired = add("old", "expired")
+        with self.store.db() as db:
+            db.execute(
+                "INSERT INTO claims(policy,slot,card,name,deadline,state) VALUES('lab',1,?,'old',1,'approved')",
+                (expired,),
+            )
+        self.store.sweep()
+        with self.store.db() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM app_grants").fetchone()[0], 1
+            )
+        add("old", "gone")
+        self.run_core("revoke", self.admin, "old")
+        self.assertEqual(peers(), [survivor])
+        self.run_core("add", self.admin, "old", self.card("reuse"), "main")
+        self.assertEqual(peers(), [survivor])
+        with self.store.db() as db:
+            db.execute("UPDATE app_grants SET record='{}' WHERE subject='old'")
+        with self.assertRaises((ValueError, KeyError)):
+            peers()
+
+    def test_production_receipts(self):
+        self.services[0]["Environment"] = "blue"
+        invite = self.owner.setup("blue", "gw", 9443, self.services, "production", None)
+        with self.assertRaises(ValueError):
+            self.pair(invite)
+        self.owner.approve("blue", "gw")
+        self.pair(invite)
+        self.run_core("policy-segment", self.admin, "apps", "gw:tcp/9443")
+        peer = self.card("probe")
+        self.run_core("add", self.admin, "probe", peer, "apps")
+        with self.assertRaises(ValueError):
+            self.owner.grant("blue", "web", "probe", 443, 600)
+        grant = self.owner.grant("blue", "web", "probe", 443, 120, probe=True)
+        with self.store.db() as db:
+            snap = self.owner.snapshot(
+                db, self.owner.binding(db.execute("SELECT * FROM app_env").fetchone())
+            )
+
+        def observation(result, identity):
+            path = self.home / (result + identity)
+            path.write_bytes(
+                apps.encode(
+                    dict(
+                        Gateway=self.gateway[64:],
+                        Service="web",
+                        Environment="blue",
+                        Revision="v1",
+                        Grant=grant["ID"],
+                        Peer=identity,
+                        Result=result,
+                        Issued=int(time.time()),
+                        Generation=snap["Generation"],
+                    )
+                )
+            )
+            self.run_core("app-prove", self.home / "gw", path)
+            return path
+
+        allowed = observation("allowed", peer[64:])
+        denied = observation("denied", peer[64:])
+        other = self.card("other")
+        self.run_core("add", self.admin, "other", other, "apps")
+        with self.store.db() as db:
+            db.execute(
+                "INSERT INTO app_protected VALUES('probe',?,'unrelated.test')",
+                (peer[64:],),
+            )
+            db.execute(
+                "INSERT INTO app_protected VALUES('other',?,'retired.test')",
+                (other[64:],),
+            )
+            signed = self.owner.profile(db, "probe")
+            apps.write_record(self.home / "source.json", signed)
+            for source in ("probe", str(self.home / "source.json")):
+                profile = self.owner.verify(
+                    apps.encode(self.owner.deny_profile(db, "other", source))
+                )
+                self.assertEqual(profile["Peer"], other[64:])
+                self.assertEqual(
+                    profile["Protected"], ["app.test.example", "retired.test"]
+                )
+                self.assertEqual(profile["Apps"][0]["Grant"], grant["ID"])
+        with self.assertRaises(ValueError):
+            self.owner.confirm("blue", allowed, denied, "other")
+        denied = observation("denied", other[64:])
+        self.owner.confirm("blue", allowed, denied, "other")
+        self.owner.grant("blue", "web", "probe", 443, 600)
+        with self.assertRaises(ValueError):
+            self.owner.confirm("blue", allowed, denied, "other")
+
     def test_device_policy_and_retirement(self):
         self.services.append(dict(self.services[0], ID="db", Host="db.test.example"))
         paired = self.pair(self.setup_gateway())
@@ -154,7 +275,9 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(preview["Host"], "app.test.example")
         self.assertEqual(preview["Listener"], 9443)
         with self.store.db() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM app_grants").fetchone()[0], 0)
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM app_grants").fetchone()[0], 0
+            )
         self.owner.grant("test", "web", "device", 443, 60)
         with self.store.db() as db:
             profile = json.loads(
@@ -217,6 +340,20 @@ class Enrollment(unittest.TestCase):
         ]
         self.setup_gateway()
 
+    def test_legacy_production_offer(self):
+        self.pair(self.setup_gateway())
+        with self.store.db() as db:
+            offer = self.owner.verify(
+                db.execute("SELECT offer FROM app_env").fetchone()[0]
+            )
+            del offer["Classification"]
+            offer["Production"] = True
+            db.execute(
+                "UPDATE app_env SET offer=?", (apps.encode(self.owner.sign(offer)),)
+            )
+        with self.assertRaisesRegex(ValueError, "retire"):
+            self.owner.grant("test", "web", "gw", 443, 60)
+
     def test_changed_offer_signature(self):
         invite = self.setup_gateway()
         with self.store.db() as db:
@@ -249,6 +386,8 @@ class Enrollment(unittest.TestCase):
                 ]
             )
         )
+        with self.assertRaisesRegex(ValueError, "enrolled device"):
+            self.owner.grant("test", "web", "build", 443, 60, probe=True)
         self.owner.grant("test", "web", "build", 443, 3600)
         peer = self.card("job")[64:]
         identity = dict(
@@ -276,6 +415,18 @@ class Enrollment(unittest.TestCase):
         after = snapshot()
         self.assertGreater(after["Generation"], first["Generation"])
         self.assertEqual(after["Grants"], [])
+        self.store.release(
+            "build", hashlib.sha256(base64.b64decode(job["ticket"])).hexdigest()
+        )
+        with self.store.db() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM app_jobs").fetchone()[0], 0
+            )
+            self.assertIsNotNone(
+                db.execute(
+                    "SELECT 1 FROM app_used_keys WHERE peer=?", (peer,)
+                ).fetchone()
+            )
 
 
 if __name__ == "__main__":

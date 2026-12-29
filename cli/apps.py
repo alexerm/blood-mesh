@@ -125,6 +125,10 @@ def validate(env, services):
             raise ValueError("supply restricted IPv4 networks")
 
 
+class AccessDenied(ValueError):
+    """The engine refused this worker's access to the listener."""
+
+
 class Owner:
     def __init__(self, store):
         self.store = store
@@ -137,6 +141,8 @@ class Owner:
             [self.store.core, *args], capture_output=True, timeout=15
         )
         if result.returncode:
+            if args[0] == "app-access" and result.returncode > 0:
+                raise AccessDenied("gateway listener access refused")
             raise ValueError("app policy, gateway identity or isolation check failed")
         return result.stdout.decode().strip()
 
@@ -165,7 +171,7 @@ class Owner:
         ).split()
         return peer, address
 
-    def setup(self, env, gateway, listener, services, production, url):
+    def setup(self, env, gateway, listener, services, classification, url):
         validate(env, services)
         networks = sorted({n for s in services for n in s["Networks"]})
         # Use the same private range parser as the gateway's final dial check.
@@ -174,8 +180,8 @@ class Owner:
             ",".join(networks),
             str(ipaddress.IPv4Network(networks[0]).network_address),
         )
-        if env.lower() in ("prod", "production") and not production:
-            raise ValueError("production requires --production")
+        if classification not in ("nonproduction", "production"):
+            raise ValueError("explicit environment classification required")
         if not 1 <= listener <= 65535:
             raise ValueError("invalid listener")
         token = secrets.token_urlsafe(32)
@@ -188,7 +194,7 @@ class Owner:
                 Address=address,
                 Listener=listener,
                 Services=services,
-                Production=production,
+                Classification=classification,
                 Setup=policies.digest(token),
                 Deadline=int(time.time()) + 600,
             )
@@ -206,6 +212,10 @@ class Owner:
 
     def binding(self, row):
         offer = self.verify(row["offer"])
+        if offer.get("Classification") not in ("production", "nonproduction"):
+            raise ValueError(
+                "legacy app offer: retire and pair with an explicit classification"
+            )
         if (
             offer["Environment"] != row["env"]
             or offer["Gateway"] != row["peer"]
@@ -213,6 +223,108 @@ class Owner:
         ):
             raise ValueError("gateway changed")
         return offer
+
+    def approve(self, env, gateway):
+        with policies.locked(self.store.home), self.db() as db:
+            row = db.execute(
+                "SELECT * FROM app_env WHERE env=? AND setup IS NOT NULL", (env,)
+            ).fetchone()
+            if not row:
+                raise ValueError("expected an unpaired environment")
+            offer = self.binding(row)
+            if offer["Name"] != gateway or offer["Classification"] != "production":
+                raise ValueError("production binding mismatch")
+            self.record_check(db, offer, "", {})
+            self.store.event(db, "app.production-approved", env, gateway)
+
+    def record_check(self, db, offer, service, evidence):
+        check = dict(
+            Binding=offer["Setup"],
+            Gateway=offer["Gateway"],
+            Environment=offer["Environment"],
+            Classification=offer["Classification"],
+            Service=service,
+            Evidence=evidence,
+            At=int(time.time()),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO app_checks VALUES(?,?,?)",
+            (offer["Environment"], service, encode(self.sign(check))),
+        )
+        return check
+
+    def checked(self, db, offer, service):
+        row = db.execute(
+            "SELECT record FROM app_checks WHERE env=? AND service=?",
+            (offer["Environment"], service),
+        ).fetchone()
+        if not row:
+            return False
+        check = self.verify(row["record"])
+        return (
+            check["Binding"] == offer["Setup"]
+            and check["Service"] == service
+            and check["Gateway"] == offer["Gateway"]
+            and check["Classification"] == offer["Classification"]
+            and check["Environment"] == offer["Environment"]
+        )
+
+    def confirm(self, env, allow, deny, denied_device):
+        with policies.locked(self.store.home), self.db() as db:
+            row = db.execute(
+                "SELECT * FROM app_env WHERE env=? AND refresh IS NOT NULL", (env,)
+            ).fetchone()
+            if not row:
+                raise ValueError("expected a paired gateway")
+            offer = self.binding(row)
+            snapshot = self.snapshot(db, offer)
+            now = int(time.time())
+            receipts = {}
+            with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+                for result, source in (("allowed", allow), ("denied", deny)):
+                    path = Path(tmp) / result
+                    path.write_bytes(source.read_bytes())
+                    path.with_suffix(".proof").write_bytes(
+                        Path(str(source) + ".proof").read_bytes()
+                    )
+                    self.command("app-proof", offer["Gateway"], path)
+                    obs = read(path)
+                    if (
+                        obs.get("Gateway") != offer["Gateway"]
+                        or obs.get("Environment") != env
+                        or obs.get("Result") != result
+                        or type(obs.get("Issued")) is not int
+                        or not now - 120 < obs["Issued"] <= now + 2
+                        or type(obs.get("Generation")) is not int
+                        or not 0 < obs["Generation"] < snapshot["Generation"]
+                        or not re.fullmatch("[a-f0-9]{64}", obs.get("Peer", ""))
+                    ):
+                        raise ValueError("invalid or stale observation")
+                    receipts[result] = obs
+            yes, no = receipts["allowed"], receipts["denied"]
+            grant = next(
+                (g for g in snapshot["Grants"] if g["ID"] == yes.get("Grant")), None
+            )
+            if (
+                not grant
+                or grant["Peer"] != yes["Peer"]
+                or yes["Peer"] == no["Peer"]
+                or self.access(offer, policies.label(denied_device)) != no["Peer"]
+                or any(
+                    o.get("Service") != grant["Service"]
+                    or o.get("Revision") != grant["Revision"]
+                    or o.get("Grant") != grant["ID"]
+                    or o["Issued"] < grant["Start"]
+                    for o in receipts.values()
+                )
+                or any(
+                    g["Peer"] == no["Peer"] and g["Service"] == grant["Service"]
+                    for g in snapshot["Grants"]
+                )
+            ):
+                raise ValueError("expected an active grant and a separate denied peer")
+            self.store.event(db, "app.verified", env, grant["Service"])
+            return self.record_check(db, offer, grant["Service"], receipts)
 
     def authenticate(self, db, row, request):
         body = dict(request)
@@ -255,6 +367,10 @@ class Owner:
                     offer = self.binding(row)
                     if (
                         offer["Setup"] == key
+                        and (
+                            offer["Classification"] == "nonproduction"
+                            or self.checked(db, offer, "")
+                        )
                         and time.time() < offer["Deadline"]
                         and policies.digest(encode(offer["Services"]).decode())
                         == body.get("consent")
@@ -287,7 +403,7 @@ class Owner:
             raise ValueError("gateway identity changed")
         return peer
 
-    def grant(self, env, service, subject, port, ttl, *, preview=False):
+    def grant(self, env, service, subject, port, ttl, *, preview=False, probe=False):
         policies.label(subject)
         with policies.locked(self.store.home), self.db() as db:
             row = db.execute(
@@ -306,6 +422,15 @@ class Owner:
             )
             if not selected:
                 raise ValueError("service or port outside consent")
+            if probe and not 0 < ttl <= 300:
+                raise ValueError("use a probe lifetime up to five minutes")
+            if offer["Classification"] == "production" and (
+                not self.checked(db, offer, "")
+                or not (preview or probe or self.checked(db, offer, service))
+            ):
+                raise ValueError(
+                    "production requires approval and live probes before regular grants"
+                )
             if db.execute(
                 "SELECT 1 FROM policies WHERE name=? AND closed=0", (subject,)
             ).fetchone():
@@ -322,17 +447,27 @@ class Owner:
                     or self.store.target(subject)
                 ):
                     raise ValueError("expected a dedicated CI policy for this listener")
+                if probe:
+                    raise ValueError("use an enrolled device for a probe")
                 peer = None
             else:
                 peer = self.access(offer, subject)
                 if peer == "ticket":
                     raise ValueError("use an authenticated CI policy")
             if preview:
-                return dict(Subject=subject, Environment=env, Service=service,
-                            Host=selected["Host"], Port=port, LifetimeSeconds=ttl,
-                            Gateway=offer["Name"], Listener=offer["Listener"],
-                            Connector=selected.get("Connector", "native"),
-                            Isolation="mesh rules verified", ExternalAccess="unverified")
+                return dict(
+                    Subject=subject,
+                    Environment=env,
+                    Service=service,
+                    Host=selected["Host"],
+                    Port=port,
+                    LifetimeSeconds=ttl,
+                    Gateway=offer["Name"],
+                    Listener=offer["Listener"],
+                    Connector=selected.get("Connector", "native"),
+                    Isolation="mesh rules verified",
+                    ExternalAccess="unverified",
+                )
             now = int(time.time())
             grant = dict(
                 ID=secrets.token_hex(16),
@@ -377,6 +512,7 @@ class Owner:
             if not db.execute("DELETE FROM app_env WHERE env=?", (env,)).rowcount:
                 raise ValueError("unknown environment")
             db.execute("DELETE FROM app_grants WHERE env=?", (env,))
+            db.execute("DELETE FROM app_checks WHERE env=?", (env,))
             self.store.event(db, "app.retired", env)
 
     def grants(self, db, offer):
@@ -401,8 +537,11 @@ class Owner:
             subject = grant.pop("Subject")
             grant.pop("Binding")
             if grant["Peer"] is not None:
-                if self.access(offer, subject) == grant["Peer"]:
-                    grants.append(grant)
+                try:
+                    if self.access(offer, subject) == grant["Peer"]:
+                        grants.append(grant)
+                except AccessDenied:
+                    continue
                 continue
             rows = db.execute(
                 """SELECT a.record,j.name FROM app_jobs a JOIN jobs j ON a.name=j.name
@@ -419,8 +558,11 @@ class Owner:
                     or job["Expiry"] <= time.time()
                 ):
                     continue
-                if self.access(offer, row["name"]) != "ticket":
-                    raise ValueError("job binding changed")
+                try:
+                    if self.access(offer, row["name"]) != "ticket":
+                        continue
+                except AccessDenied:
+                    continue
                 grants.append(
                     dict(
                         grant,
@@ -444,7 +586,10 @@ class Owner:
         entries, protected, active = [], set(), set()
         gateway = None
         peer = job["Peer"] if job else None
-        for row in db.execute("SELECT * FROM app_env WHERE refresh IS NOT NULL"):
+        for row in db.execute(
+            "SELECT * FROM app_env WHERE refresh IS NOT NULL AND env IN (SELECT env FROM app_grants WHERE subject=?)",
+            (subject,),
+        ):
             offer = self.binding(row)
             for grant in self.grants(db, offer):
                 if grant["Subject"] != subject or (grant["Peer"] is None) != bool(job):
@@ -494,7 +639,64 @@ class Owner:
             )
         )
         return self.sign(
-            dict(Subject=subject, Peer=peer, GatewayID=gateway, Protected=sorted(protected), Apps=entries)
+            dict(
+                Subject=subject,
+                Peer=peer,
+                GatewayID=gateway,
+                Protected=sorted(protected),
+                Apps=entries,
+            )
+        )
+
+    def deny_profile(self, db, name, source, service=None):
+        if "/" in source or source.endswith(".json"):
+            record = dict(
+                profile=base64.b64encode(Path(source).read_bytes()).decode(),
+                signature=base64.b64encode(Path(source + ".sig").read_bytes()).decode(),
+            )
+        else:
+            record = self.profile(db, source)
+        view = self.verify(encode(record))
+        routes = [r for r in view["Apps"] if service is None or r["Service"] == service]
+        if len(routes) != 1:
+            raise ValueError("select exactly one source app with --service")
+        route = routes[0]
+        row = db.execute(
+            "SELECT * FROM app_env WHERE peer=?", (view["GatewayID"],)
+        ).fetchone()
+        if not row:
+            raise ValueError("unknown gateway")
+        offer = self.binding(row)
+        if not any(
+            g["Peer"] == view["Peer"]
+            and g["ID"] == route["Grant"]
+            and g["Service"] == route["Service"]
+            for g in self.snapshot(db, offer)["Grants"]
+        ):
+            raise ValueError("expected an active source grant")
+        peer = self.access(offer, name)
+        if peer in ("ticket", view["Peer"]) or any(
+            g["Peer"] == peer and g["Service"] == route["Service"]
+            for g in self.grants(db, offer)
+        ):
+            raise ValueError("use a separate device without this grant")
+        route["Expiry"] = min(route["Expiry"], int(time.time()) + 120)
+        protected = {route["Host"]}
+        protected.update(
+            r["host"]
+            for r in db.execute(
+                "SELECT host FROM app_protected WHERE subject=? AND identity=?",
+                (name, peer),
+            )
+        )
+        return self.sign(
+            dict(
+                Subject=name,
+                Peer=peer,
+                GatewayID=offer["Gateway"],
+                Protected=sorted(protected),
+                Apps=[route],
+            )
         )
 
     def job(self, db, subject, name, peer, expiry, ticket):
@@ -502,10 +704,13 @@ class Owner:
             raise ValueError("invalid job key or expiry")
         job = dict(Name=name, Subject=subject, Peer=peer, Expiry=expiry, Grants={})
         record = self.profile(db, subject, job)
-        if not db.execute(
-            "INSERT OR IGNORE INTO app_jobs VALUES(?,?,?)",
-            (name, peer, encode(self.sign(job))),
-        ).rowcount:
+        if (
+            db.execute("SELECT 1 FROM app_used_keys WHERE peer=?", (peer,)).fetchone()
+            or not db.execute(
+                "INSERT OR IGNORE INTO app_jobs VALUES(?,?,?)",
+                (name, peer, encode(self.sign(job))),
+            ).rowcount
+        ):
             raise ValueError("worker key already used")
         return encode(dict(ticket=base64.b64encode(ticket).decode(), **record))
 
@@ -526,7 +731,17 @@ def main(argv):
     setup.add_argument("--listener", type=int, required=True)
     setup.add_argument("--services", type=Path, required=True)
     setup.add_argument("--output", type=Path, required=True)
-    setup.add_argument("--production", action="store_true")
+    setup.add_argument(
+        "--classification", choices=("production", "nonproduction"), required=True
+    )
+    approval = sub.add_parser("approve-production")
+    approval.add_argument("environment")
+    approval.add_argument("--gateway", required=True)
+    verify = sub.add_parser("verify")
+    verify.add_argument("environment")
+    verify.add_argument("--allow", type=Path, required=True)
+    verify.add_argument("--deny", type=Path, required=True)
+    verify.add_argument("--denied-device", required=True)
     setup.add_argument("--url")
     sub.add_parser("retire").add_argument("environment")
     pair = sub.add_parser("pair")
@@ -544,9 +759,16 @@ def main(argv):
         cmd.add_argument("--port", type=int, required=op == "grant")
         if op == "grant":
             cmd.add_argument("--ttl", required=True)
-            cmd.add_argument("--preview", action="store_true", help="check effective access without issuing a grant")
+            cmd.add_argument("--probe", action="store_true")
+            cmd.add_argument(
+                "--preview",
+                action="store_true",
+                help="check effective access without issuing a grant",
+            )
     profile = sub.add_parser("profile")
     profile.add_argument("name")
+    profile.add_argument("--deny-probe-from")
+    profile.add_argument("--service")
     profile.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     home = Path(os.environ.get("MESH_HOME", Path.home() / ".config/blood-mesh"))
@@ -604,10 +826,20 @@ def main(argv):
             args.gateway,
             args.listener,
             services,
-            args.production,
+            args.classification,
             args.url,
         )
         transport._write(args.output, encode(invite))
+    elif args.action == "approve-production":
+        owner.approve(args.environment, args.gateway)
+    elif args.action == "verify":
+        print(
+            json.dumps(
+                owner.confirm(
+                    args.environment, args.allow, args.deny, args.denied_device
+                )
+            )
+        )
     elif args.action == "retire":
         owner.retire(args.environment)
     elif args.action == "grant":
@@ -618,10 +850,16 @@ def main(argv):
             args.port,
             policies.duration(args.ttl),
             preview=args.preview,
+            probe=args.probe,
         )
         print(json.dumps(grant))
     elif args.action == "revoke":
         owner.revoke(args.environment, args.service, args.to)
     elif args.action == "profile":
         with policies.locked(home), owner.db() as db:
-            write_record(args.output, owner.profile(db, args.name))
+            record = (
+                owner.deny_profile(db, args.name, args.deny_probe_from, args.service)
+                if args.deny_probe_from
+                else owner.profile(db, args.name)
+            )
+            write_record(args.output, record)

@@ -187,6 +187,16 @@ class Store:
                 CREATE TABLE IF NOT EXISTS app_grants(env TEXT, service TEXT, subject TEXT,
                     record BLOB, PRIMARY KEY(env, service, subject));
                 CREATE TABLE IF NOT EXISTS app_jobs(name TEXT PRIMARY KEY, peer TEXT UNIQUE, record BLOB);
+                CREATE TABLE IF NOT EXISTS app_used_keys(peer TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS app_checks(env TEXT, service TEXT, record BLOB,
+                    PRIMARY KEY(env, service));
+                CREATE TRIGGER IF NOT EXISTS app_job_cleanup AFTER DELETE ON jobs BEGIN
+                    INSERT OR IGNORE INTO app_used_keys SELECT peer FROM app_jobs WHERE name=OLD.name;
+                    DELETE FROM app_jobs WHERE name=OLD.name;
+                END;
+                INSERT OR IGNORE INTO app_used_keys SELECT peer FROM app_jobs
+                    WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.name=app_jobs.name);
+                DELETE FROM app_jobs WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.name=app_jobs.name);
                 CREATE TABLE IF NOT EXISTS app_protected(subject TEXT, identity TEXT, host TEXT,
                     PRIMARY KEY(subject,identity,host));
                 CREATE TABLE IF NOT EXISTS app_clock(id INTEGER PRIMARY KEY, generation INTEGER);
@@ -261,10 +271,18 @@ class Store:
             if row["kind"] == "job":
                 db.execute("DELETE FROM jobs WHERE name=?", (name,))
             else:
+                self.retire_grants(db, name, row["target"][-64:])
                 db.execute("UPDATE claims SET state='revoked' WHERE name=?", (name,))
             self.event(db, row["kind"] + ".revoked", row["policy"], name)
             db.execute("DELETE FROM removals WHERE name=?", (name,))
         db.commit()
+
+    def retire_grants(self, db, name, peer):
+        import apps
+        for row in db.execute("SELECT * FROM app_grants WHERE subject=?", (name,)).fetchall():
+            if apps.Owner(self).verify(row["record"])["Peer"] == peer:
+                db.execute("DELETE FROM app_grants WHERE env=? AND service=? AND subject=?",
+                           (row["env"], row["service"], name))
 
     def native(self, *args):
         return (
@@ -693,6 +711,7 @@ class Store:
                 name = row["name"]
                 if not self.native("policy-expire", self.admin, name, row["card"]):
                     raise RuntimeError("could not revoke expired membership")
+                self.retire_grants(db, name, row["card"][-64:])
                 db.execute("UPDATE claims SET state='removing' WHERE name=?", (name,))
             db.commit()
             self.publish()
