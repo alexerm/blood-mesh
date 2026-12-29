@@ -11,7 +11,7 @@ import time
 mesh, helper, work = map(Path, sys.argv[1:])
 assert all(p.is_absolute() for p in (mesh, helper, work))
 assert mesh.is_file() and helper.is_file() and work.is_dir() and not any(work.iterdir())
-assert os.getuid() != 0, "use the ordinary Docker user"
+assert os.getuid() == 1000, "use the Docker user with UID 1000"
 work.chmod(0o700)
 here = Path(__file__).resolve().parent
 image = "bmt-apps"
@@ -464,6 +464,24 @@ def run():
     assert curl("other", url + "copied").returncode == 97
     assert curl("first", "https://prod.private.test/").returncode == 97
     assert "/copied " not in docker("logs", prefix + "alphanet").stdout
+    # Keep the second device, endpoint and grant unchanged. Only the signed
+    # gateway key changes. The same browser must work again after restoration.
+    remove("second")
+    original = json.loads((work / "second/apps.json").read_text())
+    wrong = json.loads((work / "first/apps.json").read_text())["GatewayID"]
+    assert wrong != original["GatewayID"]
+    signed("second", "apps.json", dict(original, GatewayID=wrong))
+    worker("second", "second")
+    wait(
+        "pinned worker startup",
+        lambda: curl("second", "https://public.test/").stdout == "public",
+    )
+    assert curl("second", url + "wrong-pin").returncode in (28, 97)
+    assert "/wrong-pin " not in docker("logs", prefix + "betanet").stdout
+    remove("second")
+    signed("second", "apps.json", original)
+    worker("second", "second")
+    browser("second", "beta")
     elapsed = time.monotonic() - start
     assert elapsed < 600
     print("signed mesh setup through first allow and deny", elapsed)
@@ -540,7 +558,7 @@ def run():
         public_private_queries=0,
         revocation=json.loads(result),
         browsers={"first": "alpha", "second": "beta", "replacement": "alpha"},
-        denied=["copied grant", "production", "retired gateway"],
+        denied=["copied grant", "wrong gateway key", "production", "retired gateway"],
         public_direct=True,
     )
     (work / "results.json").write_text(json.dumps(report, indent=2))
