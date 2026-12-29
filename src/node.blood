@@ -437,6 +437,7 @@ priv fn serve_one(mut remotes: Vec<Remote>, net: NetMap, members: Vec<Member>, k
 // ---------------------------------------------------------------- node
 
 pub struct Node {
+    gateway_pin: Option<[u8; 32]>,
     demand: Demand,
     active: Vec<ActivePeer>,
     dir: str,
@@ -490,6 +491,22 @@ pub struct Node {
 
 /// Private packet channel for a gateway. A normal fd carries only the IP packet.
 priv const APP_FD: i32 = -4
+
+priv fn worker_pin(spec: str) -> Option<[u8; 32]> fails { Error } {
+    if !spec.starts_with("workerfd:") { return .None }
+    if !spec.starts_with("workerfd:3:") || spec.len() != 75 { fail .Usage }
+    let bytes = std.enc.hex_decode_vec(spec[11..75]) catch { std.Malformed { .. } => fail .Usage }
+    if bytes.len() != 32 { fail .Usage }
+    .Some(take32(bytes.view_of(), 0))
+}
+
+/// Both current directory membership and the tunnel must identify the approved gateway.
+pub fn Node.worker_allows(n: Node, i: u64, p: [u8], incoming: bool) -> bool {
+    let pin = n.gateway_pin ?? return true
+    let peer = n.remotes[i].device
+    if peer.id != pin || n.remotes[i].t.config.peer_id != pin || peer.ip == n.server_ip { return false }
+    if incoming { app_packet(p, peer.ip, n.own.ip) } else { app_packet(p, n.own.ip, peer.ip) }
+}
 
 priv fn app_packet(p: [u8], source: u32, target: u32) -> bool {
     p.len >= 40 && p[0] == 0x45 && p[9] == 6 &&
@@ -668,12 +685,13 @@ pub fn Node.receive(mut n: Node, fd: std.os.Fd, now: u64, from: Option<std.sys.S
     // The server was never approved as a device that may reach this one.
     if is_server && (!n.remotes[i].t.is_own(p) || udp_port(p) != SERVICE_PORT) { fail Error.BadPacket }
     if !n.remotes[i].t.is_own(p) {
-        if n.system == APP_FD { fail Error.BadPacket }
+        if n.system == APP_FD || n.gateway_pin.is_some() { fail Error.BadPacket }
         if !n.serves(u32_be(p, 16)) || !n.map.admits(n.own.segments, n.remotes[i].device.segments, p, n.flows, now) { fail Error.BadPacket }
         if n.map.compact { n.touch(n.remotes[i].device.ip, now) }
         return len
     }
     if udp_port(p) != SERVICE_PORT {
+        if !n.worker_allows(i, p, true) { fail Error.BadPacket }
         if !n.map.admits(n.own.segments, n.remotes[i].device.segments, p, n.flows, now) { fail Error.BadPacket }
         if n.system == APP_FD {
             if !app_packet(p, n.remotes[i].device.ip, n.own.ip) { fail Error.BadPacket }
@@ -1178,6 +1196,7 @@ priv fn Node.forward(mut n: Node, fd: std.os.Fd, now: u64, mut b: Batch, mut out
         n.shim.to_mesh(mut b.data.slice_mut(start, start + len))
         if !n.serves(u32_be(b.data.view_of(), start + 12)) { continue }
         let target = u32_be(b.data.view_of(), start + 16)
+        if n.gateway_pin.is_some() && (target == n.zone.server || !same_net(target, n.own.ip) || !app_packet(b.data.view_of()[start..start + len], n.own.ip, target)) { continue }
         if n.system != APP_FD && n.map.compact && n.defer_packet(now, b.data.view_of()[start..start + len]) { continue }
         if !n.fresh(now) { continue }
         if target == n.zone.server {
@@ -1196,6 +1215,7 @@ priv fn Node.forward(mut n: Node, fd: std.os.Fd, now: u64, mut b: Batch, mut out
             }
         }
         let to = n.next_hop(target) ?? continue
+        if !n.worker_allows(to, b.data.view_of()[start..start + len], false) { continue }
         if n.map.compact {
             let via = n.remotes[to].device.ip
             if !n.remotes[to].t.ready(now) {
@@ -1223,7 +1243,8 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) n
     need_owner(dir)?
     // The helper of a mesh that just ended keeps the device until it has put the settings back.
     let app = tun_name.starts_with("appfd:")
-    let userspace = app || tun_name.starts_with("fd:")
+    let gateway_pin = worker_pin(tun_name)?
+    let userspace = app || gateway_pin.is_some() || tun_name.starts_with("fd:")
     let android = tun_name.starts_with("fd:vpn:")
     if fixed {
         if !userspace || android { fail Error.Usage }
@@ -1232,7 +1253,7 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) n
         } else { fail Error.Usage }
     }
     if app && (tun_name.len() <= 6 || tun_name.contains("vpn:") || tun_name.contains("utun:")) { fail Error.Usage }
-    let tun = if app { Native.packet_fd(std.bytes.of_str(tun_name).view_of()[3..tun_name.len()]) } else if userspace { Native.packet_fd(std.bytes.of_str(tun_name).view_of()) } else { Native.tun_open(std.bytes.of_str(tun_name).view_of()) }
+    let tun = if gateway_pin.is_some() { Native.packet_fd(b"fd:3") } else if app { Native.packet_fd(std.bytes.of_str(tun_name).view_of()[3..tun_name.len()]) } else if userspace { Native.packet_fd(std.bytes.of_str(tun_name).view_of()) } else { Native.tun_open(std.bytes.of_str(tun_name).view_of()) }
     if userspace && tun < 0 { refuse("expected a connected Unix datagram socket from an unprivileged process")? }
     for _ in 0..500u64 {
         if tun >= 0 { break }
@@ -1305,6 +1326,7 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) n
     }
     let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
     let n = Node {
+        gateway_pin,
         demand: Demand.new(), active: [], dir: dir.clone(), key, own, admin, version, remotes, server, server_ip, port, local: [], nonce: std.sys.Clock.now(),
         next_probe: 0, next_hello: 0, map: m, members: [], ticket, wall, named: 0, next_want: 0,
         map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048),

@@ -4,6 +4,7 @@ namespace mesh
 priv fn test_node(dir: str, move m: NetMap, own: Device, socket: i32) -> Node needs { Native } fails { Error } {
     let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
     Node {
+        gateway_pin: .None,
         demand: Demand.new(), active: [], dir: dir.clone(), key: DeviceKey { wg: random_key()?, sign: random_key()? }, own: own.clone(), admin: std.bytes.Bytes.new(), version: m.version, remotes: [],
         server: std.sys.SocketAddr.localhost(1), server_ip: m.devices[0].ip, port: 0, local: [], nonce: 0, next_probe: 0, next_hello: 0, map: m, members: [], ticket: .None,
         wall: 1, named: 0, next_want: 0, map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048), links: [], next_links: 0,
@@ -12,6 +13,46 @@ priv fn test_node(dir: str, move m: NetMap, own: Device, socket: i32) -> Node ne
 }
 
 priv fn exit_route(via: u32) -> Route { Route { name: "exit", kind: ROUTE_EXIT, via, range: Range { net: 0, bits: 0 } } }
+
+test "worker sockets pin ordinary and deferred TCP traffic to one gateway" {
+    provide { Native, std.sys.Host } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        let net = test_net()?
+        let peer = net.m.devices[0].clone()
+        peer.id = l.a.config.peer_id
+        let own = net.m.devices[1].clone()
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        n.server_ip = 0
+        let id = std.enc.hex_32(peer.id)
+        assert worker_pin("workerfd:3:${id}")? == .Some(peer.id)
+        assert worker_pin("fd:3")?.is_none()
+        for bad in ["workerfd:3:", "workerfd:3:00", "workerfd:utun:3", "workerfd:3:${id}:extra"] {
+            assert !(try worker_pin(bad)).is_ok()
+        }
+        let fd = open_socket(0)?
+        defer std.sys.Net.close_quiet(move fd)
+        let spare = Tunnel.new(l.a.config)?
+        let t = std.mem.replace(mut l.a, spare)
+        n.remotes.push(Remote { device: peer.clone(), t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
+        let out = probe(TCP, own.ip, 5000, peer.ip, 7443, 2)
+        let incoming = probe(TCP, peer.ip, 7443, own.ip, 5000, 16)
+        for allowed in [false, true] {
+            n.gateway_pin = .Some(if allowed { peer.id } else { own.id })
+            assert n.worker_allows(0, out.view_of(), false) == allowed
+            assert !n.worker_allows(0, probe(TCP, own.ip, 5000, peer.ip + 3, 7443, 2).view_of(), false)
+            assert !n.worker_allows(0, probe(UDP, own.ip, 5000, peer.ip, 7443, 2).view_of(), false)
+            let m = std.bytes.Bytes.new()
+            l.b.send(l.now, incoming.view_of(), mut m)?
+            let size = m.len()
+            let got: Option<u64> = try n.receive(fd, l.now, .None, mut m.slice_mut(0, size))
+            assert got.is_some() == allowed
+            n.queue_via(l.now, peer.ip, out.view_of())
+            n.drain(fd, l.now)
+            assert (n.remotes[0].t.out.len() > 0) == allowed
+        }
+    }
+}
 
 test "app sockets bind TCP packets to the authenticated device even after address reuse" {
     provide { std.sys.Host, Native } {

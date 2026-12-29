@@ -110,6 +110,7 @@ pub fn Node.drain(mut n: Node, fd: std.os.Fd, now: u64) needs { Native, std.sys.
                 }
             } else if ready {
                 let to = n.find(ip) ?? continue
+                if !n.worker_allows(to, p, false) { continue }
                 if !n.map.shares(n.own.segments, n.remotes[to].device.segments) { note_flow(mut n.flows, n.map, n.own.segments, p, now) }
                 let out = std.bytes.Bytes.new()
                 if (try n.remotes[to].t.send(now, p, mut out)).is_ok() {
