@@ -20,7 +20,13 @@ device as the target. Copy the printed inputs to the GitHub Action and grant
 id-token: write. Run the same owner service for devices and jobs. The action
 releases each ticket at shutdown. The default ticket expires after 15 minutes.
 
-For private apps use mesh app setup --help on the owner and mesh app pair
+For private apps choose --classification nonproduction or production.
+For production run mesh app approve-production ENV --gateway NAME before
+pairing. Use a short --probe grant on an enrolled canary and a separate
+control profile with --deny-probe-from CANARY. Run mesh app verify ENV
+--allow app-allowed.json --deny app-denied.json --denied-device CONTROL
+with both gateway .proof files before regular production grants.
+Use mesh app setup --help on the owner and mesh app pair
 --help on the approved gateway. Compare the offered service names, ports,
 resolver and destination networks before pairing. Keep mesh app refresh
 --dir DEVICE running alongside the gateway. Grant an isolated workflow access
@@ -28,7 +34,9 @@ with mesh app grant web-test --environment test --to build --port 443 --ttl 1h.
 Append --preview to check effective access before issuing the grant.
 Use mesh app revoke web-test --environment test --to build to withdraw it.
 
-On an isolated Linux job set rootless: true in the GitHub Action and use the
+Check mesh run --check-runtime inside a dedicated non-root Linux Docker job
+with --cap-drop=ALL --security-opt=no-new-privileges and separate storage.
+Set rootless: true in the GitHub Action and use the
 installed mesh CLI as mesh-path. Check mesh explain https://app.test.example
 and run mesh run --as build -- playwright test with a Chromium project.
 The signed subject selects the workflow. Each job needs its own network

@@ -33,6 +33,11 @@ func TestAppObservation(t *testing.T) {
 	if err := a.install(p, p.Services, now); err != nil {
 		t.Fatal(err)
 	}
+	a.deadline = now.Add(-time.Second)
+	if _, ok := a.observation(other, "job", "web", false); ok {
+		t.Fatal("expired authority produced a denial")
+	}
+	a.deadline = now.Add(25 * time.Second)
 	observe := a.observer(core, dir)
 	observe(peer, "job", "web", false)
 	observe(other, "bad", "web", false)

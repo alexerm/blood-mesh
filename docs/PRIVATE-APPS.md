@@ -23,7 +23,7 @@ Create the same reviewed `services.json` on the owner and gateway. Each environm
 On the owner, use the HTTPS address of the enrollment service. Treat the invitation as a secret. It expires in ten minutes and works once.
 
 ~~~sh
-mesh app setup test --gateway gw --listener 8443 --services services.json \
+mesh app setup test --classification nonproduction --gateway gw --listener 8443 --services services.json \
   --url https://enrollment.example.com:8443 --output test.invite
 ~~~
 
@@ -44,6 +44,27 @@ mesh app refresh --dir "$DEVICE"
 "$LIB/mesh-rootless" -mesh "$LIB/mesh-core" -dir "$DEVICE" -server "$SERVER" \
   -gateway "$DEVICE/gateway.json" -consent "$DEVICE/consent.json" -listener 8443
 ~~~
+
+## Verify the environment
+
+For production use `--classification production` at setup, then run `mesh app approve-production ENV --gateway gw` on the owner before pairing. This records a separate signed approval for that binding. Re-enroll older offers that lack a classification.
+
+Use two enrolled devices with separate keys and isolated access to only the gateway listener. Give the canary a short probe grant. Keep the control free of grants for this service. Generate profiles in separate private directories on the owner.
+
+~~~sh
+mesh app grant web-test --environment test --to canary --port 443 --ttl 5m --probe
+mesh app profile canary --output canary/apps.json
+mesh app profile control --deny-probe-from canary --output control/apps.json
+~~~
+
+Transfer each profile and its .sig to the matching device. Run `mesh explain https://app.test.example` on each isolated job. Confirm the expected HTTPS backend on the canary and rejection on the control. Collect app-allowed.json and app-denied.json with their .proof files from the gateway device directory. These signed observations cover TCP connection and authorization only. Verify within 120 seconds while the grant is live.
+
+~~~sh
+mesh app verify test --allow app-allowed.json --deny app-denied.json --denied-device control
+mesh app revoke web-test --environment test --to canary
+~~~
+
+Repeat for each service. Production requires verification before regular grants. Retirement invalidates the approval and checks.
 
 ## Grant a workflow access
 
