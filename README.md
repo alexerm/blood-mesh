@@ -11,11 +11,11 @@ once. Let sandboxes join at boot and GitHub jobs sign in with their own
 identity. Give each one access to exactly the services it needs, for as long
 as it needs them.
 
-[Try it locally with Docker](#try-a-local-network) · [Host your own mesh](#start-a-network) · [Join a mesh](#join-a-network) · [Connect GitHub Actions](ci/action/README.md)
+[Try it locally with Docker](#try-a-local-network) · [Host your own mesh](#start-a-network) · [Join a mesh](#join-a-network) · [Connect GitHub Actions](ci/action/README.md) · [Access private HTTPS apps](docs/PRIVATE-APPS.md)
 
 > [!IMPORTANT]
 > **Source alpha for Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
-> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.1) · [Apache 2.0](LICENSE)
+> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.2) · [Apache 2.0](LICENSE)
 
 ## Run your AI agent in the cloud. Work with it like it’s on your laptop.
 
