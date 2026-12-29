@@ -26,6 +26,25 @@ def read(path):
     return json.loads(path.read_bytes(), object_pairs_hook=transport._unique)
 
 
+def gateway_request(core, directory, token, services=None):
+    body = dict(
+        app="refresh" if services is None else "pair",
+        token=token,
+        nonce=secrets.token_hex(32),
+        issued=int(time.time()),
+    )
+    if services is not None:
+        body["consent"] = policies.digest(encode(services).decode())
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        path = Path(tmp) / "challenge"
+        transport._write(path, encode(body))
+        subprocess.run([core, "app-prove", directory, path], check=True, timeout=15)
+        body["proof"] = base64.b64encode(
+            path.with_suffix(".proof").read_bytes()
+        ).decode()
+    return body
+
+
 def validate(env, services):
     policies.label(env)
     if not isinstance(services, list) or not 1 <= len(services) <= 64:
@@ -57,6 +76,11 @@ def validate(env, services):
                 raise ValueError("missing SSH binding")
         if kind not in ("native", "ssh", "ssh-ssm") or service.keys() - fields:
             raise ValueError("unexpected connector settings")
+        if any(
+            service.get(field) != services[0].get(field)
+            for field in (fields - required) | {"Revision", "Resolver"}
+        ):
+            raise ValueError("all services must share one gateway binding")
         if any(
             not isinstance(service[k], str)
             for k in required - {"Port", "Networks", "Aliases"}
@@ -143,6 +167,13 @@ class Owner:
 
     def setup(self, env, gateway, listener, services, production, url):
         validate(env, services)
+        networks = sorted({n for s in services for n in s["Networks"]})
+        # Use the same private range parser as the gateway's final dial check.
+        self.command(
+            "app-check",
+            ",".join(networks),
+            str(ipaddress.IPv4Network(networks[0]).network_address),
+        )
         if env.lower() in ("prod", "production") and not production:
             raise ValueError("production requires --production")
         if not 1 <= listener <= 65535:
@@ -183,6 +214,33 @@ class Owner:
             raise ValueError("gateway changed")
         return offer
 
+    def authenticate(self, db, row, request):
+        body = dict(request)
+        proof = body.pop("proof", None)
+        issued, nonce = body.get("issued"), body.get("nonce")
+        now = int(time.time())
+        if (
+            type(issued) is not int
+            or not now - 30 < issued <= now + 2
+            or not isinstance(nonce, str)
+            or not re.fullmatch("[a-f0-9]{64}", nonce)
+            or not isinstance(proof, str)
+            or not proof.isascii()
+        ):
+            raise ValueError("invalid gateway challenge")
+        with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+            path = Path(tmp) / "challenge"
+            transport._write(path, encode(body))
+            transport._write(
+                path.with_suffix(".proof"), base64.b64decode(proof, validate=True)
+            )
+            self.command("app-proof", row["peer"], path)
+        db.execute("DELETE FROM replays WHERE expires<=?", (now,))
+        if not db.execute(
+            "INSERT OR IGNORE INTO replays VALUES(?,?)", ("app:" + nonce, issued + 30)
+        ).rowcount:
+            raise ValueError("gateway challenge already used")
+
     def exchange(self, body):
         if not isinstance(body.get("token"), str):
             raise ValueError("invalid gateway credential")
@@ -193,12 +251,13 @@ class Owner:
                     "SELECT * FROM app_env WHERE setup=?", (key,)
                 ).fetchone()
                 if row:
+                    self.authenticate(db, row, body)
                     offer = self.binding(row)
                     if (
                         offer["Setup"] == key
                         and time.time() < offer["Deadline"]
-                        and offer["Gateway"] == body.get("peer")
-                        and encode(offer["Services"]) == encode(body.get("services"))
+                        and policies.digest(encode(offer["Services"]).decode())
+                        == body.get("consent")
                     ):
                         token = secrets.token_urlsafe(32)
                         db.execute(
@@ -212,6 +271,7 @@ class Owner:
                     "SELECT * FROM app_env WHERE refresh=?", (key,)
                 ).fetchone()
                 if row:
+                    self.authenticate(db, row, body)
                     return encode(self.sign(self.snapshot(db, self.binding(row))))
         raise ValueError("invalid gateway credential or consent")
 
@@ -283,6 +343,16 @@ class Owner:
             db.execute(
                 "INSERT OR REPLACE INTO app_grants VALUES(?,?,?,?)",
                 (env, service, subject, encode(self.sign(grant))),
+            )
+            # Keep denial scopes through retirement, scoped to this device key
+            # or to the CI policy across its short-lived worker identities.
+            db.executemany(
+                "INSERT OR IGNORE INTO app_protected VALUES(?,?,?)",
+                [
+                    (subject, peer or "ci", name)
+                    for s in offer["Services"]
+                    for name in (s["Host"], *s["Aliases"])
+                ],
             )
             self.store.event(db, "app.granted", env, subject)
             return grant
@@ -406,6 +476,13 @@ class Owner:
                 )
         if not entries:
             raise ValueError("no active application grants")
+        protected.update(
+            row["host"]
+            for row in db.execute(
+                "SELECT host FROM app_protected WHERE subject=? AND identity=?",
+                (subject, "ci" if job else peer),
+            )
+        )
         return self.sign(
             dict(Subject=subject, Peer=peer, Protected=sorted(protected), Apps=entries)
         )
@@ -468,14 +545,11 @@ def main(argv):
     if args.action == "pair":
         invite = read(args.invite)
         services = read(args.services)
-        card = subprocess.check_output([core, "card", args.dir], text=True).strip()
         print(json.dumps(services, indent=2))
         reply = json.loads(
             transport.post(
                 invite,
-                dict(
-                    app="pair", token=invite["token"], peer=card[64:], services=services
-                ),
+                gateway_request(core, args.dir, invite["token"], services),
             )
         )
         transport._write(args.dir / "consent.json", encode(services))
@@ -488,7 +562,9 @@ def main(argv):
         while True:
             try:
                 record = json.loads(
-                    transport.post(invite, dict(app="refresh", token=invite["token"]))
+                    transport.post(
+                        invite, gateway_request(core, args.dir, invite["token"])
+                    )
                 )
                 with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
                     path = Path(tmp) / "snapshot"

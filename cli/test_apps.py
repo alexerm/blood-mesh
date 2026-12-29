@@ -57,14 +57,34 @@ class Enrollment(unittest.TestCase):
     def pair(self, invite):
         return json.loads(
             self.store.claim(
-                dict(
-                    app="pair",
-                    token=invite["token"],
-                    peer=self.gateway[64:],
-                    services=self.services,
+                apps.gateway_request(
+                    CORE, self.home / "gw", invite["token"], self.services
                 )
             )
         )
+
+    def test_gateway_key_required_and_request_single_use(self):
+        invitation = self.setup_gateway()
+        self.card("wrong")
+        for directory in ("wrong", "gw"):
+            request = apps.gateway_request(
+                CORE, self.home / directory, invitation["token"], self.services
+            )
+            if directory == "gw":
+                del request["proof"]
+            with self.assertRaises(ValueError):
+                self.store.claim(request)
+        paired = self.pair(invitation)
+        request = apps.gateway_request(CORE, self.home / "gw", paired["token"])
+        self.store.claim(request)
+        with self.assertRaises(ValueError):
+            self.store.claim(request)
+        with self.assertRaises(ValueError):
+            self.store.claim(dict(request, nonce="a" * 64))
+        with patch("time.time", return_value=time.time() - 61):
+            stale = apps.gateway_request(CORE, self.home / "gw", paired["token"])
+        with self.assertRaises(ValueError):
+            self.store.claim(stale)
 
     def test_setup(self):
         invite = self.setup_gateway()
@@ -138,12 +158,59 @@ class Enrollment(unittest.TestCase):
             self.assertIn("db.test.example", profile["Protected"])
             self.assertEqual(len(profile["Apps"]), 1)
             self.assertEqual(profile["Peer"], card[64:])
+            self.assertEqual(
+                profile["Peer"], self.run_core("app-id", self.home / "device")
+            )
         self.owner.retire("test")
         with self.assertRaises(ValueError):
-            self.store.claim(dict(app="refresh", token=paired["token"]))
+            self.store.claim(
+                apps.gateway_request(CORE, self.home / "gw", paired["token"])
+            )
+        self.services = [dict(self.services[0], Host="next.test.example")]
         self.pair(self.setup_gateway())
         with self.store.db() as db, self.assertRaises(ValueError):
             self.owner.profile(db, "device")
+        self.owner.grant("test", "web", "device", 443, 60)
+        with self.store.db() as db:
+            profile = json.loads(
+                base64.b64decode(self.owner.profile(db, "device")["profile"])
+            )
+            self.assertEqual(
+                profile["Protected"],
+                ["app.test.example", "db.test.example", "next.test.example"],
+            )
+            self.assertEqual(
+                [app["Host"] for app in profile["Apps"]], ["next.test.example"]
+            )
+
+    def test_connector_must_be_shared_and_ranges_checked_by_core(self):
+        for override in (
+            dict(Revision="v2"),
+            dict(Resolver="10.0.0.3"),
+            dict(Connector="ssh", Address="bastion:22", HostKey="key", User="user"),
+        ):
+            other = dict(self.services[0], ID="db", Host="db.test.example", **override)
+            with (
+                self.subTest(override=override),
+                self.assertRaisesRegex(ValueError, "binding"),
+            ):
+                apps.validate("test", [*self.services, other])
+        for network in (
+            "10.0.0.0/7",
+            "203.0.113.0/24",
+            "10.0.0.2",
+            "10.0.0.0/255.255.255.0",
+        ):
+            self.services[0]["Networks"] = ["10.0.0.0/24", network]
+            with self.subTest(network=network), self.assertRaises(ValueError):
+                self.setup_gateway()
+        self.services[0]["Networks"] = [
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "172.16.0.0/12",
+            "100.64.0.1/32",
+        ]
+        self.setup_gateway()
 
     def test_changed_offer_signature(self):
         invite = self.setup_gateway()
@@ -188,9 +255,12 @@ class Enrollment(unittest.TestCase):
                 self.store.join("build", "oidc", peer)
         profile = json.loads(base64.b64decode(job["profile"]))
         self.assertEqual(profile["Peer"], peer)
+        self.assertEqual(profile["Peer"], self.run_core("app-id", self.home / "job"))
 
         def snapshot():
-            response = self.store.claim(dict(app="refresh", token=paired["token"]))
+            response = self.store.claim(
+                apps.gateway_request(CORE, self.home / "gw", paired["token"])
+            )
             return json.loads(base64.b64decode(json.loads(response)["profile"]))
 
         first = snapshot()

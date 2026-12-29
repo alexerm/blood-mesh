@@ -187,6 +187,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS app_grants(env TEXT, service TEXT, subject TEXT,
                     record BLOB, PRIMARY KEY(env, service, subject));
                 CREATE TABLE IF NOT EXISTS app_jobs(name TEXT PRIMARY KEY, peer TEXT UNIQUE, record BLOB);
+                CREATE TABLE IF NOT EXISTS app_protected(subject TEXT, identity TEXT, host TEXT,
+                    PRIMARY KEY(subject,identity,host));
                 CREATE TABLE IF NOT EXISTS app_clock(id INTEGER PRIMARY KEY, generation INTEGER);
                 INSERT OR IGNORE INTO app_clock VALUES(1,0);
                 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, policy TEXT, slot INTEGER);
