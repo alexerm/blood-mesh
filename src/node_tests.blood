@@ -13,6 +13,25 @@ priv fn test_node(dir: str, move m: NetMap, own: Device, socket: i32) -> Node ne
 
 priv fn exit_route(via: u32) -> Route { Route { name: "exit", kind: ROUTE_EXIT, via, range: Range { net: 0, bits: 0 } } }
 
+test "app sockets bind TCP packets to the authenticated device even after address reuse" {
+    provide { std.sys.Host, Native } {
+        let a = test_device("a", 0x0a4d0004)?
+        let b = test_device("b", a.ip)?
+        let own = 0x0a4d0005u32
+        let sent = probe(TCP, own, 443, a.ip, 5000, 16)
+        let received = probe(TCP, a.ip, 5000, own, 443, 2)
+        assert app_packet(received.view_of(), a.ip, own)
+        assert !app_packet(received.view_of(), a.ip + 2, own)
+        assert !app_packet(received.view_of(), a.ip, own + 2)
+        assert !app_packet(probe(UDP, a.ip, 5000, own, 443, 0).view_of(), a.ip, own)
+        let frame = app_frame(a, sent.view_of())
+        assert app_reply(frame.view_of(), a, own)
+        assert !app_reply(frame.view_of(), b, own)
+        assert !app_reply(frame.view_of()[0..31], a, own)
+        assert !app_reply(frame.view_of(), a, own + 2)
+    }
+}
+
 test "a known device keeps its place and its tunnel when the list changes" {
     provide { std.sys.Host, Native } {
         let net = test_net()?
