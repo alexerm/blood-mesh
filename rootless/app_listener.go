@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,13 +95,16 @@ func binding(s ApprovedService) SSHConfig {
 
 type appPeer struct {
 	*network
-	packets  net.Conn
-	listener net.Listener
-	cancel   context.CancelFunc
+	ctx        context.Context
+	generation uint64
+	probeUntil time.Time
+	packets    net.Conn
+	listener   net.Listener
+	cancel     context.CancelFunc
 }
 
 func (p *appPeer) close() { p.cancel(); p.listener.Close(); p.packets.Close(); p.network.Close() }
-func attachPeer(parent context.Context, conn net.Conn, id [32]byte, ip netip.Addr, port uint16, g *Gateway) (*appPeer, error) {
+func attachPeer(parent context.Context, conn net.Conn, id [32]byte, generation uint64, ip netip.Addr, port uint16, g *Gateway) (*appPeer, error) {
 	local, file, e := socketPair()
 	if e != nil {
 		return nil, e
@@ -126,19 +130,22 @@ func attachPeer(parent context.Context, conn net.Conn, id [32]byte, ip netip.Add
 	ctx, cancel := context.WithCancel(parent)
 	go func() {
 		defer cancel()
-		var b [65568]byte
+		var b [65535 + appHeader]byte
 		copy(b[:], id[:])
+		binary.LittleEndian.PutUint64(b[32:], generation)
 		for {
-			size, e := packets.Read(b[32:])
-			if e != nil {
+			size, e := packets.Read(b[appHeader:])
+			if e != nil || ctx.Err() != nil {
 				return
 			}
-			if _, e = conn.Write(b[:32+size]); e != nil {
+			conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if _, e = conn.Write(b[:appHeader+size]); e != nil {
 				return
 			}
 		}
 	}()
 	go func() {
+		defer cancel()
 		peer := hex.EncodeToString(id[:])
 		for {
 			c, e := l.Accept()
@@ -148,7 +155,14 @@ func attachPeer(parent context.Context, conn net.Conn, id [32]byte, ip netip.Add
 			go g.ServeConn(ctx, peer, c)
 		}
 	}()
-	return &appPeer{n, packets, l, cancel}, nil
+	go func() {
+		select {
+		case <-n.failed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return &appPeer{network: n, ctx: ctx, generation: generation, packets: packets, listener: l, cancel: cancel}, nil
 }
 func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, ip netip.Addr, exited chan error) error {
 	own, e := ownID(mesh, dir)
@@ -181,14 +195,11 @@ func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, 
 		return errAppConfig
 	}
 	g := NewGateway(connector, a.authorize, checkAnswers(mesh))
+	g.observe = a.observer(mesh, dir)
 	defer g.Close()
-	peers := map[[32]byte]*appPeer{}
-	defer func() {
-		for _, p := range peers {
-			p.close()
-		}
-	}()
-	var b [65568]byte
+	peers := newAppPeers(ctx, conn, ip, port, g, func(id string) bool { return hasGrant(a, id) })
+	defer peers.close()
+	var b [65535 + appHeader]byte
 	next := time.Now().Add(time.Second)
 	for {
 		select {
@@ -203,12 +214,7 @@ func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, 
 			if e = a.refresh(mesh, dir, path, local); e != nil {
 				return e
 			}
-			for id, p := range peers {
-				if !hasGrant(a, hex.EncodeToString(id[:])) {
-					p.close()
-					delete(peers, id)
-				}
-			}
+			peers.prune()
 			next = time.Now().Add(time.Second)
 		}
 		conn.SetReadDeadline(next)
@@ -219,25 +225,8 @@ func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, 
 		if e != nil {
 			return e
 		}
-		if size < 52 {
-			continue
-		}
-		id := [32]byte(b[:32])
-		p := peers[id]
-		if p == nil {
-			if len(peers) >= 256 || !hasGrant(a, hex.EncodeToString(id[:])) {
-				continue
-			}
-			p, e = attachPeer(ctx, conn, id, ip, port, g)
-			if e != nil {
-				return e
-			}
-			peers[id] = p
-		}
-		p.packets.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-		if _, e = p.packets.Write(b[32:size]); e != nil {
-			p.close()
-			delete(peers, id)
+		if err := peers.receive(b[:size]); err != nil {
+			return err
 		}
 	}
 }
