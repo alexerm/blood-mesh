@@ -1,0 +1,539 @@
+"""Signed private application offers, worker profiles and gateway leases."""
+
+import argparse
+import base64
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+
+import policies
+import transport
+
+
+def encode(value):
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def read(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=transport._unique)
+
+
+def validate(env, services):
+    policies.label(env)
+    if not isinstance(services, list) or not 1 <= len(services) <= 64:
+        raise ValueError("supply 1-64 services")
+    seen, hosts = set(), set()
+    required = {
+        "ID",
+        "Host",
+        "Environment",
+        "Revision",
+        "Port",
+        "Resolver",
+        "Networks",
+        "Aliases",
+    }
+    for service in services:
+        if not isinstance(service, dict) or not required <= service.keys():
+            raise ValueError("incomplete service")
+        kind = service.get("Connector", "native")
+        fields = required | {"Connector"}
+        if kind in ("ssh", "ssh-ssm"):
+            fields |= {"Address", "HostKey", "User"}
+            if kind == "ssh-ssm":
+                fields |= {"Region", "Target", "Profile"}
+            if not all(
+                isinstance(service.get(k), str) and service[k]
+                for k in fields - required
+            ):
+                raise ValueError("missing SSH binding")
+        if kind not in ("native", "ssh", "ssh-ssm") or service.keys() - fields:
+            raise ValueError("unexpected connector settings")
+        if any(
+            not isinstance(service[k], str)
+            for k in required - {"Port", "Networks", "Aliases"}
+        ):
+            raise ValueError("invalid service fields")
+        sid = policies.label(service["ID"])
+        if (
+            service["Environment"] != env
+            or not service["Revision"]
+            or sid in seen
+            or service["Host"] in hosts
+            or type(service["Port"]) is not int
+            or not 1 <= service["Port"] <= 65535
+        ):
+            raise ValueError("invalid or duplicate service")
+        seen.add(sid)
+        hosts.add(service["Host"])
+        if not isinstance(service["Aliases"], list) or not isinstance(
+            service["Networks"], list
+        ):
+            raise ValueError("expected aliases and networks")
+        for host in [service["Host"], *service["Aliases"]]:
+            if (
+                not isinstance(host, str)
+                or "." not in host
+                or len(host) > 253
+                or not all(
+                    re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")
+                )
+                or host[-1].isdigit()
+            ):
+                raise ValueError("expected a canonical DNS name")
+        resolver, sep, port = service["Resolver"].partition(":")
+        ipaddress.IPv4Address(resolver)
+        if sep and (not port.isdecimal() or not 1 <= int(port) <= 65535):
+            raise ValueError("invalid resolver port")
+        if not service["Networks"] or any(
+            not isinstance(n, str) or not ipaddress.IPv4Network(n).prefixlen
+            for n in service["Networks"]
+        ):
+            raise ValueError("supply restricted IPv4 networks")
+
+
+class Owner:
+    def __init__(self, store):
+        self.store = store
+
+    def db(self):
+        return self.store.db()
+
+    def command(self, *args):
+        result = subprocess.run(
+            [self.store.core, *args], capture_output=True, timeout=15
+        )
+        if result.returncode:
+            raise ValueError("app policy, gateway identity or isolation check failed")
+        return result.stdout.decode().strip()
+
+    def sign(self, value):
+        with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+            path = Path(tmp) / "record"
+            path.write_bytes(encode(value))
+            self.command("app-sign", self.store.admin, path)
+            return dict(
+                profile=base64.b64encode(path.read_bytes()).decode(),
+                signature=base64.b64encode(
+                    path.with_suffix(".sig").read_bytes()
+                ).decode(),
+            )
+
+    def verify(self, record):
+        with tempfile.TemporaryDirectory(dir=self.store.root) as tmp:
+            path = Path(tmp) / "record"
+            write_record(path, json.loads(record))
+            self.command("app-verify", self.store.admin, path)
+            return read(path)
+
+    def gateway(self, name):
+        peer, address = self.command(
+            "app-gateway", self.store.admin, policies.label(name)
+        ).split()
+        return peer, address
+
+    def setup(self, env, gateway, listener, services, production, url):
+        validate(env, services)
+        if env.lower() in ("prod", "production") and not production:
+            raise ValueError("production requires --production")
+        if not 1 <= listener <= 65535:
+            raise ValueError("invalid listener")
+        token = secrets.token_urlsafe(32)
+        with policies.locked(self.store.home), self.db() as db:
+            peer, address = self.gateway(gateway)
+            offer = dict(
+                Environment=env,
+                Gateway=peer,
+                Name=gateway,
+                Address=address,
+                Listener=listener,
+                Services=services,
+                Production=production,
+                Setup=policies.digest(token),
+                Deadline=int(time.time()) + 600,
+            )
+            if db.execute(
+                "SELECT 1 FROM app_env WHERE env=? OR peer=?", (env, peer)
+            ).fetchone():
+                raise ValueError("retire the previous environment binding first")
+            endpoint = transport.endpoint(self.store.home, url)
+            db.execute(
+                "INSERT INTO app_env VALUES(?,?,?,?,NULL)",
+                (env, peer, encode(self.sign(offer)), offer["Setup"]),
+            )
+            self.store.event(db, "app.offered", env, gateway)
+            return dict(**endpoint, token=token)
+
+    def binding(self, row):
+        offer = self.verify(row["offer"])
+        if (
+            offer["Environment"] != row["env"]
+            or offer["Gateway"] != row["peer"]
+            or self.gateway(offer["Name"]) != (offer["Gateway"], offer["Address"])
+        ):
+            raise ValueError("gateway changed")
+        return offer
+
+    def exchange(self, body):
+        if not isinstance(body.get("token"), str):
+            raise ValueError("invalid gateway credential")
+        key = policies.digest(body["token"])
+        with policies.locked(self.store.home), self.db() as db:
+            if body["app"] == "pair":
+                row = db.execute(
+                    "SELECT * FROM app_env WHERE setup=?", (key,)
+                ).fetchone()
+                if row:
+                    offer = self.binding(row)
+                    if (
+                        offer["Setup"] == key
+                        and time.time() < offer["Deadline"]
+                        and offer["Gateway"] == body.get("peer")
+                        and encode(offer["Services"]) == encode(body.get("services"))
+                    ):
+                        token = secrets.token_urlsafe(32)
+                        db.execute(
+                            "UPDATE app_env SET setup=NULL, refresh=? WHERE env=?",
+                            (policies.digest(token), row["env"]),
+                        )
+                        self.store.event(db, "app.paired", row["env"], offer["Name"])
+                        return encode(dict(token=token))
+            elif body["app"] == "refresh":
+                row = db.execute(
+                    "SELECT * FROM app_env WHERE refresh=?", (key,)
+                ).fetchone()
+                if row:
+                    return encode(self.sign(self.snapshot(db, self.binding(row))))
+        raise ValueError("invalid gateway credential or consent")
+
+    def access(self, offer, worker):
+        peer, gateway, addr = self.command(
+            "app-access",
+            self.store.admin,
+            worker,
+            offer["Name"],
+            str(offer["Listener"]),
+        ).split()
+        if gateway != offer["Gateway"] or addr != offer["Address"]:
+            raise ValueError("gateway identity changed")
+        return peer
+
+    def grant(self, env, service, subject, port, ttl):
+        policies.label(subject)
+        with policies.locked(self.store.home), self.db() as db:
+            row = db.execute(
+                "SELECT * FROM app_env WHERE env=? AND refresh IS NOT NULL", (env,)
+            ).fetchone()
+            if not row:
+                raise ValueError("pair this environment first")
+            offer = self.binding(row)
+            selected = next(
+                (
+                    s
+                    for s in offer["Services"]
+                    if s["ID"] == service and s["Port"] == port
+                ),
+                None,
+            )
+            if not selected:
+                raise ValueError("service or port outside consent")
+            if db.execute(
+                "SELECT 1 FROM policies WHERE name=? AND closed=0", (subject,)
+            ).fetchone():
+                rule = self.store.rule(subject)
+                if (
+                    rule.get("kind") != "ci"
+                    or rule["access"] != f"{offer['Name']}:tcp/{offer['Listener']}"
+                    or not self.store.native(
+                        "policy-check",
+                        self.store.admin,
+                        rule["segment"],
+                        rule["access"],
+                    )
+                    or self.store.target(subject)
+                ):
+                    raise ValueError("expected a dedicated CI policy for this listener")
+                peer = None
+            else:
+                peer = self.access(offer, subject)
+                if peer == "ticket":
+                    raise ValueError("use an authenticated CI policy")
+            now = int(time.time())
+            grant = dict(
+                ID=secrets.token_hex(16),
+                Peer=peer,
+                Service=service,
+                Environment=env,
+                Revision=selected["Revision"],
+                Port=port,
+                Start=now,
+                Expiry=now + ttl,
+                Subject=subject,
+                Binding=offer["Setup"],
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO app_grants VALUES(?,?,?,?)",
+                (env, service, subject, encode(self.sign(grant))),
+            )
+            self.store.event(db, "app.granted", env, subject)
+            return grant
+
+    def revoke(self, env, service, subject):
+        with policies.locked(self.store.home), self.db() as db:
+            if not db.execute(
+                "DELETE FROM app_grants WHERE env=? AND service=? AND subject=?",
+                (env, service, subject),
+            ).rowcount:
+                raise ValueError("unknown grant")
+            self.store.event(db, "app.revoked", env, subject)
+
+    def retire(self, env):
+        with policies.locked(self.store.home), self.db() as db:
+            if not db.execute("DELETE FROM app_env WHERE env=?", (env,)).rowcount:
+                raise ValueError("unknown environment")
+            db.execute("DELETE FROM app_grants WHERE env=?", (env,))
+            self.store.event(db, "app.retired", env)
+
+    def grants(self, db, offer):
+        rows = db.execute(
+            "SELECT * FROM app_grants WHERE env=?", (offer["Environment"],)
+        )
+        for row in rows:
+            grant = self.verify(row["record"])
+            if (
+                grant["Binding"] != offer["Setup"]
+                or grant["Subject"] != row["subject"]
+                or grant["Environment"] != row["env"]
+                or grant["Service"] != row["service"]
+            ):
+                raise ValueError("grant and environment disagree")
+            if grant["Start"] <= time.time() < grant["Expiry"]:
+                yield grant
+
+    def snapshot(self, db, offer):
+        grants = []
+        for grant in self.grants(db, offer):
+            subject = grant.pop("Subject")
+            grant.pop("Binding")
+            if grant["Peer"] is not None:
+                if self.access(offer, subject) == grant["Peer"]:
+                    grants.append(grant)
+                continue
+            rows = db.execute(
+                """SELECT a.record,j.name FROM app_jobs a JOIN jobs j ON a.name=j.name
+                JOIN policies p ON p.name=j.policy WHERE p.closed=0 AND j.state='issued'
+                AND j.policy=? AND j.deadline>?""",
+                (subject, time.time()),
+            )
+            for row in rows:
+                job = self.verify(row["record"])
+                if (
+                    job["Name"] != row["name"]
+                    or job["Subject"] != subject
+                    or grant["ID"] not in job["Grants"]
+                    or job["Expiry"] <= time.time()
+                ):
+                    continue
+                if self.access(offer, row["name"]) != "ticket":
+                    raise ValueError("job binding changed")
+                grants.append(
+                    dict(
+                        grant,
+                        ID=job["Grants"][grant["ID"]],
+                        Peer=job["Peer"],
+                        Expiry=min(job["Expiry"], grant["Expiry"]),
+                    )
+                )
+        generation = db.execute(
+            "UPDATE app_clock SET generation=generation+1 RETURNING generation"
+        ).fetchone()[0]
+        return dict(
+            Generation=generation,
+            Issued=int(time.time()),
+            Gateway=offer["Gateway"],
+            Services=offer["Services"],
+            Grants=grants,
+        )
+
+    def profile(self, db, subject, job=None):
+        entries, protected, active = [], set(), set()
+        peer = job["Peer"] if job else None
+        for row in db.execute("SELECT * FROM app_env WHERE refresh IS NOT NULL"):
+            offer = self.binding(row)
+            for grant in self.grants(db, offer):
+                if grant["Subject"] != subject or (grant["Peer"] is None) != bool(job):
+                    continue
+                actual = self.access(offer, job["Name"] if job else subject)
+                if actual != ("ticket" if job else grant["Peer"]):
+                    raise ValueError("worker identity changed")
+                if not job:
+                    peer = actual
+                selected = next(
+                    s for s in offer["Services"] if s["ID"] == grant["Service"]
+                )
+                if selected["Host"] in active:
+                    raise ValueError(
+                        "choose a separate profile for overlapping hostnames"
+                    )
+                active.add(selected["Host"])
+                for service in offer["Services"]:
+                    protected.add(service["Host"])
+                    protected.update(service["Aliases"])
+                gid, expiry = grant["ID"], grant["Expiry"]
+                if job:
+                    gid = secrets.token_hex(16)
+                    job["Grants"][grant["ID"]] = gid
+                    expiry = min(expiry, job["Expiry"])
+                entries.append(
+                    dict(
+                        Host=selected["Host"],
+                        Port=grant["Port"],
+                        Gateway=offer["Address"],
+                        Listener=offer["Listener"],
+                        Service=grant["Service"],
+                        Grant=gid,
+                        Expiry=expiry,
+                    )
+                )
+        if not entries:
+            raise ValueError("no active application grants")
+        return self.sign(
+            dict(Subject=subject, Peer=peer, Protected=sorted(protected), Apps=entries)
+        )
+
+    def job(self, db, subject, name, peer, expiry, ticket):
+        if not re.fullmatch("[a-f0-9]{64}", peer) or expiry <= time.time():
+            raise ValueError("invalid job key or expiry")
+        job = dict(Name=name, Subject=subject, Peer=peer, Expiry=expiry, Grants={})
+        record = self.profile(db, subject, job)
+        if not db.execute(
+            "INSERT OR IGNORE INTO app_jobs VALUES(?,?,?)",
+            (name, peer, encode(self.sign(job))),
+        ).rowcount:
+            raise ValueError("worker key already used")
+        return encode(dict(ticket=base64.b64encode(ticket).decode(), **record))
+
+
+def write_record(path, record):
+    transport._write(
+        Path(str(path) + ".sig"), base64.b64decode(record["signature"], validate=True)
+    )
+    transport._write(path, base64.b64decode(record["profile"], validate=True))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="mesh app")
+    sub = parser.add_subparsers(dest="action", required=True)
+    setup = sub.add_parser("setup")
+    setup.add_argument("environment")
+    setup.add_argument("--gateway", required=True)
+    setup.add_argument("--listener", type=int, required=True)
+    setup.add_argument("--services", type=Path, required=True)
+    setup.add_argument("--output", type=Path, required=True)
+    setup.add_argument("--production", action="store_true")
+    setup.add_argument("--url")
+    sub.add_parser("retire").add_argument("environment")
+    pair = sub.add_parser("pair")
+    pair.add_argument("invite", type=Path)
+    pair.add_argument("--services", type=Path, required=True)
+    refresh = sub.add_parser("refresh")
+    refresh.add_argument("--once", action="store_true")
+    for cmd in (pair, refresh):
+        cmd.add_argument("--dir", type=Path, required=True)
+    for op in ("grant", "revoke"):
+        cmd = sub.add_parser(op)
+        cmd.add_argument("service")
+        cmd.add_argument("--environment", required=True)
+        cmd.add_argument("--to", required=True)
+        cmd.add_argument("--port", type=int, required=op == "grant")
+        if op == "grant":
+            cmd.add_argument("--ttl", required=True)
+    profile = sub.add_parser("profile")
+    profile.add_argument("name")
+    profile.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    home = Path(os.environ.get("MESH_HOME", Path.home() / ".config/blood-mesh"))
+    core = Path(
+        os.environ.get("MESH_BIN", Path(__file__).resolve().with_name("mesh-core"))
+    )
+    if args.action == "pair":
+        invite = read(args.invite)
+        services = read(args.services)
+        card = subprocess.check_output([core, "card", args.dir], text=True).strip()
+        print(json.dumps(services, indent=2))
+        reply = json.loads(
+            transport.post(
+                invite,
+                dict(
+                    app="pair", token=invite["token"], peer=card[64:], services=services
+                ),
+            )
+        )
+        transport._write(args.dir / "consent.json", encode(services))
+        transport._write(
+            args.dir / "app-credential", encode(dict(invite, token=reply["token"]))
+        )
+        return
+    if args.action == "refresh":
+        invite = read(args.dir / "app-credential")
+        while True:
+            try:
+                record = json.loads(
+                    transport.post(invite, dict(app="refresh", token=invite["token"]))
+                )
+                with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
+                    path = Path(tmp) / "snapshot"
+                    write_record(path, record)
+                    subprocess.run(
+                        [core, "app-verify", args.dir, path], check=True, timeout=15
+                    )
+                    if read(path)["Services"] != read(args.dir / "consent.json"):
+                        raise ValueError("gateway consent changed")
+                    write_record(args.dir / "gateway.json", record)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if args.once:
+                    raise
+                print("Gateway refresh failed. Retrying in 10 seconds.", flush=True)
+            if args.once:
+                return
+            time.sleep(10)
+    owner = Owner(policies.Store(home, core, lambda: None))
+    if args.action == "setup":
+        if args.output.exists() or args.output.is_symlink():
+            raise ValueError("choose a fresh invitation path")
+        services = read(args.services)
+        print(json.dumps(services, indent=2))
+        invite = owner.setup(
+            args.environment,
+            args.gateway,
+            args.listener,
+            services,
+            args.production,
+            args.url,
+        )
+        transport._write(args.output, encode(invite))
+    elif args.action == "retire":
+        owner.retire(args.environment)
+    elif args.action == "grant":
+        grant = owner.grant(
+            args.environment,
+            args.service,
+            args.to,
+            args.port,
+            policies.duration(args.ttl),
+        )
+        print(json.dumps(grant))
+    elif args.action == "revoke":
+        owner.revoke(args.environment, args.service, args.to)
+    elif args.action == "profile":
+        with policies.locked(home), owner.db() as db:
+            write_record(args.output, owner.profile(db, args.name))

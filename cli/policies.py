@@ -182,6 +182,13 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_policy ON jobs(policy);
                 CREATE TABLE IF NOT EXISTS removals(name TEXT PRIMARY KEY, target TEXT, kind TEXT, policy TEXT);
                 CREATE TABLE IF NOT EXISTS replays(hash TEXT PRIMARY KEY, expires INTEGER);
+                CREATE TABLE IF NOT EXISTS app_env(env TEXT PRIMARY KEY, peer TEXT UNIQUE,
+                    offer BLOB, setup TEXT UNIQUE, refresh TEXT UNIQUE);
+                CREATE TABLE IF NOT EXISTS app_grants(env TEXT, service TEXT, subject TEXT,
+                    record BLOB, PRIMARY KEY(env, service, subject));
+                CREATE TABLE IF NOT EXISTS app_jobs(name TEXT PRIMARY KEY, peer TEXT UNIQUE, record BLOB);
+                CREATE TABLE IF NOT EXISTS app_clock(id INTEGER PRIMARY KEY, generation INTEGER);
+                INSERT OR IGNORE INTO app_clock VALUES(1,0);
                 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, policy TEXT, slot INTEGER);
                 CREATE TABLE IF NOT EXISTS claims(policy TEXT, slot INTEGER, holder TEXT, card TEXT UNIQUE,
                     name TEXT UNIQUE COLLATE NOCASE, claimed INTEGER, deadline INTEGER,
@@ -459,7 +466,7 @@ class Store:
             raise ValueError("Identity rejected")
         return json.loads(proc.stdout)
 
-    def join(self, policy, token):
+    def join(self, policy, token, app_peer=None):
         actor = "client"
         known = None
         try:
@@ -536,6 +543,13 @@ class Store:
                     "UPDATE jobs SET state='issued',deadline=?,release_hash=? WHERE name=?",
                     (deadline, release_hash, name),
                 )
+                if app_peer is not None:
+                    import apps
+                    result = apps.Owner(self).job(
+                        db, known, name, app_peer, int(min(deadline, identity["expires"])), ticket
+                    )
+                    self.event(db, "job.issued", known, name, actor)
+                    return result
                 self.event(db, "job.issued", known, name, actor)
                 return ticket
         except ValueError:
@@ -582,6 +596,9 @@ class Store:
 
     def claim(self, body):
         try:
+            if "app" in body:
+                import apps
+                return apps.Owner(self).exchange(body)
             return self._claim(body)
         except ValueError:
             with self.db() as db:

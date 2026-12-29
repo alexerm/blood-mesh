@@ -245,7 +245,13 @@ class _Request(BaseHTTPRequestHandler):
                 if self.path == "/v1/leave":
                     self.server.release_job(policy[0], auth[0][7:])
                     return self.reply(200, b"{}")
-                ticket = self.server.join_job(policy[0], auth[0][7:])
+                apps = self.headers.get_all("X-Mesh-Apps", [])
+                if apps:
+                    if len(apps) != 1 or not re.fullmatch("[0-9a-f]{64}", apps[0]):
+                        return self.reply(400, b"Expected a worker key")
+                    ticket = self.server.join_job(policy[0], auth[0][7:], apps[0])
+                else:
+                    ticket = self.server.join_job(policy[0], auth[0][7:])
             except ValueError as exc:
                 return self.reply(403, str(exc).encode()[:256])
             except Exception:
