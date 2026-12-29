@@ -1,0 +1,235 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var errAppConfig = errors.New("invalid or unauthorized app configuration")
+
+// Verify a private copy so a concurrent refresh cannot replace verified bytes.
+func verifiedRecord(mesh, dir, path string) ([]byte, error) {
+	data, e := os.ReadFile(path)
+	if e != nil {
+		return nil, e
+	}
+	sig, e := os.ReadFile(path + ".sig")
+	if e != nil {
+		return nil, e
+	}
+	tmp, e := os.MkdirTemp("", "mesh-record-")
+	if e != nil {
+		return nil, e
+	}
+	defer os.RemoveAll(tmp)
+	file := filepath.Join(tmp, "record")
+	if e = os.WriteFile(file, data, 0600); e != nil {
+		return nil, e
+	}
+	if e = os.WriteFile(file+".sig", sig, 0600); e != nil {
+		return nil, e
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if exec.CommandContext(ctx, mesh, "app-verify", dir, file).Run() != nil {
+		return nil, errAppConfig
+	}
+	return data, nil
+}
+func ownID(mesh, dir string) (string, error) {
+	out, e := exec.Command(mesh, "app-id", dir).Output()
+	id := strings.TrimSpace(string(out))
+	if _, err := hex.DecodeString(id); e != nil || err != nil || len(id) != 64 {
+		return "", errAppConfig
+	}
+	return id, nil
+}
+func workerDial(mesh, dir, path string, n *network) (dialFunc, error) {
+	data, e := verifiedRecord(mesh, dir, path)
+	if e != nil {
+		return nil, e
+	}
+	id, e := ownID(mesh, dir)
+	var profile struct{ Peer string }
+	if e != nil || json.Unmarshal(data, &profile) != nil || profile.Peer != id {
+		return nil, errAppConfig
+	}
+	return appDialer(data, n)
+}
+func binding(s ApprovedService) SSHConfig {
+	return SSHConfig{Mode: s.Connector, Environment: s.Environment, Revision: s.Revision, Resolver: s.Resolver, Address: s.Address, HostKey: s.HostKey, User: s.User, Region: s.Region, Target: s.Target, Profile: s.Profile}
+}
+
+type appPeer struct {
+	*network
+	packets  net.Conn
+	listener net.Listener
+	cancel   context.CancelFunc
+}
+
+func (p *appPeer) close() { p.cancel(); p.listener.Close(); p.packets.Close(); p.network.Close() }
+func attachPeer(parent context.Context, conn net.Conn, id [32]byte, ip netip.Addr, port uint16, g *Gateway) (*appPeer, error) {
+	local, file, e := socketPair()
+	if e != nil {
+		return nil, e
+	}
+	packets, e := net.FileConn(file)
+	file.Close()
+	if e != nil {
+		local.Close()
+		return nil, e
+	}
+	n, e := newNetwork(ip, local)
+	if e != nil {
+		local.Close()
+		packets.Close()
+		return nil, e
+	}
+	l, e := gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(ip.As4()), Port: port}, ipv4.ProtocolNumber)
+	if e != nil {
+		n.Close()
+		packets.Close()
+		return nil, e
+	}
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		defer cancel()
+		var b [65568]byte
+		copy(b[:], id[:])
+		for {
+			size, e := packets.Read(b[32:])
+			if e != nil {
+				return
+			}
+			if _, e = conn.Write(b[:32+size]); e != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		peer := hex.EncodeToString(id[:])
+		for {
+			c, e := l.Accept()
+			if e != nil {
+				return
+			}
+			go g.ServeConn(ctx, peer, c)
+		}
+	}()
+	return &appPeer{n, packets, l, cancel}, nil
+}
+func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, ip netip.Addr, exited chan error) error {
+	own, e := ownID(mesh, dir)
+	if e != nil {
+		return e
+	}
+	a := &appAuthority{own: own, state: filepath.Join(dir, "app-generation")}
+	if e = a.refresh(mesh, dir, path, local); e != nil {
+		return e
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	cfg := binding(a.snapshot.Services[0])
+	for _, s := range a.snapshot.Services {
+		if binding(s) != cfg {
+			return errAppConfig
+		}
+	}
+	var connector Connector
+	switch cfg.Mode {
+	case "", "native":
+		connector = NewNativeConnector()
+	case "ssh", "ssh-ssm":
+		cfg.IdentityFile = key
+		connector, e = NewSSHConnector(ctx, cfg)
+		if e != nil {
+			return e
+		}
+	default:
+		return errAppConfig
+	}
+	g := NewGateway(connector, a.authorize, checkAnswers(mesh))
+	defer g.Close()
+	peers := map[[32]byte]*appPeer{}
+	defer func() {
+		for _, p := range peers {
+			p.close()
+		}
+	}()
+	var b [65568]byte
+	next := time.Now().Add(time.Second)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case e := <-exited:
+			exited <- e
+			return errors.New("gateway engine exited")
+		default:
+		}
+		if !time.Now().Before(next) {
+			if e = a.refresh(mesh, dir, path, local); e != nil {
+				return e
+			}
+			for id, p := range peers {
+				if !hasGrant(a, hex.EncodeToString(id[:])) {
+					p.close()
+					delete(peers, id)
+				}
+			}
+			next = time.Now().Add(time.Second)
+		}
+		conn.SetReadDeadline(next)
+		size, e := conn.Read(b[:])
+		if errors.Is(e, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		if size < 52 {
+			continue
+		}
+		id := [32]byte(b[:32])
+		p := peers[id]
+		if p == nil {
+			if len(peers) >= 256 || !hasGrant(a, hex.EncodeToString(id[:])) {
+				continue
+			}
+			p, e = attachPeer(ctx, conn, id, ip, port, g)
+			if e != nil {
+				return e
+			}
+			peers[id] = p
+		}
+		p.packets.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, e = p.packets.Write(b[32:size]); e != nil {
+			p.close()
+			delete(peers, id)
+		}
+	}
+}
+func hasGrant(a *appAuthority, peer string) bool {
+	for _, grant := range a.snapshot.Grants {
+		if grant.Peer == peer {
+			if _, _, e := a.authorize(peer, grant.ID, grant.Service); e == nil {
+				return true
+			}
+		}
+	}
+	return false
+}

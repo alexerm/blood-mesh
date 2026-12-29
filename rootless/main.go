@@ -316,6 +316,11 @@ func run() error {
 	dir := flag.String("dir", "", "mesh device directory")
 	server := flag.String("server", "", "mesh server host:port")
 	listen := flag.String("listen", "127.0.0.1:1080", "SOCKS5 loopback address")
+	apps := flag.String("apps", "", "signed worker profile")
+	gateway := flag.String("gateway", "", "signed gateway snapshot")
+	consent := flag.String("consent", "", "local approved services")
+	key := flag.String("identity-file", "", "gateway SSH key path")
+	port := flag.Uint("listener", 8443, "gateway mesh TCP port")
 	var forwards listFlag
 	flag.Var(&forwards, "forward", "loopback-address=mesh-host:port (repeatable)")
 	flag.Parse()
@@ -325,11 +330,24 @@ func run() error {
 	if _, _, err := net.SplitHostPort(*server); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
-	listener, err := loopback(*listen)
-	if err != nil {
-		return fmt.Errorf("SOCKS listener: %w", err)
+	if (*gateway != "" || *apps != "") && len(forwards) != 0 {
+		return errAppConfig
 	}
-	defer listener.Close()
+	var listener net.Listener
+	var err error
+	mode := "fd:3"
+	if *gateway != "" {
+		if *apps != "" || *consent == "" || *port == 0 || *port > 65535 {
+			return errAppConfig
+		}
+		mode = "appfd:3"
+	} else {
+		listener, err = loopback(*listen)
+		if err != nil {
+			return fmt.Errorf("SOCKS listener: %w", err)
+		}
+		defer listener.Close()
+	}
 	type forward struct {
 		listener net.Listener
 		host     string
@@ -361,7 +379,7 @@ func run() error {
 		return err
 	}
 	defer conn.Close()
-	cmd := exec.Command(*mesh, "up", *dir, *server, "fd:3")
+	cmd := exec.Command(*mesh, "up", *dir, *server, mode)
 	cmd.ExtraFiles = []*os.File{child}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -379,11 +397,21 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if *gateway != "" {
+		return runGateway(*mesh, *dir, *gateway, *consent, *key, uint16(*port), conn, ip, exited)
+	}
 	n, err := newNetwork(ip, conn)
 	if err != nil {
 		return err
 	}
 	defer n.Close()
+	dial := n.dial
+	if *apps != "" {
+		dial, err = workerDial(*mesh, *dir, *apps, n)
+		if err != nil {
+			return err
+		}
+	}
 	log.Printf("SOCKS5 listening on %s (mesh %s)", listener.Addr(), ip)
 	for _, f := range fs {
 		go func(f forward) {
@@ -425,7 +453,7 @@ func run() error {
 			if e != nil {
 				return
 			}
-			go socks(c, n.dial)
+			go socks(c, dial)
 		}
 	}()
 	sig := make(chan os.Signal, 1)
