@@ -1,6 +1,53 @@
 namespace mesh
 
 priv const APP_CONTEXT: [u8] = b"blood-mesh private apps v1"
+priv const APP_PROOF_CONTEXT: [u8] = b"blood-mesh private app gateway challenge v1"
+
+/// The enrollment service issues and consumes the single-use challenge in path.
+priv fn app_prove(dir: str, path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let key = load_key(dir)?
+    let message = policy_message(path, APP_PROOF_CONTEXT)?
+    let proof = Sig.MlDsa87.public(key.sign)?
+    proof.push_bytes(Sig.MlDsa87.sign(key.sign, message.view_of())?.view_of())
+    write_private("${path}.proof", proof.view_of())?
+}
+
+priv fn app_proof(expected: [u8; 32], path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let proof = load("${path}.proof")?
+    let n = Sig.MlDsa87.public_len()
+    if proof.len() != n + Sig.MlDsa87.len() { fail Error.Auth }
+    let b = proof.view_of()
+    if device_id(b[0..n])? != expected { fail Error.Auth }
+    let message = policy_message(path, APP_PROOF_CONTEXT)?
+    Sig.MlDsa87.verify(b[0..n], message.view_of(), b[n..b.len])?
+}
+
+test "gateway proof binds a challenge to one device signing identity" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        let dir = "${root}/phone"
+        create_key(dir)?
+        let path = "${root}/challenge"
+        let id = device_id(Sig.MlDsa87.public(load_key(dir)?.sign)?.view_of())?
+        write_private(path, b"challenge")?
+        app_prove(dir, path)?
+        app_proof(id, path)?
+        assert try { app_proof([0u8; 32], path)?; false } catch { _ => true }
+        replace_file(path, b"changed")?
+        assert try { app_proof(id, path)?; false } catch { _ => true }
+        replace_file(path, b"challenge")?
+        let proof = load("${path}.proof")?
+        let at = Sig.MlDsa87.public_len()
+        let byte = proof.slice_mut(at, at + 1)
+        byte[0] = byte[0] ^ 1
+        replace_file("${path}.proof", proof.view_of())?
+        assert try { app_proof(id, path)?; false } catch { _ => true }
+        replace_file("${path}.proof", b"short")?
+        assert try { app_proof(id, path)?; false } catch { _ => true }
+    }
+}
 
 /// Check the complete answer set before a connector dials a numeric address.
 priv fn app_check(cidrs: str, answers: str) fails { Error } {

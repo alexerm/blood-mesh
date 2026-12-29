@@ -159,6 +159,8 @@ priv const USAGE: str = "usage:
   mesh app-sign DIR FILE       sign a private app record, creating FILE.sig
   mesh app-verify DIR FILE     verify a private app record against DIR/admin.pub
   mesh app-id DIR              print this device's signing identity
+  mesh app-prove DIR FILE      sign a gateway challenge, creating FILE.proof
+  mesh app-proof PEERHEX FILE  verify FILE.proof against a device signing identity
   mesh app-gateway DIR NAME    print an approved gateway identity and address
   mesh app-access DIR WORKER GATEWAY PORT
                                verify isolated access to the gateway listener
@@ -264,6 +266,10 @@ pub fn main() -> u8 {
                 sign_record(a[1], a[2], APP_CONTEXT)?
             } else if a.len() == 3 && a[0] == "app-verify" {
                 verify_record(a[1], a[2], APP_CONTEXT)?
+            } else if a.len() == 3 && a[0] == "app-prove" {
+                app_prove(a[1], a[2])?
+            } else if a.len() == 3 && a[0] == "app-proof" {
+                app_proof(parse_key(a[1])?, a[2])?
             } else if a.len() == 2 && a[0] == "app-id" {
                 let key = load_key(a[1])?
                 let id = device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
