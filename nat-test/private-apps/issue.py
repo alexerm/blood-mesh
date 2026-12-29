@@ -28,6 +28,14 @@ if name == "release":
     store.release(
         "build", hashlib.sha256((home / peer / "ticket").read_bytes()).hexdigest()
     )
+    identity = apps.read(home / peer / "apps.json")["Peer"]
+    with store.db() as db:
+        assert not db.execute(
+            "SELECT 1 FROM app_jobs WHERE peer=?", (identity,)
+        ).fetchone()
+        assert db.execute(
+            "SELECT 1 FROM app_used_keys WHERE peer=?", (identity,)
+        ).fetchone()
     sys.exit(0)
 claims = dict(subject="workflow", jti=name, expires=int(time.time()) + 240)
 with patch.object(store, "verify", return_value=claims):

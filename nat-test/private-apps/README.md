@@ -20,8 +20,11 @@ network namespace with its own test DNS and HTTPS servers. Both servers use
 the same address and name. Each worker uses a separate namespace and runs
 without Linux capabilities. The first job and its replacement use the CI
 issuer with an offline test double for external OIDC claims. The other
-environment uses an enrolled device. Chromium uses the SOCKS proxy directly
-and verifies the test certificate against a local test CA.
+environment uses an enrolled device. Two simultaneous `mesh run` commands
+launch Playwright in separate namespaces with the test CA installed. A second
+launcher in either namespace must be refused. Terminating the helper must stop
+the workload and descendants. The gateway signs both live access observations
+and the owner verifies them before retiring either grant.
 
 Setup time covers automated key generation through the first allow and deny.
 It excludes image builds, test servers and human approval. For outage testing,

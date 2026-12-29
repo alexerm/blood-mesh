@@ -1,5 +1,6 @@
 """Use real signed maps and profiles on a disposable, offline Docker network."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -212,15 +213,7 @@ def gateway(env):
     )
 
 
-def worker(name, grant):
-    if not (work / name / "apps.json").exists():
-        policy("profile", name, "--output", f"/w/{name}/apps.json")
-    if name != grant:
-        # A peer already allowed onto the mesh listener presents a copied grant.
-        profile = json.loads((work / name / "apps.json").read_text())
-        profile["Apps"] = json.loads((work / grant / "apps.json").read_text())["Apps"]
-        signed(name, "apps.json", profile)
-    app(name, "-apps", "/m/apps.json", "-listen", "127.0.0.1:1080")
+def trust_browser(name):
     execute(
         name,
         "sh",
@@ -236,6 +229,75 @@ def worker(name, grant):
         ! env | grep '^AWS_'
     """,
     )
+
+
+def managed(name, env):
+    (work / name / "endpoint").write_text("192.0.2.10:51820\n")
+    (work / name / "expect.json").write_text(json.dumps(dict(name=name, env=env)))
+    spawn(
+        name,
+        "sleep",
+        "infinity",
+        opts=(
+            "--user",
+            "1000:1000",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "-v",
+            f"{work / name}:/job/device",
+            "-v",
+            f"{mesh}:/opt/lib/blood-mesh/mesh-core:ro",
+            "-v",
+            f"{helper}:/opt/lib/blood-mesh/mesh-rootless:ro",
+            "-v",
+            f"{cli}:/opt/bin:ro",
+            *(
+                arg
+                for path in cli.glob("*.py")
+                for arg in ("-v", f"{path}:/opt/lib/blood-mesh/{path.name}:ro")
+            ),
+            "-v",
+            f"{tls}/ca.pem:/ca.pem:ro",
+            "-v",
+            f"{work}/resolv.conf:/etc/resolv.conf:ro",
+            "-e",
+            "MESH_HOME=/job",
+            "-e",
+            "PATH=/opt/bin:/opt/probe/node_modules/.bin:/usr/bin:/bin",
+            "-w",
+            "/tmp/user",
+        ),
+    )
+    trust_browser(name)
+    execute(
+        name, "sh", "-ec", "cp /probe/playwright.config.js /probe/private.spec.js ."
+    )
+    subject = json.loads((work / name / "apps.json").read_text())["Subject"]
+    result = execute(
+        name, "mesh", "run", "--as", subject, "--", "playwright", "test", timeout=55
+    )
+    assert "1 passed" in result.stdout, result.stdout
+    print("verified managed Playwright", name, env)
+    for backend in ("alpha", "beta"):
+        logs = docker("logs", prefix + backend + "net").stdout
+        assert (f"/managed-{name} " in logs) == (backend == env), logs
+    denied = execute(
+        name, "mesh", "explain", "https://prod.private.test/?token=redact", check=False
+    )
+    assert denied.returncode and "redact" not in denied.stdout + denied.stderr
+    info = json.loads(denied.stdout)
+    assert info["dns"] == "protected" and info["authorization"] == "unconfirmed"
+    execute(name, "python3", "/probe/isolation.py", subject)
+
+
+def worker(name, grant):
+    if not (work / name / "apps.json").exists():
+        probe = ["--deny-probe-from", f"/w/{grant}/apps.json"] if name != grant else []
+        policy("profile", name, *probe, "--output", f"/w/{name}/apps.json")
+    app(name, "-apps", "/m/apps.json", "-listen", "127.0.0.1:1080")
+    trust_browser(name)
 
 
 def curl(name, url, direct=False):
@@ -427,6 +489,8 @@ def run():
         policy(
             "setup",
             env,
+            "--classification",
+            "nonproduction",
             "--gateway",
             env,
             "--services",
@@ -438,7 +502,7 @@ def run():
         )
         policy("pair", invite, "--dir", "/w/" + env, "--services", services)
         grant(env, "build" if env == "alpha" else name)
-    grant("alpha", "other")
+
     first = job("first")
     publish()
     refresher = threading.Thread(target=refresh, daemon=True)
@@ -464,6 +528,27 @@ def run():
     assert curl("other", url + "copied").returncode == 97
     assert curl("first", "https://prod.private.test/").returncode == 97
     assert "/copied " not in docker("logs", prefix + "alphanet").stdout
+    policy(
+        "verify",
+        "alpha",
+        "--allow",
+        "/w/alpha/app-allowed.json",
+        "--deny",
+        "/w/alpha/app-denied.json",
+        "--denied-device",
+        "other",
+    )
+    # An out-of-band device removal must leave the other job usable.
+    with lock:
+        grant("alpha", "other")
+        publish()
+        before = json.loads((work / "alpha/gateway.json").read_text())
+        assert len(before["Grants"]) == 2
+        admin("revoke", "/w/admin", "other")
+        publish()
+        after = json.loads((work / "alpha/gateway.json").read_text())
+        assert [g["Peer"] for g in after["Grants"]] == [first]
+    assert curl("first", url + "survives").stdout == "alpha"
     # Keep the second device, endpoint and grant unchanged. Only the signed
     # gateway key changes. The same browser must work again after restoration.
     remove("second")
@@ -485,6 +570,14 @@ def run():
     elapsed = time.monotonic() - start
     assert elapsed < 600
     print("signed mesh setup through first allow and deny", elapsed)
+    remove("first")
+    remove("second")
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(managed, ["first", "second"], ["alpha", "beta"]))
+    assert (
+        execute("first", "readlink", "/proc/self/ns/net").stdout
+        != execute("second", "readlink", "/proc/self/ns/net").stdout
+    )
     remove("first")
     with lock:
         execute("owner", "python3", "/probe/issue.py", "release", "first")
@@ -560,6 +653,8 @@ def run():
         browsers={"first": "alpha", "second": "beta", "replacement": "alpha"},
         denied=["copied grant", "wrong gateway key", "production", "retired gateway"],
         public_direct=True,
+        concurrent_managed_browsers=2,
+        verified_gateway="alpha",
     )
     (work / "results.json").write_text(json.dumps(report, indent=2))
     print(report)
