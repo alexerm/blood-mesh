@@ -47,11 +47,15 @@ class BrowserTest(unittest.TestCase):
             self.addCleanup(server.shutdown)
             cwd = Path(tmp)
             (cwd / "playwright.config.js").write_text("""
-module.exports = { use: { launchOptions: { executablePath: process.env.CHROMIUM } } };
+module.exports = {
+  use: {launchOptions: {executablePath: process.env.CHROMIUM}},
+  projects: [{name: 'linux', use: {browserName: 'chromium', viewport: {width: 800, height: 600}}}],
+};
 """)
             (cwd / "app.spec.js").write_text("""
 const {test, expect} = require('@playwright/test');
 test('private DNS', async ({page}) => {
+  expect(page.viewportSize()).toEqual({width: 800, height: 600});
   await page.goto('http://private-app.invalid/');
   await expect(page.locator('body')).toContainText('app-proof');
 });

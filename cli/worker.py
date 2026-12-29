@@ -2,6 +2,9 @@
 
 import argparse
 from contextlib import contextmanager
+import socket
+import sys
+import threading
 import json
 import os
 from pathlib import Path
@@ -17,13 +20,82 @@ from urllib.parse import urlsplit
 def job_environment(source):
     # Job credentials are scoped by the launcher. Keep enrollment and gateway
     # credentials out of both the helper and the process it fronts.
-    excluded = ("AWS_", "SSH_", "ACTIONS_ID_TOKEN_REQUEST_", "GOOGLE_APPLICATION_CREDENTIALS",
-                "AZURE_CLIENT_SECRET", "KUBECONFIG")
-    return {k: v for k, v in source.items() if not k.startswith(excluded)}
+    allowed = {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TZ",
+        "CI",
+        "USER",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "NODE_PATH",
+    }
+    return {k: v for k, v in source.items() if k in allowed}
 
 
-def profile(device, core, subject):
-    path = device / "apps.json"
+@contextmanager
+def isolated():
+    error = "use a dedicated non-root Docker job with --cap-drop=ALL --security-opt=no-new-privileges"
+    if (
+        sys.platform != "linux"
+        or os.geteuid() == 0
+        or not Path("/.dockerenv").is_file()
+    ):
+        raise RuntimeError(error)
+    status = dict(
+        line.split(":", 1)
+        for line in Path("/proc/self/status").read_text().splitlines()
+    )
+    if int(status["CapBnd"], 16) or int(status["NoNewPrivs"]) != 1:
+        raise RuntimeError(error)
+    # Initial Linux network and PID namespaces belong to the host.
+    if (
+        Path("/proc/self/ns/net").stat().st_ino in (4026531997, 4026531837)
+        or Path("/proc/self/ns/pid").stat().st_ino == 4026531836
+    ):
+        raise RuntimeError(error)
+    if any(
+        (Path.home() / name).exists()
+        for name in (
+            ".aws",
+            ".ssh",
+            ".kube",
+            ".azure",
+            ".config/gcloud",
+            ".netrc",
+            "/var/run/docker.sock",
+            "/run/secrets",
+            "/var/run/secrets",
+        )
+    ):
+        raise RuntimeError(
+            "remove mounted credentials and host control sockets from the job"
+        )
+    # Abstract sockets are scoped by network namespace, even across filesystems.
+    with socket.socket(socket.AF_UNIX) as lock:
+        try:
+            lock.bind(b"\x00blood-mesh-private-app-worker")
+        except OSError:
+            raise RuntimeError("a worker already owns this network namespace") from None
+        yield
+
+
+@contextmanager
+def snapshot(device):
+    # Both verifiers consume this private copy. Publishing a new profile replaces
+    # only the source files and cannot switch the selected subject during startup.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "apps.json"
+        for name in ("apps.json", "apps.json.sig"):
+            dest = Path(tmp) / name
+            dest.write_bytes((device / name).read_bytes())
+            dest.chmod(0o400)
+        yield path
+
+
+def profile(device, core, subject, path):
     sp.check_output([core, "app-verify", device, path])
     data = json.loads(path.read_bytes())
     card = sp.check_output([core, "card", device]).decode().strip()
@@ -38,18 +110,30 @@ def profile(device, core, subject):
     return data
 
 
-def stop(child):
-    if child.poll() is None:
-        child.terminate()
+def stop(child, group=True):
+    if not group:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except sp.TimeoutExpired:
+                child.kill()
+                child.wait()
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
         try:
-            child.wait(timeout=5)
+            child.wait(timeout=2)
         except sp.TimeoutExpired:
-            child.kill()
-            child.wait()
+            pass
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
 
 
 @contextmanager
-def proxy(device, core, helper):
+def proxy(device, core, helper, path, group):
     server = (device / "endpoint").read_text().strip()
     args = [
         helper,
@@ -60,11 +144,17 @@ def proxy(device, core, helper):
         "-dir",
         device,
         "-apps",
-        device / "apps.json",
+        path,
         "-listen",
         "127.0.0.1:0",
     ]
-    with sp.Popen(args, stdout=sp.DEVNULL, stderr=sp.PIPE, env=job_environment(os.environ)) as child:
+    with sp.Popen(
+        args,
+        stdout=sp.DEVNULL,
+        stderr=sp.PIPE,
+        env=job_environment(os.environ),
+        start_new_session=group,
+    ) as child:
         try:
             deadline = time.monotonic() + 35
             with selectors.DefaultSelector() as selector:
@@ -80,7 +170,6 @@ def proxy(device, core, helper):
                     )
                     if match:
                         # Keep draining logs without writing any app hostnames to job output.
-                        import threading
 
                         def drain():
                             while child.stderr.read(8192):
@@ -89,16 +178,17 @@ def proxy(device, core, helper):
                         thread = threading.Thread(target=drain, daemon=True)
                         thread.start()
                         try:
-                            yield match[1].decode()
+                            yield match[1].decode(), child
                         finally:
-                            stop(child)
-                            thread.join()
+                            stop(child, group)
+                            thread.join(timeout=2)
                         return
                     if time.monotonic() >= deadline:
                         break
             raise RuntimeError("private app proxy did not start")
         finally:
-            stop(child)
+            if child.poll() is None:
+                stop(child, group)
 
 
 _PLAYWRIGHT = """
@@ -106,10 +196,12 @@ const config = source.default || source;
 function managed(use = {}) {
     const launch = use.launchOptions || {};
     if ((use.browserName && use.browserName !== 'chromium') || use.connectOptions ||
-        use.ignoreHTTPSErrors || launch.ignoreDefaultArgs)
+        use.ignoreHTTPSErrors || use.proxy || use.contextOptions?.ignoreHTTPSErrors ||
+        use.contextOptions?.proxy || launch.ignoreDefaultArgs || launch.proxy ||
+        launch.args?.length || launch.env || launch.ignoreHTTPSErrors)
         throw new Error('Private apps require local Chromium with certificate validation');
     const proxy = {server};
-    const args = [...(launch.args || []), '--disable-quic', '--dns-prefetch-disable',
+    const args = ['--disable-quic', '--dns-prefetch-disable',
         '--disable-features=DnsOverHttps,AsyncDns', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'];
     return {...use, proxy, launchOptions: {...launch, args, proxy}};
 }
@@ -147,7 +239,7 @@ def browser(command, proxy_address, cwd):
         yield [*command, "--config", f.name]
 
 
-def probe(address, url, entries):
+def probe(address, url, entries, protected=()):
     try:
         target = urlsplit(url)
         host = target.hostname
@@ -164,7 +256,10 @@ def probe(address, url, entries):
         raise ValueError("expected an HTTPS app URL") from None
     status = dict(
         grant="denied",
-        dns="unmatched",
+        authorization="unconfirmed",
+        dns="protected"
+        if any(host == suffix or host.endswith("." + suffix) for suffix in protected)
+        else "unmatched",
         gateway="unknown",
         tcp="untested",
         tls="untested",
@@ -174,7 +269,7 @@ def probe(address, url, entries):
         if entry["Host"] == host and entry["Port"] == port:
             status.update(dns="protected", service=entry["Service"])
             if entry["Expiry"] > time.time():
-                status["grant"] = "active"
+                status["grant"] = "locally-unexpired"
                 break
     else:
         return status
@@ -197,6 +292,7 @@ def probe(address, url, entries):
             f"https://{host}:{port}/",
         ],
         capture_output=True,
+        env=job_environment(os.environ),
         text=True,
         timeout=15,
     )
@@ -208,29 +304,46 @@ def probe(address, url, entries):
         and result.stdout.isdecimal()
         and 100 <= int(result.stdout) < 600
     ):
-        status.update(tls="verified", http=int(result.stdout))
+        status.update(
+            tls="verified", authorization="confirmed", http=int(result.stdout)
+        )
     return status
 
 
 def main(argv, device, core, helper):
+    if argv[1:] in (["--help"], ["-h"]):
+        return launch(argv, device, core, helper, None)
+    with isolated():
+        if argv == ["run", "--check-runtime"]:
+            return 0
+        with snapshot(device) as path:
+            return launch(argv, device, core, helper, path)
+
+
+def launch(argv, device, core, helper, path):
     run = argv[0] == "run"
-    parser = argparse.ArgumentParser(prog="mesh " + argv[0])
+    parser = argparse.ArgumentParser(
+        prog="mesh " + argv[0],
+        epilog="Run mesh run --check-runtime to verify job isolation before enrollment."
+        if run
+        else None,
+    )
     parser.add_argument("--as", dest="subject", required=run)
     if run:
         parser.add_argument("cmd", nargs=argparse.REMAINDER)
     else:
         parser.add_argument("url")
     args = parser.parse_args(argv[1:])
-    data = profile(device, core, args.subject)
+    data = profile(device, core, args.subject, path)
 
     def cancel(sig, frame):
         raise SystemExit(128 + sig)
 
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGHUP, cancel)
-    with proxy(device, core, helper) as address:
+    with proxy(device, core, helper, path, run) as (address, child):
         if not run:
-            info = probe(address, args.url, data["Apps"])
+            info = probe(address, args.url, data["Apps"], data["Protected"])
             print(json.dumps(dict(identity=data["Subject"], **info)))
             return int(info["http"] is None)
         command = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
@@ -248,9 +361,18 @@ def main(argv, device, core, helper):
         for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
             env.pop(key, None)
         with browser(command, address, Path.cwd()) as cmd:
-            with sp.Popen(cmd, env=env) as proc:
+            return supervise(cmd, env, child)
+
+
+def supervise(cmd, env, child):
+    with sp.Popen(cmd, env=env, start_new_session=True) as proc:
+        try:
+            while child.poll() is None:
                 try:
-                    code = proc.wait()
+                    code = proc.wait(timeout=0.1)
                     return code if code >= 0 else 128 - code
-                finally:
-                    stop(proc)
+                except sp.TimeoutExpired:
+                    continue
+            raise RuntimeError("private app proxy stopped")
+        finally:
+            stop(proc)

@@ -95,6 +95,18 @@ test('installed keygen card matches app-id and survives a rejected join', { skip
   fs.rmSync(d, { recursive: true });
 });
 
+test('rejects shared execution before requesting a worker identity', async () => {
+  const f = fixture();
+  Object.assign(f.env, {INPUT_ROOTLESS: 'true', INPUT_POLICY: 'build',
+    INPUT_TARGET_HOST: 'app.test.example', GITHUB_ENV: path.join(f.env.RUNNER_TEMP, 'env')});
+  f.io.command = (_, args) => {
+    assert.deepEqual(args, ['run', '--check-runtime']);
+    throw new Error('shared runtime');
+  };
+  await assert.rejects(main(f.env, f.io), /shared runtime/);
+  assert.deepEqual(f.calls, []);
+});
+
 for (const ready of [true, false]) test('rootless waits for gateway refresh, ready=' + ready, async () => {
   const f = fixture();
   f.env.INPUT_ROOTLESS = 'true';
@@ -141,8 +153,8 @@ for (const ready of [true, false]) test('rootless waits for gateway refresh, rea
     return;
   }
   await main(f.env, f.io);
-  assert.equal(calls[0], 'join');
-  assert.ok(calls.length > 2 && calls.slice(1).every(op => op === 'explain'));
+  assert.deepEqual(calls.slice(0, 2), ['run', 'join']);
+  assert.ok(calls.length > 3 && calls.slice(2).every(op => op === 'explain'));
   assert.ok(clock >= 10000 && clock < 12000);
   assert.equal(fs.readFileSync(f.env.GITHUB_ENV, 'utf8'), 'MESH_HOME=' + dir(f) + '\n');
   await cleanup(dir(f), f.io);

@@ -145,6 +145,7 @@ async function main(env = process.env, overrides = {}) {
   const timeout = Number(input(env, 'timeout-seconds') || '30');
   if (!audience || !input(env, 'mesh-path') || !server || !name || !host || !Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(timeout) || timeout < 1 || timeout > 300 || !/^[a-zA-Z0-9_.-]{1,15}$/.test(tun)) throw new Error('Invalid action inputs');
   if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || !env.GITHUB_STATE || !env.RUNNER_TEMP) throw new Error('GitHub OIDC and runner environment are required');
+  if (rootless) io.command(mesh, ['run', '--check-runtime']);
   const oidc = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
   if (oidc.protocol !== 'https:') throw new Error('OIDC URL must use HTTPS');
   oidc.searchParams.set('audience', audience);

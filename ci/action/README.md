@@ -39,11 +39,16 @@ jobs:
 
 ## Rootless private apps
 
-Use a disposable Linux job with its own network namespace, curl, the installed
-mesh CLI and its companion binaries. Isolate other jobs from its loopback
-listener and device key. Keep cloud credentials and alternate private routes
-outside this job. The owner grants the signed CI policy access to a service
-through an isolated gateway listener.
+Use one disposable Linux Docker container per job with its own PID and
+network namespaces, a non-root user, `--cap-drop=ALL` and
+`--security-opt=no-new-privileges`. Supply curl, the installed mesh CLI
+and its companion binaries. Run `mesh run --check-runtime` before enrollment.
+The action performs this check before requesting OIDC. A namespace lock admits
+one launcher at a time. The runner must isolate the job filesystem, deny cloud
+metadata and alternate private routes, and keep credential mounts, Docker
+sockets and unrelated processes outside the job. The CLI checks common
+credential paths and passes only basic runtime variables to commands.
+The owner grants the signed CI policy access through an isolated gateway listener.
 
 Set `rootless: 'true'`, `mesh-path: /opt/blood-mesh/bin/mesh` and use the
 approved app hostname and HTTPS port as `target-host` and `target-port`.
