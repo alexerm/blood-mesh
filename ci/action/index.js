@@ -64,9 +64,27 @@ function keygen(mesh, data) {
   return result.stdout.trim();
 }
 
-function command(program, args, home) {
-  const result = spawnSync(program, args, { stdio: 'ignore', timeout: 60000,
-    env: home ? { ...process.env, MESH_HOME: home } : process.env });
+function command(program, args, home, budget) {
+  if (home) {
+    // The probe owns a rootless helper and engine. Bound the whole process group.
+    return new Promise((resolve, reject) => {
+      const probe = spawn(program, args, { stdio: 'ignore', detached: true,
+        env: { ...process.env, MESH_HOME: home } });
+      const timer = setTimeout(() => {
+        if (probe.pid) {
+          try { process.kill(-probe.pid, 'SIGKILL'); }
+          catch (error) { if (error.code !== 'ESRCH') reject(error); }
+        }
+      }, budget);
+      probe.once('error', error => { clearTimeout(timer); reject(error); });
+      probe.once('exit', code => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error('Probe failed'));
+      });
+    });
+  }
+  const result = spawnSync(program, args, { stdio: 'ignore', timeout: 60000 });
   if (result.error || result.status !== 0) throw new Error('Command failed');
 }
 
@@ -91,7 +109,7 @@ function connect(host, port) {
   });
 }
 
-const defaults = { request, command, keygen, start, connect, sleep: ms => new Promise(r => setTimeout(r, ms)), platform: os.platform(), procExists: fs.existsSync, readProc: p => fs.readFileSync(p) };
+const defaults = { request, command, keygen, start, connect, now: () => performance.now(), sleep: ms => new Promise(r => setTimeout(r, ms)), platform: os.platform(), procExists: fs.existsSync, readProc: p => fs.readFileSync(p) };
 const input = (env, name) => (env[`INPUT_${name.toUpperCase()}`] ?? env[`INPUT_${name.replaceAll('-', '_').toUpperCase()}`] ?? '').trim();
 
 function requestFailure(message, cause) {
@@ -176,7 +194,18 @@ async function main(env = process.env, overrides = {}) {
         fs.writeFileSync(path.join(data, file), Buffer.from(value, 'base64'), { flag: 'wx', mode: 0o600 });
       }
       fs.writeFileSync(path.join(data, 'endpoint'), server + '\n', { flag: 'wx', mode: 0o600 });
-      io.command(mesh, ['explain', 'https://' + host + ':' + port], dir);
+      // The gateway receives the new grant on its next signed snapshot refresh.
+      const deadline = io.now() + timeout * 1000;
+      for (;;) {
+        const remaining = Math.floor(deadline - io.now());
+        if (remaining <= 0) throw new Error('Mesh target was not reachable before the timeout');
+        try {
+          await io.command(mesh, ['explain', 'https://' + host + ':' + port], dir, remaining);
+          if (io.now() < deadline) break;
+        } catch { /* The gateway may still have the previous snapshot. */ }
+        const delay = Math.min(1000, deadline - io.now());
+        if (delay > 0) await io.sleep(delay);
+      }
       fs.appendFileSync(env.GITHUB_ENV, 'MESH_HOME=' + dir + '\n');
       return;
     }

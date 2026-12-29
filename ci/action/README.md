@@ -51,7 +51,8 @@ Keep the policy, broker, audience, coordinator and device inputs above.
 This mode creates fresh keys, exchanges the OIDC token for a ticket and a
 device-bound app profile, then probes HTTPS with certificate validation.
 The probe sends HEAD to the origin root. A redirect confirms reachability
-only. Interface and TCP timeout settings apply to the privileged mode.
+only. The action retries while the gateway receives its new grants, bounded
+by `timeout-seconds` (30 by default). The interface setting applies to privileged mode.
 
 The action exports MESH_HOME for subsequent job steps. Run
 `mesh run --as backend-tests -- playwright test` with the CLI and Playwright

@@ -83,7 +83,19 @@ test('obtains OIDC with the audience, sends raw ticket to mesh, verifies TCP and
   await cleanup(dir(f), f.io);
 });
 
-test('rootless apps bind the ticket to a fresh key, check HTTPS and clean up without sudo', async () => {
+test('installed keygen card matches app-id and survives a rejected join', { skip: !process.env.MESH_CLI }, () => {
+  const d = fs.mkdtempSync(path.join(root, 'key-'));
+  const invoke = (...args) => spawnSync(process.env.MESH_CLI, args, { encoding: 'utf8' });
+  const card = invoke('keygen', d).stdout.trim();
+  assert.match(card, /^[a-f0-9]{128}$/);
+  assert.equal(invoke('app-id', d).stdout.trim(), card.slice(64));
+  fs.writeFileSync(path.join(d, 'bad-ticket'), Buffer.alloc(147));
+  assert.notEqual(invoke('join', d, '127.0.0.1:51820', path.join(d, 'bad-ticket'), 'test').status, 0);
+  assert.equal(invoke('card', d).stdout.trim(), card);
+  fs.rmSync(d, { recursive: true });
+});
+
+for (const ready of [true, false]) test('rootless waits for gateway refresh, ready=' + ready, async () => {
   const f = fixture();
   f.env.INPUT_ROOTLESS = 'true';
   f.env.INPUT_POLICY = 'build';
@@ -105,18 +117,33 @@ test('rootless apps bind the ticket to a fresh key, check HTTPS and clean up wit
   };
   f.io.start = () => assert.fail('unexpected privileged launcher');
   const calls = [];
-  f.io.command = (program, args, home) => {
+  let clock = 0;
+  f.io.now = () => clock;
+  f.io.sleep = async ms => { clock += ms; };
+  f.env.INPUT_TIMEOUT_SECONDS = '12';
+  f.io.command = (program, args, home, budget) => {
     assert.equal(program, '/trusted/mesh');
     calls.push(args[0]);
     if (args[0] === 'explain') {
       assert.equal(home, dir(f));
+      assert.ok(budget > 0 && budget <= 12000 - clock);
+      if (!ready || clock < 10000) throw new Error('not ready');
       assert.equal(args[1], 'https://app.test.example:443');
       assert.deepEqual(fs.readFileSync(path.join(home, 'device/apps.json')), profile);
       assert.deepEqual(fs.readFileSync(path.join(home, 'device/apps.json.sig')), signature);
     }
   };
+  if (!ready) {
+    await assert.rejects(main(f.env, f.io), /before the timeout/);
+    assert.equal(clock, 12000);
+    assert.ok(!fs.existsSync(f.env.GITHUB_ENV));
+    assert.ok(!fs.existsSync(dir(f)));
+    return;
+  }
   await main(f.env, f.io);
-  assert.deepEqual(calls, ['join', 'explain']);
+  assert.equal(calls[0], 'join');
+  assert.ok(calls.length > 2 && calls.slice(1).every(op => op === 'explain'));
+  assert.ok(clock >= 10000 && clock < 12000);
   assert.equal(fs.readFileSync(f.env.GITHUB_ENV, 'utf8'), 'MESH_HOME=' + dir(f) + '\n');
   await cleanup(dir(f), f.io);
   assert.ok(!fs.existsSync(dir(f)));

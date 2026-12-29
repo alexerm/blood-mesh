@@ -37,7 +37,7 @@ inputs:
     required: false
     default: mesh0
   timeout-seconds:
-    description: Time to wait for TCP reachability
+    description: Time to wait for TCP reachability or rootless HTTPS readiness
     required: false
     default: '30'
 runs:
