@@ -19,6 +19,7 @@ type gatewayStream struct {
 // Gateway owns a single connector binding. Authorization returns the earliest
 // applicable deadline, including the current signed freshness lease.
 type Gateway struct {
+	observe   func(peer, grant, service string, allowed bool)
 	connector Connector
 	authorize func(peer, grant, service string) (ApprovedService, time.Time, error)
 	check     func(ApprovedService, DNSAnswers) (netip.Addr, error)
@@ -145,6 +146,9 @@ func (g *Gateway) ServeConn(parent context.Context, peer string, conn net.Conn) 
 	g.mu.Unlock()
 	session := g.session()
 	s, until, err := g.authorize(peer, grant, id)
+	if err != nil && g.observe != nil && ctx.Err() == nil {
+		g.observe(peer, grant, id, false)
+	}
 	if err != nil || s.ID != id || s.Revision == "" || s.Port == 0 || session == 0 || !time.Now().Before(until) || ctx.Err() != nil {
 		denyOpen(conn)
 		return
@@ -210,6 +214,9 @@ func (g *Gateway) ServeConn(parent context.Context, peer string, conn net.Conn) 
 	defer closeUpstream()
 	if _, err := io.WriteString(conn, "OK\n"); err != nil {
 		return
+	}
+	if g.observe != nil {
+		g.observe(peer, grant, id, true)
 	}
 	conn.SetDeadline(time.Time{})
 	copied := make(chan struct{})
