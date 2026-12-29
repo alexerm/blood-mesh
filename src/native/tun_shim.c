@@ -16,6 +16,14 @@
 
 /* Rootless devices exchange packets with the parent process. */
 int bm_raw_fd = -1;
+
+/* A lost eviction leaves private streams open. Report even a full datagram queue. */
+int bm_app_evict(int fd, const uint8_t *frame, size_t n) {
+  if (fd < 0 || fd != bm_raw_fd || n != 40) return -1;
+  ssize_t written;
+  do { written = send(fd, frame, n, MSG_DONTWAIT); } while (written < 0 && errno == EINTR);
+  return written == (ssize_t)n ? 0 : -1;
+}
 #ifdef __linux__
 int bm_android_tun_fd = -1;
 int bm_android_dns_fd = -1;

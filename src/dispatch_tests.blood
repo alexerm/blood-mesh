@@ -1,7 +1,7 @@
 namespace mesh
 
 priv fn dispatch_remote(move t: Tunnel, name: str, ip: u32) -> Remote {
-    Remote { device: Device { name: name.clone(), ip, wg: t.config.peer, id: t.config.peer_id, segments: 1 }, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
+    Remote { app_generation: 0, device: Device { name: name.clone(), ip, wg: t.config.peer, id: t.config.peer_id, segments: 1 }, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
 }
 
 test "dispatch follows real handshakes and tunnel index changes" {

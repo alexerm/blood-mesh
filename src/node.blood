@@ -86,6 +86,7 @@ priv struct Probe { nonce: u64, addr: std.sys.SocketAddr }
 
 /// Another device, as this program sees it.
 priv struct Remote {
+    app_generation: u64,
     device: Device,
     t: Tunnel,
     /// Server: where the device's last authentic packet came from. Node: a proven direct path.
@@ -107,7 +108,7 @@ priv fn remote(key: DeviceKey, own_ip: u32, d: Device, dial: bool, to_server: bo
         private: key.wg, peer: d.wg, psk: [0u8; 32], local_ip: own_ip, peer_ip: d.ip, dial, quantum: true,
         sign_seed: key.sign, peer_id: d.id, timers,
     }
-    Remote { device: d.clone(), t: Tunnel.new(config)?, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
+    Remote { app_generation: 0, device: d.clone(), t: Tunnel.new(config)?, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
 }
 
 /// Sends a datagram. A failed send is a lost packet, which every layer above already handles.
@@ -437,6 +438,8 @@ priv fn serve_one(mut remotes: Vec<Remote>, net: NetMap, members: Vec<Member>, k
 // ---------------------------------------------------------------- node
 
 pub struct Node {
+    app_serial: u64,
+    app_failed: bool,
     gateway_pin: Option<[u8; 32]>,
     demand: Demand,
     active: Vec<ActivePeer>,
@@ -514,15 +517,33 @@ priv fn app_packet(p: [u8], source: u32, target: u32) -> bool {
         u32_be(p, 12) == source && u32_be(p, 16) == target
 }
 
-priv fn app_frame(peer: Device, p: [u8]) -> std.bytes.Bytes {
-    let frame = std.bytes.Bytes.with_capacity(32 + p.len)
+/// A generation spans seamless key rotations, but ends on tunnel loss or peer eviction.
+pub fn Node.app_session(mut n: Node, i: u64) -> u64 {
+    if n.remotes[i].app_generation == 0 {
+        n.app_serial += 1
+        n.remotes[i].app_generation = n.app_serial
+    }
+    n.remotes[i].app_generation
+}
+
+priv fn Node.evict_app(mut n: Node, i: u64) needs { Native } {
+    let generation = n.remotes[i].app_generation
+    if generation == 0 { return }
+    n.remotes[i].app_generation = 0
+    let event = app_frame(n.remotes[i].device, generation, b"")
+    if Native.app_evict(n.tun, event.view_of()) != 0 { n.app_failed = true }
+}
+
+priv fn app_frame(peer: Device, generation: u64, p: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.with_capacity(40 + p.len)
     frame.push_bytes(peer.id[0..32])
+    frame.push_u64_le(generation)
     frame.push_bytes(p)
     frame
 }
 
-priv fn app_reply(frame: [u8], peer: Device, own: u32) -> bool {
-    if frame.len < 32 || !app_packet(frame[32..frame.len], own, peer.ip) { return false }
+priv fn app_reply(frame: [u8], peer: Device, generation: u64, own: u32) -> bool {
+    if frame.len < 40 || generation == 0 || u64_le(frame, 32) != generation || !app_packet(frame[40..frame.len], own, peer.ip) { return false }
     for i in 0..32u64 { if frame[i] != peer.id[i] { return false } }
     true
 }
@@ -676,6 +697,7 @@ pub fn Node.receive(mut n: Node, fd: std.os.Fd, now: u64, from: Option<std.sys.S
     let i = route(n.remotes, n.key, m)?
     let is_server = n.remotes[i].device.ip == n.server_ip
     let registering = is_server && n.map.compact && !n.remotes[i].t.ready(now)
+    if n.remotes[i].app_generation != 0 && !n.remotes[i].t.ready(now) { n.evict_app(i) }
     let len = n.remotes[i].t.receive(now, mut m)?
     if registering && n.remotes[i].t.ready(now) { n.next_hello = 0 }
     if !is_server && !n.fresh(now) { return 0 }
@@ -695,7 +717,9 @@ pub fn Node.receive(mut n: Node, fd: std.os.Fd, now: u64, from: Option<std.sys.S
         if !n.map.admits(n.own.segments, n.remotes[i].device.segments, p, n.flows, now) { fail Error.BadPacket }
         if n.system == APP_FD {
             if !app_packet(p, n.remotes[i].device.ip, n.own.ip) { fail Error.BadPacket }
-            let frame = app_frame(n.remotes[i].device, p)
+            if !n.remotes[i].t.ready(now) || n.app_failed { fail Error.NotReady }
+            let generation = n.app_session(i)
+            let frame = app_frame(n.remotes[i].device, generation, p)
             Native.tun_write(n.tun, frame.view_of(), [0, frame.len().to_u32(), 0, 0])
             if n.map.compact { n.touch(n.remotes[i].device.ip, now) }
             return 0
@@ -792,6 +816,14 @@ pub fn Node.regroup(mut n: Node) needs { Native, std.sys.Stdio } fails { Error, 
     let devices = roster(n.map, n.members, n.own)
     for peer in n.active {
         if n.map.meets(n.own, peer.device) { devices.push(peer.device.clone()) }
+    }
+    if n.system == APP_FD {
+        for i in 0..n.remotes.len() {
+            if n.remotes[i].app_generation == 0 { continue }
+            let kept = false
+            for d in devices { if n.remotes[i].device.same(d) { kept = true; break } }
+            if !kept { n.evict_app(i) }
+        }
     }
     apply_map(mut n.remotes, devices, n.key, n.own, false)?
     n.refresh()?
@@ -1034,6 +1066,8 @@ pub fn Node.on_map_part(mut n: Node, b: [u8]) needs { Native, std.sys.Stdio, std
         // A gateway can keep its address while the other endpoint loses our proof.
         // Retire both sides' session state together on a directory change.
         while n.remotes.len() > 1 {
+            let last = n.remotes.len() - 1
+            n.evict_app(last)
             let r = n.remotes.pop() ?? break
             r.t.wipe()
         }
@@ -1132,6 +1166,7 @@ priv fn Node.tick(mut n: Node, fd: std.os.Fd, now: u64) needs { Native, std.sys.
             // A device whose keys do not work fails alone.
             let _ = (try n.remotes[i].t.tick(now, wall)).is_ok() && (try n.remotes[i].t.ask(now, wall)).is_ok()
         }
+        if n.remotes[i].app_generation != 0 && (!n.remotes[i].t.ready(now) || !n.fresh(now)) { n.evict_app(i) }
         if !is_server && probing && n.remotes[i].t.ready(now) { n.probe(fd, i, now)? }
         n.flush(fd, i)
     }
@@ -1184,13 +1219,13 @@ priv fn Node.forward(mut n: Node, fd: std.os.Fd, now: u64, mut b: Batch, mut out
         let start = b.start(i)
         let len = b.end(i) - start
         if n.system == APP_FD {
-            if len < 72 { continue }
+            if len < 80 || n.app_failed { continue }
             let frame = b.data.view_of()[start..start + len]
-            let peer = n.find(u32_be(frame, 48)) ?? continue
+            let peer = n.find(u32_be(frame, 56)) ?? continue
             // Never queue a raw reply for later discovery under a different identity.
-            if !app_reply(frame, n.remotes[peer].device, n.own.ip) || !n.remotes[peer].t.ready(now) { continue }
-            start += 32
-            len -= 32
+            if !app_reply(frame, n.remotes[peer].device, n.remotes[peer].app_generation, n.own.ip) || !n.remotes[peer].t.ready(now) { continue }
+            start += 40
+            len -= 40
         }
         if len < 20 || b.data.view_of()[start] >> 4 != 4 { continue }
         n.shim.to_mesh(mut b.data.slice_mut(start, start + len))
@@ -1326,7 +1361,7 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) n
     }
     let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
     let n = Node {
-        gateway_pin,
+        app_serial: 0, app_failed: false, gateway_pin,
         demand: Demand.new(), active: [], dir: dir.clone(), key, own, admin, version, remotes, server, server_ip, port, local: [], nonce: std.sys.Clock.now(),
         next_probe: 0, next_hello: 0, map: m, members: [], ticket, wall, named: 0, next_want: 0,
         map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048),
@@ -1351,6 +1386,7 @@ priv fn node(dir: str, server: std.sys.SocketAddr, tun_name: str, fixed: bool) n
         n.forward(fd, now, mut batch, mut out)
         for e in events { if e.token.raw == 4 { n.serve_control(now)? } }
         n.tick(fd, now)?
+        if n.app_failed { refuse("lost the app gateway eviction channel")? }
         if now >= n.next_links {
             n.next_links = now + 1000 * MS
             n.refresh_links(mut poll)?

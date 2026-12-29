@@ -25,6 +25,7 @@ pub shareable extern service Native {
     priv fn sig_sign(alg: u32, seed: [u8], msg: [u8], mut out: [u8]) -> i32 = "bm_sig_sign"
     priv fn sig_verify(alg: u32, public: [u8], msg: [u8], sig: [u8]) -> i32 = "bm_sig_verify"
     priv fn packet_fd(name: [u8]) -> i32 = "bm_packet_fd"
+    priv fn app_evict(fd: i32, frame: [u8]) -> i32 = "bm_app_evict"
     priv fn tun_open(name: [u8]) -> i32 = "bm_tun_open"
     priv fn system_start(tun: i32) -> i32 = "bm_system_start"
     priv fn system_apply(fd: i32, text: [u8]) -> i32 = "bm_system_apply"

@@ -4,7 +4,7 @@ namespace mesh
 priv fn test_node(dir: str, move m: NetMap, own: Device, socket: i32) -> Node needs { Native } fails { Error } {
     let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
     Node {
-        gateway_pin: .None,
+        app_serial: 0, app_failed: false, gateway_pin: .None,
         demand: Demand.new(), active: [], dir: dir.clone(), key: DeviceKey { wg: random_key()?, sign: random_key()? }, own: own.clone(), admin: std.bytes.Bytes.new(), version: m.version, remotes: [],
         server: std.sys.SocketAddr.localhost(1), server_ip: m.devices[0].ip, port: 0, local: [], nonce: 0, next_probe: 0, next_hello: 0, map: m, members: [], ticket: .None,
         wall: 1, named: 0, next_want: 0, map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048), links: [], next_links: 0,
@@ -34,7 +34,7 @@ test "worker sockets pin ordinary and deferred TCP traffic to one gateway" {
         defer std.sys.Net.close_quiet(move fd)
         let spare = Tunnel.new(l.a.config)?
         let t = std.mem.replace(mut l.a, spare)
-        n.remotes.push(Remote { device: peer.clone(), t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
+        n.remotes.push(Remote { app_generation: 0, device: peer.clone(), t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
         let out = probe(TCP, own.ip, 5000, peer.ip, 7443, 2)
         let incoming = probe(TCP, peer.ip, 7443, own.ip, 5000, 16)
         for allowed in [false, true] {
@@ -65,11 +65,35 @@ test "app sockets bind TCP packets to the authenticated device even after addres
         assert !app_packet(received.view_of(), a.ip + 2, own)
         assert !app_packet(received.view_of(), a.ip, own + 2)
         assert !app_packet(probe(UDP, a.ip, 5000, own, 443, 0).view_of(), a.ip, own)
-        let frame = app_frame(a, sent.view_of())
-        assert app_reply(frame.view_of(), a, own)
-        assert !app_reply(frame.view_of(), b, own)
-        assert !app_reply(frame.view_of()[0..31], a, own)
-        assert !app_reply(frame.view_of(), a, own + 2)
+        let frame = app_frame(a, 7, sent.view_of())
+        assert app_reply(frame.view_of(), a, 7, own)
+        assert !app_reply(frame.view_of(), a, 8, own)
+        assert !app_reply(frame.view_of(), b, 7, own)
+        assert !app_reply(frame.view_of()[0..39], a, 7, own)
+        assert !app_reply(frame.view_of(), a, 7, own + 2)
+        let event = app_frame(a, 7, b"")
+        assert event.len() == 40 && u64_le(event.view_of(), 32) == 7
+        assert !app_reply(event.view_of(), a, 7, own)
+    }
+}
+
+test "removing and rejoining with the same key retires the gateway generation" {
+    provide { Native, std.sys.Host } {
+        let net = test_net()?
+        let own = test_device("me", 0x0a4d0009)?
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        n.system = APP_FD
+        n.regroup()?
+        let first = n.app_session(2)
+        n.regroup()?
+        assert n.app_session(2) == first && !n.app_failed
+        let d = n.map.devices.pop() ?? fail Error.BadPacket
+        n.regroup()?
+        // The test node's invalid packet descriptor must stop the gateway.
+        assert n.app_failed
+        n.map.devices.push(d)
+        n.regroup()?
+        assert n.app_session(2) > first
     }
 }
 
@@ -111,7 +135,7 @@ test "the coordination server reaches neither a device nor the network behind it
         n.consent = Consent.parse("192.168.1.0/24")?
         let spare = Tunnel.new(l.a.config)?
         let t = std.mem.replace(mut l.a, spare)
-        n.remotes.push(Remote { device: peer, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
+        n.remotes.push(Remote { app_generation: 0, device: peer, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
         assert n.next_hop(0x0a4d0001).is_none()
         for to in [0x0a4d0002u32, 0xc0a80109] {
             let m = std.bytes.Bytes.new()
