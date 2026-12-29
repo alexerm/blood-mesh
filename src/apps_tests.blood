@@ -1,0 +1,56 @@
+namespace mesh
+
+test "app DNS checks every answer against canonical private networks" {
+    app_check("10.0.0.0/8,192.168.1.1/32", "10.1.2.3,192.168.1.1")?
+    for bad in ["", "10.1.2.3,8.8.8.8", "::1", "169.254.169.254", "10.0.0.1,"] {
+        assert try { app_check("10.0.0.0/8", bad)?; false } catch { _ => true }
+    }
+    for bad in ["", "0.0.0.0/0", "10.1.0.0/8", "10.0.0.0/8,invalid"] {
+        assert try { app_check(bad, "10.1.2.3")?; false } catch { _ => true }
+    }
+}
+
+test "app signatures cannot authorize enrollment or modified bytes" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let dir = "${root}/admin"
+        let path = "${root}/grant"
+        write_private(path, b"app")?
+        sign_record(dir, path, APP_CONTEXT)?
+        verify_record(dir, path, APP_CONTEXT)?
+        assert try { policy_verify(dir, path)?; false } catch { _ => true }
+        flip(path, 0)?
+        assert try { verify_record(dir, path, APP_CONTEXT)?; false } catch { _ => true }
+    }
+}
+
+test "app access requires isolated membership and one exact listener on a permanent gateway" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bm")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("net")?
+        test_folders(root)?
+        let dir = "${root}/admin"
+        admin_add(dir, "gw", own_card(load_key("${root}/phone")?)?, "office")?
+        policy_segment(dir, "ci", "gw:tcp/7443", true)?
+        admin_add(dir, "job", own_card(load_key("${root}/other")?)?, "ci")?
+        admin_ticket(dir, "ephemeral", "1h", "30s", "ci")?
+        app_access(dir, "job", "gw", "7443")?
+        app_access(dir, "ephemeral", "gw", "7443")?
+        assert try { app_access(dir, "job", "ephemeral", "7443")?; false } catch { _ => true }
+        assert try { app_access(dir, "job", "gw", "7444")?; false } catch { _ => true }
+        enable_sparse(dir)?
+        app_access(dir, "job", "gw", "7443")?
+        admin_route(dir, "job", "exit", "exit", "")?
+        assert try { app_access(dir, "job", "gw", "7443")?; false } catch { _ => true }
+        app_access(dir, "ephemeral", "gw", "7443")?
+        admin_unroute(dir, "job", "exit")?
+        admin_segments(dir, "job", "ci,office")?
+        assert try { app_access(dir, "job", "gw", "7443")?; false } catch { _ => true }
+        admin_rule(dir, "ci", "gw", "tcp/7442-7444")?
+        assert try { app_access(dir, "ephemeral", "gw", "7443")?; false } catch { _ => true }
+    }
+}

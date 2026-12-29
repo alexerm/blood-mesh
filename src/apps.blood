@@ -1,0 +1,87 @@
+namespace mesh
+
+priv const APP_CONTEXT: [u8] = b"blood-mesh private apps v1"
+
+/// Check the complete answer set before a connector dials a numeric address.
+priv fn app_check(cidrs: str, answers: str) fails { Error } {
+    let allowed: Vec<Range> = []
+    for cidr in cidrs.split(",") {
+        let r = parse_range(cidr)?
+        if r.text() != cidr { fail .Usage }
+        allowed.push(r)
+    }
+    if allowed.len() == 0 || answers == "" { fail .Usage }
+    for answer in answers.split(",") {
+        let ip = std.sys.Ipv4Addr.parse(answer) catch { _ => fail .Usage }
+        if ip.text() != answer { fail .Usage }
+        let ok = false
+        for r in allowed { if r.has(ip.bits()) { ok = true } }
+        if !ok { fail .Auth }
+    }
+}
+
+priv fn app_gateway(m: NetMap, name: str) -> Device fails { Error } {
+    for i in 1..m.devices.len() {
+        if m.devices[i].name == name { return m.devices[i].clone() }
+    }
+    fail .UnknownPeer
+}
+
+priv fn app_endpoint(d: Device) -> str {
+    "${std.enc.hex_32(d.id)} ${std.sys.Ipv4Addr.from_bits(d.ip).text()}"
+}
+
+/// Require the issuer's full signed map. A compact client map omits other identities.
+priv fn app_access(dir: str, worker: str, gateway: str, listener: str) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let m = admin_map(dir)?
+    let gw = app_gateway(m, gateway)?
+    let port = std.num.parse_u64(listener) catch { _ => fail Error.Usage }
+    if port == 0 || port > 65535 || worker == gateway { fail Error.Usage }
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    for t in m.tickets {
+        if t.name == worker {
+            if t.expires <= wall { fail Error.Expired }
+            // A ticket authorizes a segment. The issuer binds the actual member key separately.
+            let d = Device { name: worker.clone(), ip: 0, wg: t.wg, id: t.id, segments: t.segments }
+            effective_access(m, d, gw, port.to_u16())?
+            std.sys.Stdio.write_out("ticket ${app_endpoint(gw)}\n")?
+            return
+        }
+    }
+    let d = app_gateway(m, worker)?
+    effective_access(m, d, gw, port.to_u16())?
+    std.sys.Stdio.write_out("${std.enc.hex_32(d.id)} ${app_endpoint(gw)}\n")?
+}
+
+priv fn effective_access(m: NetMap, worker: Device, gateway: Device, port: u16) needs { std.sys.Stdio } fails { Error } {
+    if m.compact || worker.segments & m.isolated != worker.segments {
+        std.sys.Stdio.eprintln("App access requires a full map and isolated worker segments.")
+        fail .Reported
+    }
+    let target = Range.of(gateway.ip, 32)
+    let found = false
+    for r in m.rules {
+        if !r.starts(worker.segments) { continue }
+        if r.to != target || r.kind != TCP || r.first != port || r.last != port {
+            std.sys.Stdio.eprintln("Conflicting worker rule for ${r.to.text()} ${r.ports()}.")
+            fail .Reported
+        }
+        found = true
+    }
+    if !found {
+        std.sys.Stdio.eprintln("The worker needs a rule for the gateway listener on TCP/${port}.")
+        fail .Reported
+    }
+    for route in m.routes {
+        if route.via == worker.ip {
+            std.sys.Stdio.eprintln("The worker also acts as a route gateway.")
+            fail .Reported
+        }
+        for via in m.devices {
+            if via.ip == route.via && m.uses(worker, via, route) {
+                std.sys.Stdio.eprintln("Conflicting route through ${via.name}.")
+                fail .Reported
+            }
+        }
+    }
+}

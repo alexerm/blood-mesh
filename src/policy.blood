@@ -80,11 +80,11 @@ priv fn policy_drop(dir: str, name: str) needs { Native, std.sys.Fs, std.sys.Std
     save_map(dir, m)?
 }
 
-priv fn policy_message(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn policy_message(path: str, context: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let policy = load(path)?
     if policy.len() == 0 { fail Error.Usage }
     let signed = std.bytes.Bytes.new()
-    signed.push_bytes(POLICY_CONTEXT)
+    signed.push_bytes(context)
     signed.push_bytes(policy.view_of())
     signed
 }
@@ -97,10 +97,14 @@ priv fn policy_check(admin: [u8], signed: [u8], signature: [u8]) needs { Native 
 }
 
 priv fn policy_sign(dir: str, path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    sign_record(dir, path, POLICY_CONTEXT)?
+}
+
+priv fn sign_record(dir: str, path: str, context: [u8]) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     let key = load("${dir}/admin.key")?
     if key.len() != 64 { fail Error.Auth }
     let admin = load("${dir}/admin.pub")?
-    let signed = policy_message(path)?
+    let signed = policy_message(path, context)?
     let signature = Sig.Ed25519.sign(take32(key.view_of(), 0), signed.view_of())?
     signature.push_bytes(Sig.MlDsa87.sign(take32(key.view_of(), 32), signed.view_of())?.view_of())
     policy_check(admin.view_of(), signed.view_of(), signature.view_of())?
@@ -108,8 +112,12 @@ priv fn policy_sign(dir: str, path: str) needs { Native, std.sys.Fs } fails { Er
 }
 
 priv fn policy_verify(dir: str, path: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    verify_record(dir, path, POLICY_CONTEXT)?
+}
+
+priv fn verify_record(dir: str, path: str, context: [u8]) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     let admin = load("${dir}/admin.pub")?
-    let signed = policy_message(path)?
+    let signed = policy_message(path, context)?
     let signature = load("${path}.sig")?
     policy_check(admin.view_of(), signed.view_of(), signature.view_of())?
 }
