@@ -25,6 +25,7 @@ For private apps use mesh app setup --help on the owner and mesh app pair
 resolver and destination networks before pairing. Keep mesh app refresh
 --dir DEVICE running alongside the gateway. Grant an isolated workflow access
 with mesh app grant web-test --environment test --to build --port 443 --ttl 1h.
+Append --preview to check effective access before issuing the grant.
 Use mesh app revoke web-test --environment test --to build to withdraw it.
 
 On an isolated Linux job set rootless: true in the GitHub Action and use the

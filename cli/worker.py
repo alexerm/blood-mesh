@@ -14,6 +14,14 @@ import time
 from urllib.parse import urlsplit
 
 
+def job_environment(source):
+    # Job credentials are scoped by the launcher. Keep enrollment and gateway
+    # credentials out of both the helper and the process it fronts.
+    excluded = ("AWS_", "SSH_", "ACTIONS_ID_TOKEN_REQUEST_", "GOOGLE_APPLICATION_CREDENTIALS",
+                "AZURE_CLIENT_SECRET", "KUBECONFIG")
+    return {k: v for k, v in source.items() if not k.startswith(excluded)}
+
+
 def profile(device, core, subject):
     path = device / "apps.json"
     sp.check_output([core, "app-verify", device, path])
@@ -56,7 +64,7 @@ def proxy(device, core, helper):
         "-listen",
         "127.0.0.1:0",
     ]
-    with sp.Popen(args, stdout=sp.DEVNULL, stderr=sp.PIPE) as child:
+    with sp.Popen(args, stdout=sp.DEVNULL, stderr=sp.PIPE, env=job_environment(os.environ)) as child:
         try:
             deadline = time.monotonic() + 35
             with selectors.DefaultSelector() as selector:
@@ -230,7 +238,7 @@ def main(argv, device, core, helper):
             parser.error("supply a command after --")
         url = "socks5h://" + address
         env = dict(
-            os.environ,
+            job_environment(os.environ),
             MESH_PROXY=url,
             ALL_PROXY=url,
             all_proxy=url,

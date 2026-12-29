@@ -407,7 +407,9 @@ func run() error {
 	defer n.Close()
 	dial := n.dial
 	if *apps != "" {
-		dial, err = workerDial(*mesh, *dir, *apps, n)
+		appContext, stopApps := context.WithCancel(context.Background())
+		defer stopApps()
+		dial, err = workerDial(appContext, *mesh, *dir, *apps, n)
 		if err != nil {
 			return err
 		}

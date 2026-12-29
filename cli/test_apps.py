@@ -150,6 +150,11 @@ class Enrollment(unittest.TestCase):
         self.run_core("policy-segment", self.admin, "apps", "gw:tcp/9443")
         card = self.card("device")
         self.run_core("add", self.admin, "device", card, "apps")
+        preview = self.owner.grant("test", "web", "device", 443, 60, preview=True)
+        self.assertEqual(preview["Host"], "app.test.example")
+        self.assertEqual(preview["Listener"], 9443)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM app_grants").fetchone()[0], 0)
         self.owner.grant("test", "web", "device", 443, 60)
         with self.store.db() as db:
             profile = json.loads(

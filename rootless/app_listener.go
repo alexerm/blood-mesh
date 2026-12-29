@@ -68,7 +68,12 @@ func ownID(mesh, dir string) (string, error) {
 	}
 	return id, nil
 }
-func workerDial(mesh, dir, path string, n *network) (dialFunc, error) {
+
+// The Mac build registers a local resolver and stream listener. It consumes
+// exactly the same verified profile and dialer as the SOCKS listener.
+var nativeApps func(context.Context, string, string, []byte, dialFunc) error
+
+func workerDial(ctx context.Context, mesh, dir, path string, n *network) (dialFunc, error) {
 	data, e := verifiedRecord(mesh, dir, path)
 	if e != nil {
 		return nil, e
@@ -78,7 +83,11 @@ func workerDial(mesh, dir, path string, n *network) (dialFunc, error) {
 	if e != nil || json.Unmarshal(data, &profile) != nil || profile.Peer != id {
 		return nil, errAppConfig
 	}
-	return appDialer(data, n)
+	dial, err := appDialer(data, n)
+	if err == nil && nativeApps != nil {
+		err = nativeApps(ctx, mesh, dir, data, dial)
+	}
+	return dial, err
 }
 func binding(s ApprovedService) SSHConfig {
 	return SSHConfig{Mode: s.Connector, Environment: s.Environment, Revision: s.Revision, Resolver: s.Resolver, Address: s.Address, HostKey: s.HostKey, User: s.User, Region: s.Region, Target: s.Target, Profile: s.Profile}

@@ -287,7 +287,7 @@ class Owner:
             raise ValueError("gateway identity changed")
         return peer
 
-    def grant(self, env, service, subject, port, ttl):
+    def grant(self, env, service, subject, port, ttl, *, preview=False):
         policies.label(subject)
         with policies.locked(self.store.home), self.db() as db:
             row = db.execute(
@@ -327,6 +327,12 @@ class Owner:
                 peer = self.access(offer, subject)
                 if peer == "ticket":
                     raise ValueError("use an authenticated CI policy")
+            if preview:
+                return dict(Subject=subject, Environment=env, Service=service,
+                            Host=selected["Host"], Port=port, LifetimeSeconds=ttl,
+                            Gateway=offer["Name"], Listener=offer["Listener"],
+                            Connector=selected.get("Connector", "native"),
+                            Isolation="mesh rules verified", ExternalAccess="unverified")
             now = int(time.time())
             grant = dict(
                 ID=secrets.token_hex(16),
@@ -534,6 +540,7 @@ def main(argv):
         cmd.add_argument("--port", type=int, required=op == "grant")
         if op == "grant":
             cmd.add_argument("--ttl", required=True)
+            cmd.add_argument("--preview", action="store_true", help="check effective access without issuing a grant")
     profile = sub.add_parser("profile")
     profile.add_argument("name")
     profile.add_argument("--output", type=Path, required=True)
@@ -606,6 +613,7 @@ def main(argv):
             args.to,
             args.port,
             policies.duration(args.ttl),
+            preview=args.preview,
         )
         print(json.dumps(grant))
     elif args.action == "revoke":

@@ -70,6 +70,12 @@ class WorkerTests(unittest.TestCase):
             )
         self.assertEqual(code, 42)
 
+    def test_worker_drops_gateway_credentials(self):
+        env = worker.job_environment({"AWS_PROFILE":"admin", "AWS_SECRET_ACCESS_KEY":"secret",
+                                      "SSH_AUTH_SOCK":"/tmp/key","PATH":"/bin",
+                                      "ACTIONS_ID_TOKEN_REQUEST_TOKEN":"token"})
+        self.assertEqual(env, {"PATH":"/bin"})
+
     def test_browser_options(self):
         with tempfile.TemporaryDirectory() as tmp:
             with worker.browser(
