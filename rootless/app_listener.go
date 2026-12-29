@@ -21,8 +21,18 @@ import (
 
 var errAppConfig = errors.New("invalid or unauthorized app configuration")
 
-// Verify a private copy so a concurrent refresh cannot replace verified bytes.
+// The publisher renames the signature and record separately. Allow one
+// bounded retry across that window, always verifying the complete pair.
 func verifiedRecord(mesh, dir, path string) ([]byte, error) {
+	data, err := verifyCopy(mesh, dir, path)
+	if errors.Is(err, errAppConfig) {
+		return verifyCopy(mesh, dir, path)
+	}
+	return data, err
+}
+
+// Verify a private copy so a concurrent refresh cannot replace verified bytes.
+func verifyCopy(mesh, dir, path string) ([]byte, error) {
 	data, e := os.ReadFile(path)
 	if e != nil {
 		return nil, e
@@ -155,7 +165,7 @@ func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, 
 		connector = NewNativeConnector()
 	case "ssh", "ssh-ssm":
 		cfg.IdentityFile = key
-		connector, e = NewSSHConnector(ctx, cfg)
+		connector, e = NewRenewingSSH(ctx, cfg)
 		if e != nil {
 			return e
 		}

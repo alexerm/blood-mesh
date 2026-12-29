@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -45,5 +46,25 @@ func TestAppAuthority(t *testing.T) {
 	}
 	if _, _, err := a.authorize(peer, "job", "web"); err == nil {
 		t.Fatal("revoked")
+	}
+}
+
+func TestRecordPublication(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/record"
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".sig", []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Model a writer that completes the rename during the first verification.
+	check := dir + "/verify"
+	if err := os.WriteFile(check, []byte("#!/bin/sh\nif ! cmp -s \"$3\" \"$3.sig\"; then cp \"$3.sig\" \"$2/record\"; exit 1; fi\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := verifiedRecord(check, dir, path)
+	if err != nil || string(data) != "new" {
+		t.Fatal("failed to load completed record", err)
 	}
 }
