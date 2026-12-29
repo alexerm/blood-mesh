@@ -45,6 +45,31 @@ class WorkerTests(unittest.TestCase):
                 worker.probe("localhost", "https://app.test", [])["grant"], "denied"
             )
 
+    def test_managed_command_receives_proxy_and_returns_exit_status(self):
+        from contextlib import nullcontext
+        import sys
+
+        with (
+            patch.object(worker, "profile", return_value={"Subject": "dev"}),
+            patch.object(worker, "proxy", return_value=nullcontext("127.0.0.1:1234")),
+            patch.object(worker.signal, "signal"),
+        ):
+            code = worker.main(
+                [
+                    "run",
+                    "--as",
+                    "dev",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import os; assert os.environ['ALL_PROXY']=='socks5h://127.0.0.1:1234'; raise SystemExit(42)",
+                ],
+                None,
+                None,
+                None,
+            )
+        self.assertEqual(code, 42)
+
     def test_browser_options(self):
         with tempfile.TemporaryDirectory() as tmp:
             with worker.browser(

@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import contextmanager
-
 import json
 import os
 from pathlib import Path
@@ -144,9 +143,10 @@ def probe(address, url, entries):
     try:
         target = urlsplit(url)
         host = target.hostname
-        port = target.port or 443
+        port = 443 if target.port is None else target.port
         if (
             target.scheme != "https"
+            or not port
             or not host
             or not host.isascii()
             or not all(label.replace("-", "").isalnum() for label in host.split("."))
@@ -219,6 +219,7 @@ def main(argv, device, core, helper):
         raise SystemExit(128 + sig)
 
     signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGHUP, cancel)
     with proxy(device, core, helper) as address:
         if not run:
             info = probe(address, args.url, data["Apps"])
