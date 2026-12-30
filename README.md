@@ -30,7 +30,7 @@ ticket at boot. Every new sandbox joins with its own keys, name and private
 IPv6 address. Give the next agent a different name and you can try two fixes side by side.
 
 **Four sandboxes, all reachable in under a second.** In a [local Docker test](nat-test/sandbox-start.sh),
-the laptop received a TCP reply **96 to 146 ms** after each sandbox's first
+the laptop received a TCP reply **72 to 106 ms** after each sandbox's first
 boot command. All four started together on one host with Mesh and the ticket ready.
 
 <details>
