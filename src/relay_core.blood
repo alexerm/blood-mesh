@@ -15,7 +15,7 @@ priv fn relay_packet(kind: u32, size: u32) -> bool {
 pub fn valid_frame(kind: u32, size: u32, inner: u32) -> u32 {
     if size < 4 || size > 2048 { return 0 }
     if kind == 16 {
-        if size < 12 || !relay_packet(inner, size - 8) { return 0 }
+        if size < 24 || !relay_packet(inner, size - 20) { return 0 }
     } else if !relay_packet(kind, size) { return 0 }
     1
 }
@@ -25,33 +25,33 @@ test "accept transport and a single relay header, reject invalid lengths" {
     assert valid_frame(4, 2049, 0) == 0
     assert valid_frame(1, 148, 0) == 1
     assert valid_frame(2, 91, 0) == 0
-    assert valid_frame(16, 40, 4) == 1
-    assert valid_frame(16, 39, 4) == 0
-    assert valid_frame(16, 40, 16) == 0
+    assert valid_frame(16, 52, 4) == 1
+    assert valid_frame(16, 51, 4) == 0
+    assert valid_frame(16, 52, 16) == 0
     assert valid_frame(17, 4, 0) == 1
     assert valid_frame(0, 0, 0) == 0
 }
 
 /// Resolve the destination and stamp the authenticated source on a relay envelope.
 /// Hosts bind the source to a live session and perform the destination lookup.
-pub fn route_frame(source: u32, mut data: [u8]) -> u32 {
-    if source == 0 || data.len < 12 || data.len > 2048 { return 0 }
+pub fn route_frame(source: Ip, mut data: [u8]) -> Ip {
+    if source == NO_IP || data.len < 24 || data.len > 2048 { return NO_IP }
     let kind = std.bytes.load_u32_le(data, 0)
-    if kind != 16 || valid_frame(kind, data.len.to_u32(), std.bytes.load_u32_le(data, 8)) == 0 { return 0 }
-    let dest = std.bytes.load_u32_le(data, 4)
-    if dest == 0 { return 0 }
-    for i in 0..4 { data[4 + i] = ((source >> (8 * i.to_u32())) & 255).to_u8() }
+    if kind != 16 || valid_frame(kind, data.len.to_u32(), std.bytes.load_u32_le(data, 20)) == 0 { return NO_IP }
+    let dest = ip_at(data, 4)
+    if dest == NO_IP { return NO_IP }
+    put_ip(mut data, 4, source)
     dest
 }
 
 test "relay header is rewritten only for routable frames" {
-    let b: [u8; 40] = [0u8; 40]
+    let b: [u8; 52] = [0u8; 52]
     b[0] = 16
-    b[4] = 7
-    b[8] = 4
-    assert route_frame(0, mut b[0..40]) == 0
-    assert route_frame(3, mut b[0..39]) == 0
-    assert b[4] == 7
-    assert route_frame(0xf1020304, mut b[0..40]) == 7
-    assert std.bytes.load_u32_le(b[0..40], 4) == 0xf1020304
+    b[20] = 4
+    put_ip(mut b[0..52], 4, mesh_ip(7))
+    assert route_frame(NO_IP, mut b[0..52]) == NO_IP
+    assert route_frame(mesh_ip(3), mut b[0..51]) == NO_IP
+    assert ip_at(b[0..52], 4) == mesh_ip(7)
+    assert route_frame(mesh_ip(9), mut b[0..52]) == mesh_ip(7)
+    assert ip_at(b[0..52], 4) == mesh_ip(9)
 }

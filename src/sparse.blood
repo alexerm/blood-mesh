@@ -38,7 +38,7 @@ pub fn Node.fresh(n: Node, now: u64) -> bool {
 
 priv struct ActivePeer { device: Device, last: u64 }
 
-pub fn Node.touch(mut n: Node, ip: u32, now: u64) {
+pub fn Node.touch(mut n: Node, ip: Ip, now: u64) {
     for i in 0..n.active.len() {
         if n.active[i].device.ip == ip { n.active[i].last = now; return }
     }
@@ -54,7 +54,7 @@ pub fn Node.on_proof(mut n: Node, now: u64, b: [u8]) needs { Native, std.sys.Std
     n.regroup()?
 }
 
-priv fn compact_for(tree: Directory, m: NetMap, full: [u8], ip: u32) -> std.bytes.Bytes needs { Native } fails { Error } {
+priv fn compact_for(tree: Directory, m: NetMap, full: [u8], ip: Ip) -> std.bytes.Bytes needs { Native } fails { Error } {
     if m.count > 0 { return tree.compact(m, full, ip)? }
     let b = std.bytes.Bytes.new()
     b.push_bytes(full)

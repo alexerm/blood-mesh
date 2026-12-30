@@ -21,7 +21,7 @@ test('policy exchange checks the leaf before sending any HTTP bytes', async t =>
   const pin = crypto.createHash('sha256').update(new crypto.X509Certificate(cert).raw).digest('hex');
   const seen = [];
   let bytes = 0;
-  let ticket = crypto.randomBytes(148);
+  let ticket = crypto.randomBytes(144);
   const server = https.createServer({ cert, key: fs.readFileSync(path.join(tmp, 'key.pem')) }, (req, res) => {
     seen.push([req.method, req.url, req.headers['x-mesh-policy'], req.headers.authorization, req.socket.getProtocol()]);
     res.end(ticket);
@@ -36,7 +36,7 @@ test('policy exchange checks the leaf before sending any HTTP bytes', async t =>
     INPUT_BROKER_URL: 'https://127.0.0.1:' + server.address().port,
     INPUT_POLICY: 'backend-tests', INPUT_AUDIENCE: 'ci',
     INPUT_MESH_PATH: '/trusted/mesh', INPUT_SERVER: '192.0.2.1:51820',
-    INPUT_DEVICE_NAME: 'job-123', INPUT_TARGET_HOST: '10.77.0.2', INPUT_TARGET_PORT: '5432',
+    INPUT_DEVICE_NAME: 'job-123', INPUT_TARGET_HOST: 'fd12::2', INPUT_TARGET_PORT: '5432',
   };
   let joined = 0;
   let attempts = 0;
@@ -71,7 +71,7 @@ test('policy exchange checks the leaf before sending any HTTP bytes', async t =>
   await cleanup(dir, io);
   assert.deepEqual(seen[1], ['POST', '/v1/leave', 'backend-tests',
     'Bearer ' + crypto.createHash('sha256').update(ticket).digest('hex'), 'TLSv1.3']);
-  ticket = ticket.subarray(0, 147);
+  ticket = ticket.subarray(0, 143);
   await assert.rejects(main(env, io), /invalid ticket/);
   assert.equal(joined, 1);
 });

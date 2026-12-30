@@ -18,10 +18,10 @@ priv struct Pending {
 pub struct Demand { groups: Vec<Pending> }
 pub fn Demand.new() -> Demand { Demand { groups: [] } }
 
-/// The key is the lookup payload after the kind: an IP, or zero and the local hostname.
-priv fn demand_key(ip: u32, name: [u8]) -> std.bytes.Bytes {
+/// The key is the lookup payload after the kind: an address, or zero and the local hostname.
+priv fn demand_key(ip: Ip, name: [u8]) -> std.bytes.Bytes {
     let key = std.bytes.Bytes.new()
-    key.push_u32_le(ip)
+    push_ip(mut key, ip)
     key.push_bytes(name)
     key
 }
@@ -43,14 +43,14 @@ pub fn Demand.add(mut d: Demand, now: u64, key: [u8], p: [u8]) {
 }
 
 pub fn Node.defer_packet(mut n: Node, now: u64, p: [u8]) -> bool needs { Native } {
-    if p.len < 20 { return false }
-    let target = u32_be(p, 16)
+    if p.len < IP4_HEADER { return false }
+    let target = n.target(p)
     let key = demand_key(target, b"")
-    if target == n.zone.server {
+    if n.asks(p) {
         let name = n.zone.missing_host(p) ?? return false
-        key = demand_key(0, name.view_of())
+        key = demand_key(NO_IP, name.view_of())
     } else {
-        if !same_net(target, n.own.ip) || target == n.server_ip || target == n.own.ip { return false }
+        if !Range.of(n.own.ip, 48).has(target) || target == n.server_ip || target == n.own.ip { return false }
         if n.find(target) is .Some(i) { if n.remotes[i].t.ready(now) { return false } }
     }
     n.demand.add(now, key.view_of(), p)
@@ -59,7 +59,7 @@ pub fn Node.defer_packet(mut n: Node, now: u64, p: [u8]) -> bool needs { Native 
 }
 
 /// Keep the original inner destination when looking up a gateway.
-pub fn Node.queue_via(mut n: Node, now: u64, via: u32, p: [u8]) needs { Native } {
+pub fn Node.queue_via(mut n: Node, now: u64, via: Ip, p: [u8]) needs { Native } {
     let key = demand_key(via, b"")
     n.demand.add(now, key.view_of(), p)
     n.request_demand(now)
@@ -91,29 +91,30 @@ pub fn Node.drain(mut n: Node, fd: std.os.Fd, now: u64) needs { Native, std.sys.
     let i = 0u64
     while i < n.demand.groups.len() {
         let g = n.demand.groups[i]
-        let ip = u32_le(g.key.view_of(), 0)
+        let ip = ip_at(g.key.view_of(), 0)
         let expired = g.rejected || now - g.born >= DEMAND_WAIT
         let ready = false
-        if ip == 0 {
-            let name = (try std.bytes.to_str(g.key.view_of()[4..g.key.len()])).ok() ?? ""
+        if ip == NO_IP {
+            let name = (try std.bytes.to_str(g.key.view_of()[16..g.key.len()])).ok() ?? ""
             for h in n.zone.hosts { if same_name(h.name, name) { ready = true } }
         } else if n.find(ip) is .Some(to) { ready = n.remotes[to].t.ready(now) }
         if !ready && !expired { i += 1; continue }
         let group = (try n.demand.groups.remove(i)).ok() ?? continue
         for packet in group.packets {
             let p = packet.view_of()
-            if ip == 0 {
-                if n.zone.query(p, n.shim, mut n.frame) is .Answer {
+            if ip == NO_IP {
+                if n.zone.query(p, mut n.shim, mut n.frame) is .Answer {
                     let size = n.frame.len()
-                    n.shim.to_local(mut n.frame.slice_mut(0, size))
                     Native.tun_write(n.tun, n.frame.view_of(), [0, size.to_u32(), 0, 0])
                 }
             } else if ready {
                 let to = n.find(ip) ?? continue
                 if !n.worker_allows(to, p, false) { continue }
-                if !n.map.shares(n.own.segments, n.remotes[to].device.segments) { note_flow(mut n.flows, n.map, n.own.segments, p, now) }
+                let copy = std.bytes.Bytes.new()
+                copy.push_bytes(p)
+                n.outward(to, mut copy.slice_mut(0, p.len), now)
                 let out = std.bytes.Bytes.new()
-                if (try n.remotes[to].t.send(now, p, mut out)).is_ok() {
+                if (try n.remotes[to].t.send(now, copy.view_of(), mut out)).is_ok() {
                     n.remotes[to].t.out.push(out)
                     n.touch(ip, now)
                 }

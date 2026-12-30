@@ -1,6 +1,6 @@
 namespace mesh
 
-priv fn dispatch_remote(move t: Tunnel, name: str, ip: u32) -> Remote {
+priv fn dispatch_remote(move t: Tunnel, name: str, ip: Ip) -> Remote {
     Remote { app_generation: 0, device: Device { name: name.clone(), ip, wg: t.config.peer, id: t.config.peer_id, segments: 1 }, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 }
 }
 
@@ -10,11 +10,11 @@ test "dispatch follows real handshakes and tunnel index changes" {
         let key = DeviceKey { wg: l.b.config.private, sign: l.b.config.sign_seed }
         let spare = Tunnel.new(l.b.config)?
         let t = std.mem.replace(mut l.b, spare)
-        let remotes: Vec<Remote> = [dispatch_remote(t, "Laptop", 0x0a4d0002)]
+        let remotes: Vec<Remote> = [dispatch_remote(t, "Laptop", mesh_ip(2))]
         let d = Dispatch.new()
         d.update(remotes, 0)
         assert d.by_name("lApToP") == .Some(0u64)
-        assert d.by_ip(0x0a4d0002) == .Some(0u64)
+        assert d.by_ip(mesh_ip(2)) == .Some(0u64)
         l.a.tick(l.now, l.now)?
         let init = l.a.out[0].view_of()
         assert d.route(remotes, key, init)? == 0
@@ -52,11 +52,11 @@ test "dispatch authenticates collisions without moving replay windows" {
         let spare_b = Tunnel.new(b.b.config)?
         let ta = std.mem.replace(mut a.b, spare_a)
         let tb = std.mem.replace(mut b.b, spare_b)
-        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", 1), dispatch_remote(tb, "two", 2)]
+        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", mesh_ip(1)), dispatch_remote(tb, "two", mesh_ip(2))]
         let d = Dispatch.new()
         d.rebuild(remotes)
         let msg = std.bytes.Bytes.new()
-        b.a.send(b.now, packet(0x0a4d0002, 0x0a4d0001).view_of(), mut msg)?
+        b.a.send(b.now, small_packet(HIGH_END, LOW_END).view_of(), mut msg)?
         assert d.route(remotes, key, msg.view_of())? == 1
         assert d.route(remotes, key, msg.view_of())? == 1
         assert remotes[1].t.receive(b.now, mut msg.slice_mut(0, msg.len()))? == 30
@@ -80,7 +80,7 @@ test "dispatch selects a handshake response when receiver indices collide" {
         let spare_b = Tunnel.new(b.a.config)?
         let ta = std.mem.replace(mut a.a, spare_a)
         let tb = std.mem.replace(mut b.a, spare_b)
-        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", 1), dispatch_remote(tb, "two", 2)]
+        let remotes: Vec<Remote> = [dispatch_remote(ta, "one", mesh_ip(1)), dispatch_remote(tb, "two", mesh_ip(2))]
         let d = Dispatch.new()
         d.rebuild(remotes)
         assert d.route(remotes, key, reply)? == 1
@@ -92,10 +92,10 @@ test "relay tracks authenticated endpoint changes" {
         let l = link(false, false, 0)?
         let spare = Tunnel.new(l.a.config)?
         let t = std.mem.replace(mut l.a, spare)
-        let r = dispatch_remote(t, "one", 1)
+        let r = dispatch_remote(t, "one", mesh_ip(1))
         let spare = Tunnel.new(l.b.config)?
         let t = std.mem.replace(mut l.b, spare)
-        let s = dispatch_remote(t, "two", 2)
+        let s = dispatch_remote(t, "two", mesh_ip(2))
         let remotes: Vec<Remote> = [r, s]
         let old = std.sys.SocketAddr.localhost(1234)
         let new = std.sys.SocketAddr.localhost(1235)
@@ -108,16 +108,16 @@ test "relay tracks authenticated endpoint changes" {
         d.rebuild(remotes)
         let fd = open_socket(0)?
         defer std.sys.Net.close_quiet(move fd)
-        let m: [u8; 40] = [0u8; 40]
+        let m: [u8; 52] = [0u8; 52]
         m[0] = 16
-        m[8] = 4
-        put_u32_le(mut m[0..40], 4, 2)
-        assert d.relay(remotes, fd, old, mut m[0..40]) == .Some(to)
-        assert u32_le(m[0..40], 4) == 1
+        m[20] = 4
+        put_ip(mut m[0..52], 4, mesh_ip(2))
+        assert d.relay(remotes, fd, old, mut m[0..52]) == .Some(to)
+        assert ip_at(m[0..52], 4) == mesh_ip(1)
         remotes[0].addr = .Some(new)
         d.update(remotes, 0)
-        put_u32_le(mut m[0..40], 4, 2)
-        assert d.relay(remotes, fd, old, mut m[0..40]).is_none()
-        assert d.relay(remotes, fd, new, mut m[0..40]) == .Some(to)
+        put_ip(mut m[0..52], 4, mesh_ip(2))
+        assert d.relay(remotes, fd, old, mut m[0..52]).is_none()
+        assert d.relay(remotes, fd, new, mut m[0..52]) == .Some(to)
     }
 }

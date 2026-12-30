@@ -28,7 +28,7 @@ wait_ping() {
 }
 
 for n in 0 1 2 3; do docker network create --label $p --subnet $net$n.0/24 $p-$n >/dev/null & done; wait   # 0 is the internet
-run() { docker run -d --label $p --cap-add NET_ADMIN --device /dev/net/tun --name $p-"$1" --network $p-"$2" --ip $net$2."$3" "${@:4}"; }
+run() { docker run -d --label $p --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --name $p-"$1" --network $p-"$2" --ip $net$2."$3" "${@:4}"; }
 nat() { # nat NAME LAN: joins LAN to the internet
   run "$1" 0 "$3" --sysctl net.ipv4.ip_forward=1 $img sleep 600 >/dev/null
   docker network connect --ip $net"$2".2 $p-"$2" $p-"$1"
@@ -45,9 +45,7 @@ nat nata 1 11 & nat natb 2 12 & nat natc 3 13 & wait
 
 mkdir "$work"/{server,a,b}
 for d in server a b; do mesh keygen /w/$d > "$work/$d.card"; done
-# The strict-NAT run also covers a network range other than the default.
-[ "$mode" = easy ] && range=10.77 || range=100.90
-mesh init /w/admin home "$(cat "$work/server.card")" $range.0.0 >/dev/null
+mesh init /w/admin home "$(cat "$work/server.card")" >/dev/null
 mesh add /w/admin a "$(cat "$work/a.card")" >/dev/null
 mesh add /w/admin b "$(cat "$work/b.card")" >/dev/null
 for d in server a b; do cp "$work"/admin/{admin.pub,network.map} "$work/$d/"; done
@@ -61,14 +59,16 @@ device() { # device NAME LAN
 }
 r=0; docker run --rm --label $p --cap-add NET_ADMIN --network $p-1 $img sh -c "ip route replace default via ${net}1.2; ping -c1 -W1 ${net}0.10 && ! ping -c1 -W1 ${net}2.2" >/dev/null || r=1
 check $r "the test networks are separate"
-# A copy of a's folder, because mesh keeps the stand-in range there.
+# A copy of a's folder, because mesh keeps the stand-ins there.
 cp -r "$work/a" "$work/clash"
 got=$(docker run --rm --label $p --cap-add NET_ADMIN --device /dev/net/tun -v "$bin":/mesh:ro -v "$work/clash":/d $img sh -c "
-  ip link add used type dummy; ip addr add $range.10.252/16 dev used; ip link set used up
-  own; timeout 3 /mesh up /m ${net}0.10:51820 mesh0" 2>&1 | sed -n 's/^a is \([0-9.]*\)$/\1/p' || true)
-case $got in "" | $range.*) r=1;; *) r=0;; esac; check $r "the machine already uses the range: a gets the stand-in address ${got:-none}"
+  ip link add used type dummy; ip addr add 10.64.0.1/10 dev used; ip addr add 10.128.0.1/9 dev used; ip link set used up
+  own; timeout 3 /mesh up /m ${net}0.10:51820 mesh0" 2>&1 | sed -n 's/^a is .* IPv4 programs \([0-9.]*\)$/\1/p' || true)
+second=${got#10.}; second=${second%%.*}
+[ -n "$got" ] && { [ "$second" = "$got" ] || [ "$second" -lt 64 ]; } && r=0 || r=1; check $r "the machine already uses all usual ranges: a calls itself ${got:-none}"
 device a 1 & device b 2 & wait
-A=$range.0.2 B=$range.0.3
+address() { for _ in $(seq 100); do docker logs $p-"$1" 2>&1 | sed -n "s/^$1 is \(fd[0-9a-f:]*\),.*/\1/p" | tail -1 | grep . && return; sleep 0.1; done; echo none; }
+A=$(address a) B=$(address b)
 r=0; t=$(wait_ping a $B up 20) || r=1; check $r "first ping after ${t}s"
 sleep 4
 path=$(docker logs $p-a 2>&1 | grep '^b: ' | tail -1 || true)

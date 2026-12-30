@@ -1,0 +1,57 @@
+namespace mesh
+
+/// Same wire shapes as the TCP fallback, with at most one relay envelope.
+priv fn relay_packet(kind: u32, size: u32) -> bool {
+    match kind {
+        1 => size == 148,
+        2 => size == 92,
+        3 => size == 64,
+        4 => size >= 32,
+        17 => size == 4,
+        _ => false,
+    }
+}
+
+pub fn valid_frame(kind: u32, size: u32, inner: u32) -> u32 {
+    if size < 4 || size > 2048 { return 0 }
+    if kind == 16 {
+        if size < 12 || !relay_packet(inner, size - 8) { return 0 }
+    } else if !relay_packet(kind, size) { return 0 }
+    1
+}
+
+test "accept transport and a single relay header, reject invalid lengths" {
+    assert valid_frame(4, 2048, 0) == 1
+    assert valid_frame(4, 2049, 0) == 0
+    assert valid_frame(1, 148, 0) == 1
+    assert valid_frame(2, 91, 0) == 0
+    assert valid_frame(16, 40, 4) == 1
+    assert valid_frame(16, 39, 4) == 0
+    assert valid_frame(16, 40, 16) == 0
+    assert valid_frame(17, 4, 0) == 1
+    assert valid_frame(0, 0, 0) == 0
+}
+
+/// Resolve the destination and stamp the authenticated source on a relay envelope.
+/// Hosts bind the source to a live session and perform the destination lookup.
+pub fn route_frame(source: u32, mut data: [u8]) -> u32 {
+    if source == 0 || data.len < 12 || data.len > 2048 { return 0 }
+    let kind = std.bytes.load_u32_le(data, 0)
+    if kind != 16 || valid_frame(kind, data.len.to_u32(), std.bytes.load_u32_le(data, 8)) == 0 { return 0 }
+    let dest = std.bytes.load_u32_le(data, 4)
+    if dest == 0 { return 0 }
+    for i in 0..4 { data[4 + i] = ((source >> (8 * i.to_u32())) & 255).to_u8() }
+    dest
+}
+
+test "relay header is rewritten only for routable frames" {
+    let b: [u8; 40] = [0u8; 40]
+    b[0] = 16
+    b[4] = 7
+    b[8] = 4
+    assert route_frame(0, mut b[0..40]) == 0
+    assert route_frame(3, mut b[0..39]) == 0
+    assert b[4] == 7
+    assert route_frame(0xf1020304, mut b[0..40]) == 7
+    assert std.bytes.load_u32_le(b[0..40], 4) == 0xf1020304
+}

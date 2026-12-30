@@ -210,7 +210,7 @@ class PolicyTest(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 tickets = list(pool.map(join, range(4)))
             [ticket] = [t for t in tickets if t]
-            self.assertEqual(len(ticket), 148)
+            self.assertEqual(len(ticket), 144)
             self.assertFalse(list(self.admin.glob("*.ticket")))
             first = tickets.index(ticket)
             self.store = policies.Store(self.home, CORE, lambda: None)
@@ -222,7 +222,7 @@ class PolicyTest(unittest.TestCase):
             with patch("policies.time.time", return_value=policies.time.time() + 901):
                 self.store.sweep()
             self.assertNotIn(name, self.core("list", self.admin))
-            self.assertEqual(len(join(5)), 148)
+            self.assertEqual(len(join(5)), 144)
             self.store.close("build")
             self.assertIsNone(join(6))
             with self.assertRaises(ValueError):
@@ -253,13 +253,13 @@ class PolicyTest(unittest.TestCase):
                 const assert = require('node:assert/strict');
                 (async () => {
                   const t = await call('/v1/join', 'test-job');
-                  assert.equal(t.length, 148);
+                  assert.equal(t.length, 144);
                   const hash = require('node:crypto').createHash('sha256').update(t).digest('hex');
                   await assert.rejects(call('/v1/leave', 'wrong'), {status:403});
                   await assert.rejects(call('/v1/join', 'new-job'), {status:403});
                   await call('/v1/leave', hash);
                   await assert.rejects(call('/v1/join', 'test-job'), {status:403});
-                  assert.equal((await call('/v1/join', 'new-job')).length, 148);
+                  assert.equal((await call('/v1/join', 'new-job')).length, 144);
                 })().catch(e => {console.error(e); process.exitCode = 1;});
                 """
                 with patch.object(self.store, "verify", side_effect=self.verify_job):

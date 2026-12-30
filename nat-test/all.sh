@@ -3,7 +3,7 @@
 # Usage: all.sh MESH LOG_DIR
 set -euo pipefail
 export M=$(cd "$(dirname "$1")" && pwd)/$(basename "$1") D=$(cd "$2" && pwd); cd "$(dirname "$0")"
-if printf '%s\n' "networks.sh bridge" "networks.sh exit" "run.sh easy" "run.sh hard" "tickets.sh rules" "tickets.sh offline" "networks.sh names" "networks.sh two" "networks.sh lan" "networks.sh rules" "systemd.sh" "service.sh" "system_test.sh" |
+if printf '%s\n' "networks.sh bridge" "networks.sh exit" "run.sh easy" "run.sh hard" "tickets.sh rules" "tickets.sh offline" "networks.sh names" "networks.sh two" "networks.sh lan" "networks.sh rules" "networks.sh ipv6" "systemd.sh" "service.sh" "system_test.sh" |
   xargs -P 5 -I{} bash -c '
     read -r script mode <<< "$1"
     n=${script%.sh}-${mode:-all}

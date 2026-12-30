@@ -2,7 +2,7 @@ namespace mesh
 
 test "pending packets are copied and capped per destination and globally" {
     let d = Demand.new()
-    let key = demand_key(0x0a4d0010, b"")
+    let key = demand_key(mesh_ip(16), b"")
     let p = std.bytes.Bytes.new()
     p.push_bytes(b"first")
     for _ in 0..DEMAND_PACKETS + 2 { d.add(1, key.view_of(), p.view_of()) }
@@ -10,7 +10,7 @@ test "pending packets are copied and capped per destination and globally" {
     assert d.groups.len() == 1 && d.groups[0].packets.len() == DEMAND_PACKETS
     assert d.groups[0].packets[0].view_of().eq(b"first")
     for ip in 1..DEMAND_GROUPS + 2 {
-        let k = demand_key(ip.to_u32(), b"")
+        let k = demand_key(mesh_ip(ip), b"")
         d.add(1, k.view_of(), b"packet")
     }
     assert d.groups.len() == DEMAND_GROUPS
@@ -40,10 +40,10 @@ test "only valid missing local names are looked up" {
 test "lookup rejection matches the complete key" {
     provide { Native, std.sys.Host } {
         let net = test_net()?
-        let own = test_device("me", 0x0a4d0009)?
+        let own = test_device("me")?
         let n = test_node("/nonexistent", net.m, own, -1)?
-        let a = demand_key(0, b"alpha")
-        let b = demand_key(0, b"beta")
+        let a = demand_key(NO_IP, b"alpha")
+        let b = demand_key(NO_IP, b"beta")
         n.demand.add(1, a.view_of(), b"a")
         n.demand.add(1, b.view_of(), b"b")
         n.reject_lookup(2, a.view_of())
@@ -54,20 +54,21 @@ test "lookup rejection matches the complete key" {
 test "pending DNS expires or completes after the host arrives" {
     provide { Native, std.sys.Host } {
         let net = test_net()?
-        let own = test_device("me", 0x0a4d0009)?
+        let own = test_device("me")?
         let n = test_node("/nonexistent", net.m, own, -1)?
         let fd = open_socket(0)?
         defer std.sys.Net.close_quiet(move fd)
         n.zone.name = "home"
+        n.shim.net = Block.of(0x0a4d0000, 16)
         n.zone.server = 0x0a4dfffd
         let p = dns_question("New.home.mesh", 1)
         assert n.defer_packet(1, p.view_of())
         n.drain(fd, 2)
         assert n.demand.groups.len() == 1
-        n.zone.hosts.push(Host { name: "NEW", ip: 0x0a4d000a })
+        n.zone.hosts.push(Host { name: "NEW", ip: mesh_ip(10) })
         n.drain(fd, 3)
         assert n.demand.groups.len() == 0
-        assert u32_be(n.frame.view_of(), n.frame.len() - 4) == 0x0a4d000a
+        assert u32_be(n.frame.view_of(), n.frame.len() - 4) == 0x0a4d000a && n.shim.known(mesh_ip(10)) == 0x0a4d000a
         let missing = dns_question("absent.home.mesh", 1)
         assert n.defer_packet(4, missing.view_of())
         n.drain(fd, 4 + DEMAND_WAIT)

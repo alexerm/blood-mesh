@@ -35,14 +35,14 @@ func TestTCPAfterSocketPressure(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	c := &burstConn{Conn: a, drops: 2, forwarded: make(chan struct{}, 1)}
-	n, err := newNetwork(netip.MustParseAddr("10.77.0.2"), c)
+	n, err := newNetwork(netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd12::2"), c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer n.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	go func() { _, _ = n.dialIP(ctx, netip.MustParseAddr("10.77.0.3"), 22) }()
+	go func() { _, _ = n.dialIP(ctx, netip.MustParseAddr("fd12::3"), 22) }()
 	select {
 	case <-c.forwarded:
 	case <-ctx.Done():
@@ -52,7 +52,7 @@ func TestTCPAfterSocketPressure(t *testing.T) {
 
 func TestBridgeReportsPermanentError(t *testing.T) {
 	a, b := net.Pipe()
-	n, err := newNetwork(netip.MustParseAddr("10.77.0.2"), a)
+	n, err := newNetwork(netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("fd12::2"), a)
 	if err != nil {
 		t.Fatal(err)
 	}

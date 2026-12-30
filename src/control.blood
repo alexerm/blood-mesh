@@ -5,16 +5,16 @@ namespace mesh
 /// One other device. `path` is "direct ADDRESS", "relay" or "offline". `ports` are those that this device may
 /// open there: "all", "none", or the ones that rules allow.
 @derive(std.Json)
-pub struct PeerStatus { pub name: str, pub ip: u32, pub path: str, pub segments: str, pub ports: str }
+pub struct PeerStatus { pub name: str, pub ip: u32, pub ip6: str, pub path: str, pub segments: str, pub ports: str }
 
 /// `state` is "used", "available" or "unreachable", or "not allowed" when this device is the gateway
 /// and its owner has not agreed, see `Consent`.
 @derive(std.Json)
 pub struct RouteStatus { pub name: str, pub kind: str, pub range: str, pub gateway: str, pub state: str }
 
-/// Addresses are the ones this machine uses. `exit` is the chosen exit or "".
+/// `ip` is the IPv4 stand-in on this machine, `ip6` the address in the mesh. `exit` is the chosen exit or "".
 pub struct Status {
-    pub network: str, pub name: str, pub ip: u32, pub range: Range, pub mesh_range: Range, pub version: u64,
+    pub network: str, pub name: str, pub ip: u32, pub ip6: str, pub range: Block, pub mesh_range: Range, pub version: u64,
     pub server: bool, pub exit: str, pub peers: Vec<PeerStatus>, pub routes: Vec<RouteStatus>,
 }
 
@@ -62,11 +62,11 @@ priv fn Status.exit_blocked(s: Status) -> bool {
 
 /// The answer for people.
 pub fn Status.text(s: Status) -> str {
-    let out = "network ${s.network}, ${s.name} is ${ip_text(s.ip)}, version ${s.version}, server ${if s.server { "connected" } else { "not connected" }}\n"
-    if s.range != s.mesh_range { out.push("this machine uses ${s.range.text()} instead of ${s.mesh_range.text()}\n") }
+    let out = "network ${s.network}, ${s.name} is ${s.ip6}, version ${s.version}, server ${if s.server { "connected" } else { "not connected" }}\n"
+    out.push("IPv4 programs here use ${s.range.text()}, this device is ${ip_text(s.ip)}\n")
     if s.peers.len() > 0 { out.push("\ndevices\n") }
     let rows: Vec<Vec<str>> = []
-    for p in s.peers { rows.push(["  ${p.name}", ip_text(p.ip), p.path.clone(), if p.ports == "all" { p.segments.clone() } else { "${p.segments}, ports ${p.ports}" }]) }
+    for p in s.peers { rows.push(["  ${p.name}", p.ip6.clone(), ip_text(p.ip), p.path.clone(), if p.ports == "all" { p.segments.clone() } else { "${p.segments}, ports ${p.ports}" }]) }
     push_table(mut out, rows)
     if s.routes.len() > 0 { out.push("\nroutes\n") }
     rows.clear()
@@ -79,21 +79,21 @@ pub fn Status.text(s: Status) -> str {
 }
 
 @derive(std.Json)
-priv struct PeerJson { name: str, address: str, path: str, segments: str, ports: str }
+priv struct PeerJson { name: str, address: str, address6: str, path: str, segments: str, ports: str }
 
 /// The keys of `mesh status DIR json`, in this order. Programs read them: add keys, never rename them.
 @derive(std.Json)
 priv struct StatusJson {
-    network: str, name: str, address: str, range: str, mesh_range: str, version: u64, server_connected: bool,
+    network: str, name: str, address: str, address6: str, range: str, mesh_range: str, version: u64, server_connected: bool,
     exit: Option<str>, exit_blocked: bool, peers: Vec<PeerJson>, routes: Vec<RouteStatus>,
 }
 
 /// The answer for programs: one line with one object.
 pub fn Status.json(s: Status) -> str {
     let peers: Vec<PeerJson> = []
-    for p in s.peers { peers.push(PeerJson { name: p.name.clone(), address: ip_text(p.ip), path: p.path.clone(), segments: p.segments.clone(), ports: p.ports.clone() }) }
+    for p in s.peers { peers.push(PeerJson { name: p.name.clone(), address: ip_text(p.ip), address6: p.ip6.clone(), path: p.path.clone(), segments: p.segments.clone(), ports: p.ports.clone() }) }
     let j = StatusJson {
-        network: s.network.clone(), name: s.name.clone(), address: ip_text(s.ip), range: s.range.text(), mesh_range: s.mesh_range.text(),
+        network: s.network.clone(), name: s.name.clone(), address: ip_text(s.ip), address6: s.ip6.clone(), range: s.range.text(), mesh_range: s.mesh_range.text(),
         version: s.version, server_connected: s.server, exit: if s.exit == "" { .None } else { .Some(s.exit.clone()) },
         exit_blocked: s.exit_blocked(), peers, routes: s.routes.clone(),
     }
@@ -154,11 +154,11 @@ priv fn write_as_owner(dir: str, name: str, text: str) needs { Native, std.sys.S
 
 priv fn sample_status() -> Status {
     Status {
-        network: "home", name: "laptop", ip: 0x0a4d0002, range: Range.of(0x0a4d0002, 16), mesh_range: Range.of(0x0a4d0002, 16), version: 7,
+        network: "home", name: "laptop", ip: 0x0a4d0002, ip6: "fd00::2", range: Block.of(0x0a4d0002, 16), mesh_range: Range.of(mesh_ip(2), 48), version: 7,
         server: true, exit: "", peers: [
-            PeerStatus { name: "nas", ip: 0x0a4d0003, path: "direct 192.168.1.20:51820", segments: "main", ports: "all" },
-            PeerStatus { name: "build-server", ip: 0x0a4d0004, path: "relay", segments: "main,web", ports: "tcp/5432" },
-            PeerStatus { name: "phone", ip: 0x0a4d0010, path: "offline", segments: "main", ports: "all" },
+            PeerStatus { name: "nas", ip: 0x0a4d0003, ip6: "fd00::3", path: "direct 192.168.1.20:51820", segments: "main", ports: "all" },
+            PeerStatus { name: "build-server", ip: 0x0a4d0004, ip6: "fd00::4", path: "relay", segments: "main,web", ports: "tcp/5432" },
+            PeerStatus { name: "phone", ip: 0x0a4d0010, ip6: "fd00::10", path: "offline", segments: "main", ports: "all" },
         ], routes: [
             RouteStatus { name: "office", kind: "lan", range: "192.168.7.0/24", gateway: "nas", state: "used" },
             RouteStatus { name: "exit", kind: "exit", range: "public addresses", gateway: "phone", state: "unreachable" },
@@ -176,20 +176,20 @@ test "a control request is one exact line" {
 
 test "status text aligns its columns and names a blocked exit" {
     let s = sample_status()
-    assert s.text() == "network home, laptop is 10.77.0.2, version 7, server connected
+    assert s.text() == "network home, laptop is fd00::2, version 7, server connected
+IPv4 programs here use 10.77.0.0/16, this device is 10.77.0.2
 
 devices
-  nas           10.77.0.3   direct 192.168.1.20:51820  main
-  build-server  10.77.0.4   relay                      main,web, ports tcp/5432
-  phone         10.77.0.16  offline                    main
+  nas           fd00::3   10.77.0.3   direct 192.168.1.20:51820  main
+  build-server  fd00::4   10.77.0.4   relay                      main,web, ports tcp/5432
+  phone         fd00::10  10.77.0.16  offline                    main
 
 routes
   office  lan   192.168.7.0/24    through nas    used
   exit    exit  public addresses  through phone  unreachable
 "
-    s.range = Range.of(0x0a630000, 16)
     s.server = false
-    assert s.text().contains("server not connected\nthis machine uses 10.99.0.0/16 instead of 10.77.0.0/16\n")
+    assert s.text().contains("server not connected\n")
     s.exit = "phone"
     assert s.text().contains("exit phone is unreachable: internet traffic is blocked")
     s.routes[1].state = "used"
@@ -203,7 +203,7 @@ test "status JSON has stable keys and escapes strings" {
     let s = sample_status()
     s.peers.truncate(1)
     s.routes.truncate(1)
-    assert s.json().trim() == r#"{"network":"home","name":"laptop","address":"10.77.0.2","range":"10.77.0.0/16","mesh_range":"10.77.0.0/16","version":7,"server_connected":true,"exit":null,"exit_blocked":false,"peers":[{"name":"nas","address":"10.77.0.3","path":"direct 192.168.1.20:51820","segments":"main","ports":"all"}],"routes":[{"name":"office","kind":"lan","range":"192.168.7.0/24","gateway":"nas","state":"used"}]}"#
+    assert s.json().trim() == r#"{"network":"home","name":"laptop","address":"10.77.0.2","address6":"fd00::2","range":"10.77.0.0/16","mesh_range":"fd00::/48","version":7,"server_connected":true,"exit":null,"exit_blocked":false,"peers":[{"name":"nas","address":"10.77.0.3","address6":"fd00::3","path":"direct 192.168.1.20:51820","segments":"main","ports":"all"}],"routes":[{"name":"office","kind":"lan","range":"192.168.7.0/24","gateway":"nas","state":"used"}]}"#
     s.exit = "phone"
     s.name = "a\"b\\c\nd\u{1}é"
     let text = s.json()

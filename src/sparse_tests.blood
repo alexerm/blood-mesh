@@ -1,15 +1,5 @@
 namespace mesh
 
-test "approved addresses and ticket addresses stay disjoint above 50000 records" {
-    provide { Native } {
-        let net = test_net()?
-        net.m.count = 50000
-        net.m.next_ip = 0x0a4d0000 + 50001
-        assert !member_ip(net.m, 0x0a4d0000 + 50000)
-        for _ in 0..128u64 { assert member_ip(net.m, random_ip(net.m.devices[0].ip)?) }
-    }
-}
-
 test "a sparse client requires current coordination before passing application traffic" {
     provide { Native } {
         let net = test_net()?

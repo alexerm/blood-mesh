@@ -2,13 +2,14 @@
 # Compares the speed of Linux builds of `mesh` on one machine. Usage: speed.sh MESH...
 # Two devices and a server run in network namespaces of one container. Every build gets ROUNDS (3) turns,
 # alternating, so that a busy moment of the machine does not favour one. Prints the median of TCP
-# throughput, the processor share of the sending and receiving `mesh`, and the round trip under load.
+# throughput, the processor share of the sending and receiving `mesh`, and the round trip under load, for the
+# mesh address on a direct path (direct) and on the relay (relay), and for the IPv4 stand-in (direct-ipv4).
 set -euo pipefail
 [ $# -gt 0 ] || { echo "usage: speed.sh MESH..."; exit 2; }
 if [ -z "${INSIDE:-}" ]; then
   v=(); a=(); i=0
   for m in "$@"; do i=$((i + 1)); v+=(-v "$(cd "$(dirname "$m")" && pwd)/$(basename "$m"):/m/$i-$(basename "$m"):ro"); a+=("/m/$i-$(basename "$m")"); done
-  exec docker run --rm --privileged -e INSIDE=1 -e ROUNDS="${ROUNDS:-3}" -e SECS="${SECS:-4}" "${v[@]}" \
+  exec docker run --rm --privileged --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 -e INSIDE=1 -e ROUNDS="${ROUNDS:-3}" -e SECS="${SECS:-4}" "${v[@]}" \
     -v "$(cd "$(dirname "$0")" && pwd)/speed.sh:/speed.sh:ro" blood-mesh-build bash /speed.sh "${a[@]}"
 fi
 w=$(mktemp -d); cd "$w"
@@ -19,20 +20,20 @@ for n in s a b; do
 done
 ip -n s addr add 192.168.9.1/24 dev e; ip -n a addr add 192.168.9.2/24 dev e; ip -n b addr add 192.168.9.3/24 dev e
 "$1" keygen s > s.card; "$1" keygen a > a.card; "$1" keygen b > b.card
-"$1" init admin home "$(cat s.card)" 10.77.0.0 > /dev/null; for d in a b; do "$1" add admin $d "$(cat $d.card)" > /dev/null; done
+"$1" init admin home "$(cat s.card)" > /dev/null; for d in a b; do "$1" add admin $d "$(cat $d.card)" > /dev/null; done
 for d in s a b; do cp admin/admin.pub admin/network.map $d/; done; chmod 755 .; chown -R 1000:1000 s a b
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
-iperf() { ip netns exec a timeout $((SECS + 5)) iperf3 -c 10.77.0.3 -t "$SECS" -O 1 -f m "$@" | awk '/receiver/{print $(NF-2)}'; }
-# measure LABEL: one line "LABEL Mbit/s CPU_A CPU_B CPU_S PING"
+iperf() { ip netns exec a timeout $((SECS + 5)) iperf3 -c "$1" -t "$SECS" -O 1 -f m | awk '/receiver/{print $(NF-2)}'; }
+# measure LABEL ADDRESS: one line "LABEL Mbit/s CPU_A CPU_B CPU_S PING"
 measure() {
   local a0 b0 s0 r; a0=$(ticks $pa) b0=$(ticks $pb) s0=$(ticks $ps)
-  ip netns exec a ping -n -q -i 0.05 -w "$SECS" 10.77.0.3 > ping.log & local p=$!
-  r=$(iperf); wait $p || true
+  ip netns exec a ping -n -q -i 0.05 -w "$SECS" "$2" > ping.log & local p=$!
+  r=$(iperf "$2"); wait $p || true
   awk -v l="$1" -v r="${r:-0}" -v t=$((SECS + 1)) -v h="$(getconf CLK_TCK)" -v a=$(($(ticks $pa) - a0)) -v b=$(($(ticks $pb) - b0)) -v s=$(($(ticks $ps) - s0)) \
     -v p="$(awk -F/ '/^rtt/{print $5}' ping.log)" 'BEGIN{k=100/t/h; printf "%s %d %d %d %d %s\n", l, r, a*k, b*k, s*k, p}'
 }
 turn() { # turn MESH
-  local n; n=$(basename "$1")
+  local n b6 b4; n=$(basename "$1")
   ip netns exec s "$1" server s 51820 > s.log 2>&1 & ps=$!
   # mesh makes the device itself. TUN_FLAGS (such as multi_queue) makes one with other flags before that.
   if [ -n "${TUN_FLAGS:-}" ]; then for d in a b; do ip netns exec $d ip tuntap add mesh0 mode tun $TUN_FLAGS; done; fi
@@ -41,10 +42,15 @@ turn() { # turn MESH
   ip netns exec b iperf3 -s > /dev/null 2>&1 & local pi=$!
   for _ in $(seq 100); do grep -q "^b: direct" a.log && grep -q "^a: direct" b.log && break; sleep 0.1; done
   grep -q "^b: direct" a.log || { echo "$n: no direct path"; cat a.log; exit 1; }
-  measure "$n direct"
+  b6=$(sed -n 's/^b is \(fd[0-9a-f:]*\),.*/\1/p' b.log)
+  # The IPv4 address that stands for b on a. This image has no JSON module.
+  b4=$(ip netns exec a "$1" status a json | sed -n 's/.*"name":"b","address":"\([0-9.]*\)".*/\1/p')
+  [ -n "$b6" ] && [ -n "$b4" ] || { echo "$n: b has no address ('$b6', '$b4')"; exit 1; }
+  measure "$n direct" "$b6"
+  measure "$n direct-ipv4" "$b4"
   ip netns exec a iptables -I OUTPUT -d 192.168.9.3 -j DROP; ip netns exec b iptables -I OUTPUT -d 192.168.9.2 -j DROP
   for _ in $(seq 100); do [ "$(grep '^b: ' a.log | tail -1)" = "b: relay" ] && [ "$(grep '^a: ' b.log | tail -1)" = "a: relay" ] && break; sleep 0.1; done
-  measure "$n relay"
+  measure "$n relay" "$b6"
   ip netns exec a iptables -F; ip netns exec b iptables -F
   kill $pa $pb $ps $pi; wait $pa $pb $ps $pi 2>/dev/null || true
   # The helper of `mesh up` cleans up after it. The next turn uses the same device name, so wait for that.

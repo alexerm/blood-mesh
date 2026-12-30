@@ -17,7 +17,7 @@ finish() {
 }
 trap finish EXIT
 mesh() { docker run --rm --user "$(id -u):$(id -g)" --label "$p" --network "$p" -v "$bin":/mesh:ro -v "$work":/w "$img" /mesh "$@"; }
-run() { docker run -d --label "$p" --cap-add NET_ADMIN --device /dev/net/tun --name "$p-$1" --network "$p" -v "$bin":/mesh:ro -v "$work/$1":/d "${@:2}" >/dev/null; }
+run() { docker run -d --label "$p" --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --name "$p-$1" --network "$p" -v "$bin":/mesh:ro -v "$work/$1":/d "${@:2}" >/dev/null; }
 wait_log() {
   local end=$((SECONDS + $3))
   while [ "$SECONDS" -le "$end" ]; do
@@ -33,11 +33,15 @@ wait_ping() {
   done
   echo "FAIL: $1 cannot ping $2" >&2; return 1
 }
+# The mesh address of a device, from the first line of `mesh up`.
+address() { docker logs "$p-$1" 2>&1 | sed -n "s/^$1 is \(fd[0-9a-f:]*\),.*/\1/p" | tail -1 | grep .; }
+# stand_in FROM NAME: the IPv4 address that stands for the peer NAME on FROM.
+stand_in() { docker exec "$p-$1" /mesh status /m json | perl -MJSON::PP -0777 -e '$n=shift; print map { $_->{address} } grep { $_->{name} eq $n } @{decode_json(<STDIN>)->{peers}}' "$2" | grep .; }
 docker network create --label "$p" "$p" >/dev/null
 mkdir "$work/server" "$work/a" "$work/b"
 mesh keygen /w/server > "$work/server.card"
 mesh keygen /w/a > "$work/a.card"
-mesh init /w/admin home "$(cat "$work/server.card")" 10.77.0.0 >/dev/null
+mesh init /w/admin home "$(cat "$work/server.card")" >/dev/null
 mesh add /w/admin a "$(cat "$work/a.card")" >/dev/null
 mesh ticket /w/admin test 1h 30s all >/dev/null
 if [ "${SPARSE:-0}" = 1 ]; then mesh sparse /w/admin >/dev/null; fi
@@ -54,14 +58,19 @@ wait_log proxy 'fallback server listening' 10
 run a "$img" sh -ec "/mesh fallback client $server_ip 443 51820 51830 & own; exec /mesh up /m 127.0.0.1:51830 mesh0"
 wait_log a 'fallback: UDP' 20
 echo 'ok: client prefers UDP when available'
+wait_log a 'a is ' 20
+A=$(address a)
 docker exec "$p-a" iptables -A OUTPUT -p udp ! -d 127.0.0.0/8 -j DROP
 run b "$img" sh -ec "iptables -A OUTPUT -p udp ! -d 127.0.0.0/8 -j DROP; /mesh fallback client $server_ip 443 51820 51830 & /mesh join /d 127.0.0.1:51830 /d/ticket b | tee /d/joined; own; exec /mesh up /m 127.0.0.1:51830 mesh0"
 wait_log b 'b is ' 35
-wait_ping b 10.77.0.2 35
+wait_ping b "$A" 35
 wait_log a 'fallback: TCP' 10
 echo 'ok: join and encrypted mesh traffic work while UDP is blocked'
+A4=$(stand_in b a)
+wait_ping b "$A4" 10
+echo 'ok: IPv4 programs reach the peer at its stand-in while UDP is blocked'
 docker restart -t 0 "$p-proxy" >/dev/null
-wait_ping b 10.77.0.2 35
+wait_ping b "$A" 35
 echo 'ok: mesh traffic recovers after TCP proxy restart'
 before=$(docker logs "$p-a" 2>&1 | grep -Fc 'fallback: UDP' || true)
 docker exec "$p-a" iptables -D OUTPUT -p udp ! -d 127.0.0.0/8 -j DROP
@@ -72,5 +81,5 @@ while [ "$SECONDS" -le "$end" ]; do
   sleep 0.2
 done
 [ "$count" -gt "$before" ] || { echo 'FAIL: UDP was not preferred again' >&2; exit 1; }
-wait_ping b 10.77.0.2 20
+wait_ping b "$A" 20
 echo 'ok: traffic continues after UDP is restored'

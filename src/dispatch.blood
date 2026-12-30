@@ -2,18 +2,18 @@
 /// remote's tunnel, address or online state changes.
 namespace mesh
 
-priv struct DispatchEntry { keys: Vec<str>, indices: Vec<u32>, addr: Option<std.sys.SocketAddr>, ip: u32, name: str }
+priv struct DispatchEntry { keys: Vec<str>, indices: Vec<u32>, addr: Option<std.sys.SocketAddr>, ip: Ip, name: str }
 pub struct Dispatch {
     keys: Map<str, Vec<u64>>,
     indices: Map<u32, Vec<u64>>,
     addrs: Map<std.sys.SocketAddr, Vec<u64>>,
-    ips: Map<u32, u64>,
+    ips: Map<Ip, u64>,
     names: Map<str, u64>,
     entries: Vec<DispatchEntry>,
 }
 
 pub fn Dispatch.new() -> Dispatch {
-    Dispatch { keys: Map.new<str, Vec<u64>>(), indices: Map.new<u32, Vec<u64>>(), addrs: Map.new<std.sys.SocketAddr, Vec<u64>>(), ips: Map.new<u32, u64>(), names: Map.new<str, u64>(), entries: [] }
+    Dispatch { keys: Map.new<str, Vec<u64>>(), indices: Map.new<u32, Vec<u64>>(), addrs: Map.new<std.sys.SocketAddr, Vec<u64>>(), ips: Map.new<Ip, u64>(), names: Map.new<str, u64>(), entries: [] }
 }
 
 priv fn dispatch_add<K: std.Eq + std.Hash>(mut m: Map<K, Vec<u64>>, move key: K, i: u64) {
@@ -72,7 +72,7 @@ priv fn dispatch_name(name: str) -> str {
     (try b.to_str()).unwrap_or("")
 }
 
-pub fn Dispatch.by_ip(d: Dispatch, ip: u32) -> Option<u64> { d.ips.lookup(ip) }
+pub fn Dispatch.by_ip(d: Dispatch, ip: Ip) -> Option<u64> { d.ips.lookup(ip) }
 pub fn Dispatch.by_name(d: Dispatch, name: str) -> Option<u64> { d.names.lookup(dispatch_name(name)) }
 
 /// Authenticates only when multiple tunnels have the same receiver index. The test does not
@@ -123,24 +123,24 @@ pub fn Dispatch.route(d: Dispatch, remotes: Vec<Remote>, key: DeviceKey, m: [u8]
 pub fn Dispatch.relay(d: Dispatch, remotes: Vec<Remote>, fd: std.os.Fd, from: std.sys.SocketAddr, mut m: [u8]) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
     if m.len < RELAY_HEADER { return .None }
     let list = d.addrs.lookup(from)
-    let source = 0u32
+    let source = NO_IP
     let last = 0u64
     if list is .Some(candidates) {
         for i in candidates {
-            if i < remotes.len() && remotes[i].online && remotes[i].addr == .Some(from) && (source == 0 || i > last) {
+            if i < remotes.len() && remotes[i].online && remotes[i].addr == .Some(from) && (source == NO_IP || i > last) {
                 source = remotes[i].device.ip
                 last = i
             }
         }
     }
-    if source == 0 {
+    if source == NO_IP {
         let b = std.bytes.Bytes.new()
         b.push_u32_le(RELAY_UNKNOWN)
         xmit(fd, from, b.view_of())
         return .None
     }
     let to = route_frame(source, mut m)
-    if to == 0 { return .None }
+    if to == NO_IP { return .None }
     let i = d.by_ip(to) ?? return .None
     if i >= remotes.len() || !remotes[i].online || remotes[i].addr.is_none() { return .None }
     remotes[i].addr

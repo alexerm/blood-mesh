@@ -49,7 +49,7 @@ priv fn server_target(mut remotes: Vec<Remote>, mut index: Dispatch, c: Catalog,
 }
 
 priv fn peer_address(mut b: std.bytes.Bytes, r: Remote) {
-    b.push_u32_le(r.device.ip)
+    push_ip(mut b, r.device.ip)
     b.push_bytes(r.device.wg[0..4])
     let up = r.online && r.addr.is_some()
     b.push_byte(if up { 1u8 } else { 0u8 })
@@ -70,7 +70,7 @@ priv fn introduce(mut remotes: Vec<Remote>, m: NetMap, c: Catalog, members: Vec<
     } else {
         for e in members {
             if e.device.ip == ip && !e.away {
-                send_parts(mut remotes[to].t, now, MEMBER_PART, ip.to_u64(), e.record.view_of())?
+                send_parts(mut remotes[to].t, now, MEMBER_PART, ip.lo, e.record.view_of())?
                 break
             }
         }
@@ -82,14 +82,14 @@ priv fn introduce(mut remotes: Vec<Remote>, m: NetMap, c: Catalog, members: Vec<
 }
 
 priv fn lookup_pair(mut remotes: Vec<Remote>, m: NetMap, c: Catalog, index: Dispatch, members: Vec<Member>, i: u64, now: u64, query: [u8], mut dirty: Vec<u64>) needs { Native } fails { Error } {
-    if query.len < 4 || query.len > 67 || remotes[i].version != m.version { return }
-    let ip = u32_le(query, 0)
-    if ip == 0 {
-        let name = std.bytes.to_str(query[4..query.len]) catch { std.Malformed { .. } => fail Error.BadPacket }
+    if query.len < 16 || query.len > 79 || remotes[i].version != m.version { return }
+    let ip = ip_at(query, 0)
+    if ip == NO_IP {
+        let name = std.bytes.to_str(query[16..query.len]) catch { std.Malformed { .. } => fail Error.BadPacket }
         if !valid_name(name) { return }
         if index.by_name(name) is .Some(j) { ip = remotes[j].device.ip }
         else if c.names.lookup(dispatch_name(name)) is .Some(at) { ip = m.devices[at].ip }
-    } else if query.len != 4 { return }
+    } else if query.len != 16 { return }
     if index.by_ip(ip) is .Some(j) {
         if i != j && m.meets(remotes[i].device, remotes[j].device) && remotes[j].online && remotes[j].version == m.version && remotes[j].t.ready(now) {
             dirty.push(j)
@@ -101,7 +101,7 @@ priv fn lookup_pair(mut remotes: Vec<Remote>, m: NetMap, c: Catalog, index: Disp
     // A name can be resolved while its device is offline. Retry the handshake lookup on demand.
     if c.tree.ips.lookup(ip) is .Some(at) {
         if at != 0 && m.meets(remotes[i].device, m.devices[at]) {
-            if u32_le(query, 0) == 0 {
+            if ip_at(query, 0) == NO_IP {
                 let b = std.bytes.Bytes.new()
                 b.push_byte(PROOF)
                 b.push_bytes(c.tree.proof(m, at)?.view_of())
@@ -118,11 +118,11 @@ priv fn lookup_pair(mut remotes: Vec<Remote>, m: NetMap, c: Catalog, index: Disp
 
 /// The report carries only addresses for tunnels this node is using.
 priv fn report_active(mut remotes: Vec<Remote>, m: NetMap, index: Dispatch, i: u64, now: u64, wanted: [u8]) needs { Native } fails { Error } {
-    if wanted.len % 4 != 0 || wanted.len > 4 * 256 { fail Error.BadPacket }
+    if wanted.len % 16 != 0 || wanted.len > 16 * WANT_LIMIT { fail Error.BadPacket }
     let b = std.bytes.Bytes.new()
     b.push_byte(PEERS)
-    for k in 0..wanted.len / 4 {
-        let j = index.by_ip(u32_le(wanted, 4 * k)) ?? continue
+    for k in 0..wanted.len / 16 {
+        let j = index.by_ip(ip_at(wanted, 16 * k)) ?? continue
         if i == j || !m.meets(remotes[i].device, remotes[j].device) { continue }
         peer_address(mut b, remotes[j])
         if b.len() > 1000 {

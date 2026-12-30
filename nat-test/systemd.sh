@@ -19,14 +19,14 @@ D
 docker network create --label $p --subnet $net.0/24 $p >/dev/null
 # systemd needs the rights of a whole machine. Only these two containers have them.
 for c in server:10 a:21; do
-  docker run -d --label $p --privileged --cgroupns private --tmpfs /run --tmpfs /tmp --name $p-${c%:*} --hostname ${c%:*} --network $p --ip $net.${c#*:} \
+  docker run -d --label $p --privileged --cgroupns private --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --tmpfs /run --tmpfs /tmp --name $p-${c%:*} --hostname ${c%:*} --network $p --ip $net.${c#*:} \
     -v "$bin":/mesh:ro -v "$work":/w $img /lib/systemd/systemd >/dev/null
 done
 for c in server a; do
   within 30 "$c: systemd runs" sh_ $c 'systemctl is-system-running | grep -E "running|degraded"'
   sh_ $c "install -o root -m 755 /mesh /usr/local/bin/mesh; useradd -m user; mkdir -p /srv/home; mesh keygen /srv/home > /w/$c.card"
 done
-sh_ a 'mesh init /w/admin home "$(cat /w/server.card)" 10.77.0.0 && mesh add /w/admin a "$(cat /w/a.card)"' >/dev/null
+sh_ a 'mesh init /w/admin home "$(cat /w/server.card)" && mesh add /w/admin a "$(cat /w/a.card)"' >/dev/null
 for c in server a; do sh_ $c 'cp /w/admin/admin.pub /w/admin/network.map /srv/home/; chown -R user:user /srv/home; systemd-analyze verify /etc/systemd/system/mesh-home.service 2>/dev/null || true'; done
 
 r=0; sh_ server 'mesh install server /srv/home 443' >/dev/null || r=1; check $r "mesh install server"

@@ -57,7 +57,7 @@ online to publish changes. Back up the entire owner directory, including
 the policy ledger and replay records. Use one owner on a local filesystem.
 
 `POST /v1/join` takes `X-Mesh-Policy` and a bearer ID token. The response is
-a private 148-byte ticket. A durable reservation consumes the token ID before
+a private 144-byte ticket. A durable reservation consumes the token ID before
 issuance. Request a fresh token after an interrupted exchange. `POST /v1/leave`
 uses the same policy header and the lowercase hex SHA-256 digest of the ticket
 as a bearer credential for revocation only. Keep both credentials out of logs.

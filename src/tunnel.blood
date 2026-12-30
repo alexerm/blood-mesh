@@ -20,7 +20,9 @@ priv const SIGNATURE_LEN: u64 = 4627
 /// Both exchange messages are zero-padded to PARTS * PART_LEN bytes.
 priv const PARTS: u64 = 8
 priv const PART_LEN: u64 = 1103
-priv const CONTROL_HEADER: u64 = 36
+/// Where the body of a message between mesh programs starts, after the IPv6 and UDP headers.
+priv const MESSAGE_AT: u64 = 48
+priv const CONTROL_HEADER: u64 = 56
 priv const REKEY_AFTER: u64 = 0x1000000000000000u64
 
 /// Durations in nanoseconds.
@@ -56,8 +58,8 @@ pub struct Config {
     pub private: [u8; 32],
     pub peer: [u8; 32],
     pub psk: [u8; 32],
-    pub local_ip: u32,
-    pub peer_ip: u32,
+    pub local_ip: Ip,
+    pub peer_ip: Ip,
     pub dial: bool,
     pub quantum: bool,
     /// This device's ML-DSA-87 seed, and the hash of the peer's ML-DSA-87 public key.
@@ -355,22 +357,22 @@ priv fn Tunnel.check_signed(t: Tunnel, body: [u8], at: u64, signed: [u8]) needs 
 
 /// An IPv4 UDP packet to the peer, with the same port at both ends.
 priv fn Tunnel.udp(t: Tunnel, port: u16, body: [u8]) -> std.bytes.Bytes {
-    let p = std.bytes.Bytes.with_capacity(28 + body.len)
-    p.push_u16_be(0x4500)
-    p.push_u16_be((28 + body.len).to_u16())
-    p.push_u32_be(0)
-    p.push_u32_be(0x40110000)
-    p.push_u32_be(t.config.local_ip)
-    p.push_u32_be(t.config.peer_ip)
-    let sum = checksum(p.view_of())
-    put_u16(mut p, 10, sum)
+    let p = std.bytes.Bytes.with_capacity(MESSAGE_AT + body.len)
+    p.push_u32_be(0x60000000)
+    p.push_u16_be((8 + body.len).to_u16())
+    p.push_u16_be(0x1140)
+    push_ip(mut p, t.config.local_ip)
+    push_ip(mut p, t.config.peer_ip)
     p.push_u16_be(port)
     p.push_u16_be(port)
     p.push_u16_be((8 + body.len).to_u16())
+    // No system sees this packet, and the tunnel protects it already.
     p.push_u16_be(0)
     p.push_bytes(body)
     p
 }
+
+pub fn Tunnel.ends(t: Tunnel) -> Ends { Ends { own: t.config.local_ip, peer: t.config.peer_ip } }
 
 /// Queues a message for the mesh program at the other end.
 pub fn Tunnel.send_service(mut t: Tunnel, now: u64, body: [u8]) needs { Native } fails { Error } {
@@ -397,10 +399,10 @@ priv fn u32_be(b: [u8], at: u64) -> u32 {
     (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
 }
 
-/// The destination port of an unfragmented UDP packet with a plain header, or 0.
+/// The destination port of a UDP packet over IPv6 without extension headers, or 0. Mesh programs send no others.
 priv fn udp_port(p: [u8]) -> u16 {
-    if p.len < 28 || p[0] != 0x45 || p[9] != 17 { return 0 }
-    (p[22].to_u16() << 8) | p[23].to_u16()
+    if p.len < MESSAGE_AT || p[0] >> 4 != 6 || p[6] != UDP { return 0 }
+    std.bytes.load_u16_be(p, 42)
 }
 
 /// Whether `m`, a WireGuard datagram from the network, belongs to this tunnel.
@@ -420,7 +422,7 @@ pub fn Tunnel.knows(t: Tunnel, public: [u8; 32]) -> bool {
     false
 }
 
-/// Encrypts one IPv4 packet from this machine into `out`.
+/// Encrypts one IPv4 or IPv6 packet from this machine into `out`.
 pub fn Tunnel.send(mut t: Tunnel, now: u64, packet: [u8], mut out: std.bytes.Bytes) needs { Native } fails { Error } {
     t.check_outgoing(now, packet)?
     t.current.seal(packet, mut out)?
@@ -439,7 +441,8 @@ priv fn Tunnel.check_outgoing(t: Tunnel, now: u64, packet: [u8]) fails { Error }
     if !t.ready(now) { fail .NotReady }
     let port = udp_port(packet)
     // Only mesh programs may use these ports, so a user program cannot pose as one.
-    if packet.len < 20 || packet[0] >> 4 != 4 || port == CONTROL_PORT || port == SERVICE_PORT { fail .BadPacket }
+    let whole = packet_ends(packet).is_some()
+    if !whole || port == CONTROL_PORT || port == SERVICE_PORT { fail .BadPacket }
 }
 
 priv fn Tunnel.sent(mut t: Tunnel, now: u64) {
@@ -448,7 +451,7 @@ priv fn Tunnel.sent(mut t: Tunnel, now: u64) {
     t.expect_answer(now)
 }
 
-/// Handles one datagram. Returns the length of the IPv4 packet now at byte 16 of `m`, or 0 when
+/// Handles one datagram. Returns the length of the IP packet now at byte 16 of `m`, or 0 when
 /// there is nothing to deliver. A datagram that returns without failing came from the peer.
 pub fn Tunnel.receive(mut t: Tunnel, now: u64, mut m: [u8]) -> u64 needs { Native } fails { Error } {
     if m.len < 32 { fail .BadPacket }
@@ -525,26 +528,25 @@ priv fn Tunnel.receive_data(mut t: Tunnel, now: u64, mut m: [u8]) -> u64 needs {
     if n == 0 { return 0 }
 
     let p = m[16..16 + n]
-    if n < 20 || p[0] >> 4 != 4 { fail .BadPacket }
-    let own = t.is_own(p)
-    if !own && !t.carries(u32_be(p, 12)) { fail .BadPacket }
-    if own && udp_port(p) == CONTROL_PORT {
+    let (from, _) = packet_ends(p) ?? fail .BadPacket
+    if !t.carries(t.ends().real(from)) { fail .BadPacket }
+    if t.is_own(p) && udp_port(p) == CONTROL_PORT {
         if on_current && t.config.quantum { t.control(now, p)? }
         return 0
     }
     if t.config.quantum && !quantum { fail .NotReady }
     if t.owe_reply == 0 { t.owe_reply = now }
-    let total = (p[2].to_u64() << 8) | p[3].to_u64()
-    if total < 20 || total > n { fail .BadPacket }
+    let total = if p[0] >> 4 == 6 { IP6_HEADER + std.bytes.load_u16_be(p, 4).to_u64() } else { std.bytes.load_u16_be(p, 2).to_u64() }
+    if total < IP4_HEADER || total > n { fail .BadPacket }
     total
 }
 
 /// Whether a packet from the peer is between the two devices themselves. Only then can it be a
 /// message of the mesh programs.
-pub fn Tunnel.is_own(t: Tunnel, p: [u8]) -> bool { u32_be(p, 12) == t.config.peer_ip && u32_be(p, 16) == t.config.local_ip }
+pub fn Tunnel.is_own(t: Tunnel, p: [u8]) -> bool { p[0] >> 4 == 6 && ip_at(p, 8) == t.config.peer_ip && ip_at(p, 24) == t.config.local_ip }
 
 /// Whether the peer may send packets from `source`.
-priv fn Tunnel.carries(t: Tunnel, source: u32) -> bool {
+priv fn Tunnel.carries(t: Tunnel, source: Ip) -> bool {
     if source == t.config.peer_ip { return true }
     for r in t.behind { if r.has(source) { return true } }
     t.exit && is_public(source)
@@ -575,9 +577,9 @@ priv fn next_psk(base: [u8; 32], secret: [u8; 32], public: [u8; 32]) -> [u8; 32]
 
 priv fn Tunnel.control(mut t: Tunnel, now: u64, p: [u8]) needs { Native } fails { Error } {
     let kind: u8 = if t.config.dial { 2 } else { 1 }
-    if p.len < CONTROL_HEADER + PART_LEN || p[28] != kind || p[29].to_u64() >= PARTS { fail .BadPacket }
-    let part = p[29].to_u64()
-    let id = u32_le(p, 32)
+    if p.len < CONTROL_HEADER + PART_LEN || p[48] != kind || p[49].to_u64() >= PARTS { fail .BadPacket }
+    let part = p[49].to_u64()
+    let id = u32_le(p, 52)
     let chunk = p[CONTROL_HEADER..CONTROL_HEADER + PART_LEN]
     if t.config.dial { t.on_reply(id, part, chunk)? } else { t.on_request(now, id, part, chunk)? }
 }

@@ -30,7 +30,7 @@ jobs:
           mesh-path: /opt/blood-mesh/mesh
           server: 192.0.2.10:51820
           device-name: ci-${{ github.run_id }}-${{ github.run_attempt }}
-          target-host: 10.77.0.2
+          target-host: db.home.mesh
           target-port: '5432'
       - run: ./run-database-tests
 ```

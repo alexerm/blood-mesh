@@ -23,7 +23,7 @@ class InvitationTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.folder = Path(self.tmp.name)
         self.ticket = self.folder / "input.ticket"
-        self.ticket.write_bytes(bytes(range(148)))
+        self.ticket.write_bytes(bytes(range(144)))
         self.output = self.folder / "invite.png"
 
     def run_invite(self, address="192.0.2.1:51820"):
@@ -41,7 +41,7 @@ class InvitationTest(unittest.TestCase):
             self.assertEqual(image.format, "PNG")
             decoded = zxingcpp.read_barcode(image)
         self.assertIsNotNone(decoded)
-        ticket = base64.urlsafe_b64encode(bytes(range(148))).rstrip(b"=").decode()
+        ticket = base64.urlsafe_b64encode(bytes(range(144))).rstrip(b"=").decode()
         self.assertEqual(decoded.text, f"bloodmesh:v1:192.0.2.1:51820:{ticket}")
 
     def test_invalid_addresses_and_ticket_sizes_create_no_file(self):
@@ -49,7 +49,7 @@ class InvitationTest(unittest.TestCase):
             with self.subTest(address=address):
                 self.assertNotEqual(self.run_invite(address).returncode, 0)
                 self.assertFalse(self.output.exists())
-        for size in (0, 147, 149):
+        for size in (0, 143, 145, 148):
             with self.subTest(size=size):
                 self.ticket.write_bytes(bytes(size))
                 self.assertNotEqual(self.run_invite().returncode, 0)

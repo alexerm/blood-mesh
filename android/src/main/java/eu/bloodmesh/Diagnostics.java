@@ -118,6 +118,7 @@ public final class Diagnostics {
         path = row(details, "Peers");
         network = row(details, "Network");
         address = row(details, "This device");
+        address.setTextSize(14);
         server = row(details, "Server");
         View divider = new View(activity);
         divider.setBackgroundColor(0x20ffffff);
@@ -200,7 +201,11 @@ public final class Diagnostics {
         String physical = physicalLink();
         boolean blocked = connected && prefs.getBoolean("exitBlocked", false);
         mark.setState(state);
-        if (connected) {
+        boolean outdated = MeshProfiles.outdated(prefs);
+        if (outdated) {
+            status.setText("Enroll again");
+            hint.setText("This network now needs a new invitation from your admin.");
+        } else if (connected) {
             status.setText(blocked ? "Exit blocked" : "Connected");
             long since = prefs.getLong("connectedAt", 0);
             long now = System.currentTimeMillis();
@@ -233,7 +238,8 @@ public final class Diagnostics {
             ((View)item.getParent()).setVisibility(connected || prefs.getBoolean("joined",false)
                     || item == server && !value("server").isEmpty() ? View.VISIBLE : View.GONE);
         network.setText(present(value("network")));
-        address.setText(present(value("address")));
+        // A long address wraps between its groups, never inside one.
+        address.setText(outdated ? "Not available" : present(value("address")).replace(":", ":\u200b"));
         server.setText(present(value("server")));
         routes.setText(routeCount(value("routes")));
         String exitValue = value("exit");

@@ -1,11 +1,11 @@
 # Discovery benchmarks and scaling roadmap
 
-One million devices is a design goal. The current native client uses IPv4
-and the experiments below measure individual components.
+One million devices is a design goal. The experiments below
+measure individual components.
 
 ## Native Blood integration, 23 December 2026
 
-The Blood client and server use a signed v5 directory with the existing IPv4 /16,
+The Blood client and server use a signed directory with IPv6 addresses,
 port rules, tickets, NAT traversal and relay. The admin signs the Merkle root and
 policy with Ed25519 and ML-DSA-87. Clients check proofs for their own device,
 gateways and discovered peers. The coordinator sees lookups. A new signed version
@@ -15,10 +15,8 @@ Direct traffic pauses ten seconds after the last coordinator report.
 The server holds the full directory. A compact client keeps up to 128 discovered
 approved peers plus pinned gateways and ticket members. Approved peers expire
 after two idle minutes. Pending lookups hold up to eight packets for each of
-128 destinations for five seconds. The ticket limit is 1,000. New ticket joins
-use host numbers 57344 through 65532. Crossing host 32767 requires removing
-legacy tickets first, then issuing fresh tickets after the boundary. Approved
-addresses advance monotonically through host 57343, including the server.
+128 destinations for five seconds. The ticket limit is 1,000.
+Addresses come from the keys since 30 December 2026, so the number of devices no longer has an address limit.
 
 | Local Linux test with ten active peers | 100 records | 50,000 records |
 |---|---:|---:|
@@ -121,7 +119,7 @@ relay, and a server CPU, which is likely slower.
 
 ## Design considerations for one million devices
 
-- The v5 coordinator sees which devices look each other up, including peers that connect directly.
+- The coordinator sees which devices look each other up, including peers that connect directly.
 - A server that withholds a new head delays a revocation. This is the same today.
 - Segments become a list of numbers per device, because 64 are too few for a large network.
 

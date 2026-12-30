@@ -1,27 +1,27 @@
 /// Authenticated device directory. Leaves preserve map order and parents duplicate an odd last child.
 namespace mesh
 
-priv const DIRECTORY_MAGIC: [u8] = b"BMDIR5!!"
-priv const DIRECTORY_CONTEXT: [u8] = b"blood-mesh map v5"
-priv const LEAF_CONTEXT: [u8] = b"blood-mesh directory leaf v1"
+priv const DIRECTORY_MAGIC: [u8] = b"BMDIR6!!"
+priv const DIRECTORY_CONTEXT: [u8] = b"blood-mesh map v6 directory"
+priv const LEAF_CONTEXT: [u8] = b"blood-mesh directory leaf v2"
 priv const NODE_CONTEXT: [u8] = b"blood-mesh directory node v1"
 
-pub struct Directory { priv levels: Vec<Vec<[u8; 32]>>, priv ips: Map<u32, u64> }
+pub struct Directory { priv levels: Vec<Vec<[u8; 32]>>, priv ips: Map<Ip, u64> }
 
 priv fn device_bytes(d: Device) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     put_name(mut b, d.name)
-    b.push_u32_le(d.ip)
     b.push_bytes(d.wg[0..32])
     b.push_bytes(d.id[0..32])
     b.push_u64_le(d.segments)
     b
 }
 
-priv fn device_read(b: [u8], at: u64, end: u64) -> Device fails { Error } {
+priv fn device_read(net: Ip, b: [u8], at: u64, end: u64) -> Device needs { Native } fails { Error } {
     let name = get_name(b, at, DEVICE_LEN, end)?
     let p = at + 1 + name.len()
-    Device { name, ip: u32_le(b, p), wg: take32(b, p + 4), id: take32(b, p + 36), segments: u64_le(b, p + 68) }
+    let (wg, id) = (take32(b, p), take32(b, p + 32))
+    Device { name, ip: device_ip(net, wg, id)?, wg, id, segments: u64_le(b, p + 64) }
 }
 
 priv fn directory_leaf(d: Device) -> [u8; 32] needs { Native } fails { Error } {
@@ -37,7 +37,7 @@ priv fn directory_node(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { Native } fa
 
 pub fn Directory.build(m: NetMap) -> Directory needs { Native } fails { Error } {
     let levels: Vec<Vec<[u8; 32]>> = []
-    let ips: Map<u32, u64> = Map.new<u32, u64>()
+    let ips: Map<Ip, u64> = Map.new<Ip, u64>()
     let leaves: Vec<[u8; 32]> = []
     if m.count == 0 && m.devices.len() <= 256 { return Directory { levels, ips } }
     if m.compact { fail .BadPacket }
@@ -89,7 +89,7 @@ pub fn NetMap.proven(m: NetMap, b: [u8]) -> Device needs { Native } fails { Erro
     if m.count == 0 || b.len < 9 + DEVICE_LEN { fail .BadPacket }
     let index = u64_le(b, 0)
     if index >= m.count { fail .BadPacket }
-    let d = device_read(b, 8, b.len)?
+    let d = device_read(m.net, b, 8, b.len)?
     let at = 9 + d.name.len() + DEVICE_LEN
     let value = directory_leaf(d)?
     let width = m.count
@@ -111,7 +111,7 @@ pub fn NetMap.proven(m: NetMap, b: [u8]) -> Device needs { Native } fails { Erro
 
 priv fn directory_policy(m: NetMap) -> std.bytes.Bytes fails { Error } {
     if m.devices.len() == 0 { fail .BadPacket }
-    let policy = NetMap { version: m.version, next_ip: m.next_ip, name: m.name.clone(), devices: [m.devices[0].clone()], tickets: m.tickets.clone(), segments: m.segments.clone(), routes: m.routes.clone(), isolated: m.isolated, rules: m.rules.clone(), root: [0u8; 32], count: 0, compact: false }
+    let policy = NetMap { version: m.version, net: m.net, name: m.name.clone(), devices: [m.devices[0].clone()], tickets: m.tickets.clone(), segments: m.segments.clone(), routes: m.routes.clone(), isolated: m.isolated, rules: m.rules.clone(), root: [0u8; 32], count: 0, compact: false }
     map_body(policy)
 }
 
@@ -144,7 +144,7 @@ priv fn directory_open(admin: [u8], b: [u8]) -> NetMap needs { Native } fails { 
     signed.push_bytes(b[0..end])
     Sig.Ed25519.verify(admin[0..32], signed.view_of(), b[end..end + 64])?
     Sig.MlDsa87.verify(admin[32..ADMIN_PUBLIC_LEN], signed.view_of(), b[end + 64..end + MAP_SIGNATURES])?
-    let m = map_decode(b[52..end])?
+    let m = map_decode(mesh_net(admin)?, b[52..end])?
     if m.devices.len() != 1 { fail .BadPacket }
     m.count = u64_le(b, 12)
     m.root = take32(b, 20)
@@ -154,7 +154,7 @@ priv fn directory_open(admin: [u8], b: [u8]) -> NetMap needs { Native } fails { 
     if mode == 0 {
         let devices: Vec<Device> = []
         for _ in 0..m.count {
-            let d = device_read(b, at, b.len)?
+            let d = device_read(m.net, b, at, b.len)?
             at += 1 + d.name.len() + DEVICE_LEN
             devices.push(d)
         }
@@ -183,7 +183,7 @@ priv fn directory_open(admin: [u8], b: [u8]) -> NetMap needs { Native } fails { 
     m
 }
 
-pub fn Directory.compact(tree: Directory, m: NetMap, full: [u8], own_ip: u32) -> std.bytes.Bytes needs { Native } fails { Error } {
+pub fn Directory.compact(tree: Directory, m: NetMap, full: [u8], own_ip: Ip) -> std.bytes.Bytes needs { Native } fails { Error } {
     if full.len < 52 + MAP_SIGNATURES + 1 || full[0..8] != DIRECTORY_MAGIC { fail .BadPacket }
     let end = 52 + u32_le(full, 8).to_u64()
     if end > full.len - MAP_SIGNATURES - 1 || full[end + MAP_SIGNATURES] != 0 { fail .BadPacket }
@@ -192,9 +192,9 @@ pub fn Directory.compact(tree: Directory, m: NetMap, full: [u8], own_ip: u32) ->
     let out = std.bytes.Bytes.new()
     out.push_bytes(full[0..end + MAP_SIGNATURES])
     out.push_byte(1)
-    let included: Set<u32> = Set.new<u32>()
+    let included: Set<Ip> = Set.new<Ip>()
     included.insert(m.devices[0].ip)
-    if own_ip != 0 {
+    if own_ip != NO_IP {
         if tree.ips.lookup(own_ip) is .Some(i) {
             if included.insert(own_ip) {
                 let p = tree.proof(m, i)?

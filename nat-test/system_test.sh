@@ -95,6 +95,17 @@ ssize_t __wrap_send(int fd, const void *b, size_t n, int flags) {
   return __real_send(fd, copy, n, flags);
 }
 static void packet(int tun, const char *from, const char *to) {
+  if (strchr(to, ':')) {
+    uint8_t q[48] = {0x60, 0, 0, 0, 0, 8, 17, 64};
+    inet_pton(AF_INET6, from, q + 8); inet_pton(AF_INET6, to, q + 24);
+    q[40] = 0x30; q[41] = 0x39; q[43] = 53; q[45] = 8;
+    uint32_t t = 17 + 8;
+    for (int i = 8; i < 48; i += 2) t += (uint32_t)q[i] << 8 | q[i + 1];
+    t = (t & 0xffff) + (t >> 16); t += t >> 16; t = ~t;
+    q[46] = (uint8_t)(t >> 8); q[47] = (uint8_t)t;
+    printf("%d\n", write(tun, q, sizeof q) == sizeof q ? 0 : -1);
+    return;
+  }
   uint8_t p[28] = {0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0x39, 0, 53, 0, 8, 0, 0};
   uint32_t a = inet_addr(from), b = inet_addr(to), sum = 0;
   memcpy(p + 12, &a, 4); memcpy(p + 16, &b, 4);
@@ -174,8 +185,8 @@ wrap() { # wrap PATH COMMAND...
 }
 cp "$real_ip" /t/ip; : > /log; : > /deny
 rm -f /bin/ip /sbin/ip /usr/bin/ip /usr/sbin/ip
-wrap /usr/sbin/iptables "$multi" iptables; wrap /usr/sbin/iptables-restore "$multi" iptables-restore
-IP=/t/ip; ipt() { "$multi" iptables "$@"; }
+for name in iptables iptables-restore ip6tables ip6tables-restore; do wrap "/usr/sbin/$name" "$multi" "$name"; done
+IP=/t/ip; ipt() { "$multi" iptables "$@"; }; ipt6() { "$multi" ip6tables "$@"; }
 calls() { cat /log; : > /log; }
 
 
@@ -211,8 +222,8 @@ mark_setting() { cat /proc/sys/net/ipv4/conf/all/src_valid_mark; }
 no_block() { is "$($IP rule; $IP -6 rule)" "$plain_rules" "$1"; }
 system() {
   $IP rule; $IP -6 rule; { $IP route show table all; $IP -6 route show table all; } | sed 's/ linkdown//'; $IP -o addr | sed 's/^[0-9]*: //'; $IP -o link | sed 's/^[0-9]*: //'
-  for t in filter nat mangle; do echo "$t"; ipt -t $t -S; done
-  grep . /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/forwarding /proc/sys/net/ipv4/conf/all/src_valid_mark
+  for t in filter nat mangle; do echo "$t"; ipt -t $t -S; done; ipt6 -S
+  grep . /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/forwarding /proc/sys/net/ipv6/conf/*/forwarding /proc/sys/net/ipv6/conf/*/accept_ra /proc/sys/net/ipv4/conf/all/src_valid_mark
   ls /run/blood-mesh 2>/dev/null | grep -v lock
 }
 
@@ -224,10 +235,11 @@ for d in lan0:192.168.50.1/24 lan1:172.20.0.1/16; do
 done
 $IP addr add 2a01:db8::1/64 dev lan0 nodad; $IP route add default via 192.168.50.254; $IP -6 route add default via 2a01:db8::ff dev lan0
 $IP route add 100.70.1.2 dev lan1 table 52; $IP route add 10.9.0.0/16 via 192.168.50.7
-for t in filter nat mangle; do ipt -t $t -N x; ipt -t $t -X x; done
+for t in filter nat mangle; do ipt -t $t -N x; ipt -t $t -X x; done; ipt6 -N x; ipt6 -X x
 ipt -P FORWARD DROP; ipt -A FORWARD -i lan1 -j DROP; ipt -t nat -A POSTROUTING -o lan1 -j ACCEPT
 sleep 0.2; plain_rules=$($IP rule; $IP -6 rule); before=$(system)
 base='address 10.77.0.2\nroute 10.77.0.0/16\n'
+H=fd11:1111:1111 W=fd22:2222:2222   # the IPv6 /48 of mesh0 and of mesh1
 table() { $IP route show table $((0x626d0000 + $(cat "/sys/class/net/$1/ifindex"))); }
 
 basic() {
@@ -253,6 +265,21 @@ is "$(grep -c 'configure 10.77.255.53 by hand' /errors)" 1 "one message about na
 helper=$(pgrep -x driver -P "${pid[mesh0]}")
 is "$(ls -l /proc/"$helper"/fd | awk 'NR>1{print $NF}' | sed 's/\[.*//;s/.*errors/errors/;s/[0-9]*-[0-9]*$/FILE/' | sort | xargs)" "/dev/net/tun /dev/null /dev/null /run/blood-mesh /run/blood-mesh/FILE errors socket: socket:" "open files of the helper"
 kill -TERM "$helper"; kill -INT "$helper"; kill -HUP "$helper"; state mesh0 "$base"; is "$got" 0 "helper ignores signals"
+
+echo "--- IPv6 address"
+six=fd12:3456:789a:1:2:3:4:5
+calls > /dev/null; state mesh0 "${base}address6 $six\n"; is "$got" 0 "IPv6 address"; has "$($IP -6 -o addr show mesh0)" "$six/48" "it is on the device"
+via fd12:3456:789a::9 mesh0; ok $? "the /48 goes into the device"; is "$(calls)" "ip -6 addr replace $six/48 dev mesh0" "one command for it"
+state mesh0 "${base}address6 $six\n"; is "$(calls)" "" "no commands for the same IPv6 address"
+tell mesh0 got; tell mesh0 "udp fd12:3456:789a::9"; tell mesh0 got; is "$got" "$six>fd12:3456:789a::9" "an IPv6 packet to the mesh arrives in the device"
+state mesh0 "${base}address6 fd12:3456:789a::7\n"; is "$got" 0 "new IPv6 address"; hasnt "$($IP -6 addr show mesh0)" "$six" "old IPv6 address"
+$IP addr del fd12:3456:789a::7/48 dev mesh0; soon 5 "a removed IPv6 address comes back" bash -c "$IP -6 addr show mesh0 | grep fd12:3456:789a::7"
+calls > /dev/null; state mesh0 "${base}address6 fd12:3456:789a::7\nroute6 $W::/48\n"; is "$got" 0 "the range of another mesh"; is "$(calls | wc -l)" 1 "one command for it"
+via $W::9 mesh0; ok $? "it goes into the device"; tell mesh0 got; tell mesh0 "udp $W::9"; tell mesh0 got; is "$got" "fd12:3456:789a::7>$W::9" "with this device's address"
+state mesh0 "${base}address6 fd12:3456:789a::7\nroute6 $W::/48\n"; is "$(calls)" "" "no commands for the same IPv6 route"
+$IP -6 route del $W::/48 dev mesh0; soon 5 "a removed IPv6 route comes back" via $W::9 mesh0
+state mesh0 "${base}address6 fd12:3456:789a::7\n"; is "$got" 0 "route away"; hasnt "$($IP -6 route)" "$W" "the IPv6 route is gone"
+state mesh0 "$base"; is "$got" 0 "without IPv6"; hasnt "$($IP -6 addr show mesh0)" "fd12:" "the IPv6 address is gone"
 
 echo "--- refused lines"
 lines=0
@@ -285,6 +312,19 @@ route -10.98.0.0/16
 route 4294967306.0.0.0/8
 address 10.77.0.9
 address 8.8.8.8
+address6 2001:db8::1
+address6 fe80::1
+address6 fd00::1/48
+address6 fd00::1 
+address6 10.77.0.2
+address6
+route6 2001:db8::/48
+route6 fd00::/8
+route6 fd00:1:2:3::/48
+route6 fd00:1:2::/64
+route6 fd00:1:2::
+route6 10.77.0.0/16
+route6 fd00:1:2::/48 dev lan0
 exit now
 exit\0
  exit
@@ -304,14 +344,19 @@ dns 10.77.255.53 $(id).mesh
 dns 10.77.255.53 a_b.mesh
 dns 10.77.255.53 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mesh
 forward 10.77.0.0/16
-forward 10.77.0.0/16 192.168.50.0/24
-forward 10.77.0.0/16 192.168.50.0/24 drop
-forward 10.77.0.0/16 8.8.8.0/24 nat
-forward 10.77.0.0/16 0.0.0.0/0 plain
+forward 10.77.0.0/16 192.168.50.0/24 nat
+forward 10.77.0.0/16 8.8.8.0/24
+forward 10.77.0.0/16 0.0.0.0/0
+forward 10.77.0.0/16 fd00:1:2::/48
+forward6 fd00:1:2::/48
+forward6 fd00:1:2::/48 2001:db8::/48
+forward6 fd00:1:2::/48 fd00:1:3::/48 nat
+forward6 fd00:1:2::/48 192.168.50.0/24
+forward6 fd00:1:2::/48 exit
 forward 0.0.0.0/0 exit
 forward 8.8.8.8/32 exit
 forward 10.77.0.0/16 exit -j ACCEPT
-forward 10.77.0.0/16 192.168.50.0/24 nat -j ACCEPT
+forward 10.77.0.0/16 192.168.50.0/24 -j ACCEPT
 flush
 \0
 L
@@ -437,7 +482,7 @@ chains() {
 echo "--- repair of chains"
 up mesh0
 echo 1 > /proc/sys/net/ipv4/conf/default/rp_filter
-f="${base}exit\nforward 10.77.0.0/16 192.168.50.0/24 nat\nforward 10.77.0.0/16 exit\n"; state mesh0 "$f"; is "$got" 0 "forward"; good=$(system)
+f="${base}exit\nforward 10.77.0.0/16 192.168.50.0/24\nforward 10.77.0.0/16 exit\n"; state mesh0 "$f"; is "$got" 0 "forward"; good=$(system)
 wipe() { for t in filter nat mangle; do ipt -t $t -F; ipt -t $t -X; done; }
 for t in filter nat mangle; do ipt -t $t -S; done > /chains
 wipe; state mesh0 "$f"; is "$got" 0 "the same text after iptables -F and -X"
@@ -454,7 +499,7 @@ lan wan0 203.0.113.2/24; $IP route replace default via 203.0.113.1 dev wan0; lan
 $IP route add 10.9.0.0/16 via 192.168.60.7 2>/dev/null || $IP route replace 10.9.0.0/16 via 192.168.60.7
 ipt -P FORWARD ACCEPT; ipt -F FORWARD; before=$(system)
 up mesh0
-f=${base}'forward 10.77.0.0/16 192.168.60.0/24 nat\nforward 10.77.0.0/16 10.88.0.0/16 plain\nforward 10.77.0.0/16 exit\n'
+base="${base}address6 $H::2\n"; f="${base}forward 10.77.0.0/16 192.168.60.0/24\nforward6 $H::/48 $W::/48\nforward 10.77.0.0/16 exit\n"
 state mesh0 "$f"; is "$got" 0 "forward"
 is "$(ipt -S FORWARD | sed -n 2,3p)" $'-A FORWARD -j bm-fwd-mesh0\n-A FORWARD -j bm-end-mesh0' "our chains are the first"
 is "$(cat /proc/sys/net/ipv4/ip_forward) $(forwards mesh0)$(forwards lan2)$(forwards wan0) $(forwards lan3)$(forwards lan0)" "0 111 00" "only the interfaces in use forward"
@@ -467,28 +512,28 @@ try() { # try DEVICE FROM TO WHERE PACKET: WHERE is the device it leaves on, or 
 try mesh0 10.77.0.9 192.168.60.7 lan2 "192.168.60.1>192.168.60.7"; try mesh0 10.77.0.9 9.9.9.9 wan0 "203.0.113.2>9.9.9.9"
 try mesh0 10.77.0.9 10.9.0.1; try mesh0 10.77.0.9 192.168.70.7; try mesh0 10.77.0.9 192.168.50.7; try mesh0 10.66.0.9 192.168.60.7; try mesh0 10.66.0.9 9.9.9.9
 $IP route add 168.63.129.16 via 192.168.60.7; $IP route add 168.63.129.16/32 dev wan0 metric 5; try mesh0 10.77.0.9 168.63.129.16; $IP route del 168.63.129.16; $IP route del 168.63.129.16
-try mesh0 10.77.0.9 10.88.0.3 # no mesh with that range runs, and the default route must not get it
-$IP route add 10.88.0.0/16 via 192.168.60.7; sleep 1.2; try mesh0 10.77.0.9 10.88.0.3; $IP route del 10.88.0.0/16
+try mesh0 $H::9 $W::3 # no mesh with that range runs, and the default route must not get it
+$IP -6 addr add 2a01:db8:60::1/64 dev lan2 nodad; $IP -6 route add $W::/48 via 2a01:db8:60::7 dev lan2; sleep 1.2; try mesh0 $H::9 $W::3; $IP -6 route del $W::/48; $IP -6 addr del 2a01:db8:60::1/64 dev lan2
 try lan2 192.168.60.9 192.168.70.7; try lan2 192.168.60.9 10.77.0.3; try lan2 10.77.0.8 10.77.0.3; try wan0 8.8.4.4 192.168.60.9; try wan0 8.8.4.4 10.77.0.3
 try lan2 10.88.0.8 10.77.0.3
 calls > /dev/null; state mesh0 "$f"; hasnt "$(calls | grep -v -- ' -S ')" iptables "no change for the same forwards"
-state mesh0 "${base}forward 10.77.0.0/16 192.168.60.0/24 nat\n"; is "$got" 0 "fewer forwards"; is "$(forwards wan0)$(forwards lan2)" 01 "an interface that is not needed any more"
+state mesh0 "${base}forward 10.77.0.0/16 192.168.60.0/24\n"; is "$got" 0 "fewer forwards"; is "$(forwards wan0)$(forwards lan2)" 01 "an interface that is not needed any more"
 is "$(ipt -S FORWARD | grep -c bm-)" 2 "one jump for each chain"; try mesh0 10.77.0.9 9.9.9.9
 
 echo "--- a second mesh"
-w='address 10.88.0.2\nroute 10.88.0.0/16\n'
-state mesh0 "$f"; up mesh1; state mesh1 "$w"; soon 3 "the plain forward is set up when the mesh appears" eval 'ipt -S bm-fwd-mesh0 | grep -q "i mesh1 -o mesh0 -j ACCEPT"'
-soon 3 "its device forwards" eval '[ $(forwards mesh1) = 1 ]'
-try mesh0 10.77.0.9 10.88.0.3 mesh1 "10.77.0.9>10.88.0.3"; try mesh1 10.88.0.3 10.77.0.9 mesh0 "10.88.0.3>10.77.0.9"
-try lan2 10.88.0.3 10.77.0.9; try lan2 10.77.0.9 10.88.0.3; try mesh1 10.88.0.3 192.168.60.7; try mesh1 10.88.0.3 9.9.9.9
+w="address 10.88.0.2\nroute 10.88.0.0/16\naddress6 $W::2\n"
+state mesh0 "$f"; up mesh1; state mesh1 "$w"; soon 3 "the bridge is set up when the mesh appears" eval 'ipt6 -S bm-fwd-mesh0 | grep -q "i mesh1 -o mesh0 -j ACCEPT"'
+is "$(cat /proc/sys/net/ipv6/conf/all/forwarding) $(cat /proc/sys/net/ipv6/conf/lan0/forwarding /proc/sys/net/ipv6/conf/lan0/accept_ra | xargs)" "1 0 1" "IPv6 forwarding is on, and the other interfaces keep their settings"
+try mesh0 $H::9 $W::3 mesh1 "$H::9>$W::3"; try mesh1 $W::3 $H::9 mesh0 "$W::3>$H::9"
+try mesh0 10.77.0.9 10.88.0.3; try mesh1 10.88.0.3 10.77.0.9; try lan2 $W::3 $H::9; try lan2 $H::9 $W::3; try mesh0 $H::9 2a01:db8::7; try mesh0 $W::9 $W::3; try mesh1 10.88.0.3 192.168.60.7; try mesh1 10.88.0.3 9.9.9.9
 sysctl -qw net.ipv4.ip_forward=1; sleep 1.3; try lan2 10.88.0.3 10.77.0.9; try wan0 10.77.0.9 10.77.0.3; try wan0 10.88.0.9 10.77.0.3
 try lan2 192.168.60.9 192.168.70.7 lan3 "192.168.60.9>192.168.70.7"
 sysctl -qw net.ipv4.ip_forward=0; soon 3 "forwarding is on again where it is needed" eval '[ $(forwards lan2) = 1 ]'
-state mesh1 "${w}exit\nforward 10.88.0.0/16 exit\n"; sleep 1.2; try mesh0 10.77.0.9 10.88.0.3 mesh1 "10.77.0.9>10.88.0.3"; try mesh1 10.88.0.3 10.77.0.9 mesh0 "10.88.0.3>10.77.0.9"
+state mesh1 "${w}exit\nforward 10.88.0.0/16 exit\n"; sleep 1.2; try mesh0 $H::9 $W::3 mesh1 "$H::9>$W::3"; try mesh1 $W::3 $H::9 mesh0 "$W::3>$H::9"
 try mesh0 10.77.0.9 9.9.9.9 # public traffic now leads into the other mesh
 state mesh1 "$w"; sleep 1.2; try mesh0 10.77.0.9 9.9.9.9 wan0 "203.0.113.2>9.9.9.9"
-state mesh1 "${w}forward 10.88.0.0/16 10.77.0.0/16 nat\n"; is "$got" -1 "nat into another mesh is refused"; state mesh0 "$base"; sleep 1.2; try mesh1 10.88.0.3 10.77.0.9
-kill9 mesh1; state mesh0 "$f"; try mesh0 10.77.0.9 10.88.0.3; kill9 mesh0; is "$(system)" "$before" "everything is back"
+state mesh1 "${w}forward 10.88.0.0/16 10.77.0.0/16\n"; is "$got" -1 "hiding devices behind this address in another mesh is refused"; state mesh0 "$base"; sleep 1.2; try mesh1 10.88.0.3 10.77.0.9; try mesh1 $W::3 $H::9
+kill9 mesh1; state mesh0 "$f"; try mesh0 $H::9 $W::3; kill9 mesh0; is "$(system)" "$before" "everything is back"
 }
 
 several() {
@@ -497,14 +542,14 @@ up mesh0; up mesh1; w='address 10.88.0.2\nroute 10.88.0.0/16\n'
 state mesh1 "${w}exit\nforward 10.88.0.0/16 exit\n"; is "$got" 0 "second mesh"; state mesh0 "$base"
 tell mesh0 ranges; is "$(tr ' ' '\n' <<< "$got" | sort | xargs)" "10.88.0.0/16 10.9.0.0/16 100.70.1.2/32 172.20.0.0/16 192.168.50.0/24" "used ranges"
 via 10.77.0.3 mesh0; ok $? "the mesh without an exit keeps its range"; via 8.8.8.8 mesh1; ok $? "public traffic goes to the exit"
-state mesh0 "${base}exit\nforward 10.77.0.0/16 192.168.50.0/24 nat\n"; is "$got" 0 "two exits"
+state mesh0 "${base}exit\nforward 10.77.0.0/16 192.168.50.0/24\n"; is "$got" 0 "two exits"
 is "$($IP rule | grep -c 'not from all fwmark 0x626d')" 2 "a rule for each"; via 10.88.0.3 mesh1 && via 10.77.0.3 mesh0; ok $? "both ranges come before both exits"
 kill9 mesh1; is "$(mark_setting)" 1 "src_valid_mark stays for the other mesh"
 is "$(unblock)" 0 "unblock"; via 8.8.8.8 mesh0; ok $? "the other exit stays"; hasnt "$(system)" "mesh1" "nothing of the ended mesh is left"
 state mesh0 "$base"; is "$(mark_setting)" 0 "src_valid_mark is back"
 
 echo "--- shared settings"
-need='forward 10.77.0.0/16 192.168.50.0/24 nat\n'; other='forward 10.88.0.0/16 192.168.50.0/24 nat\n'
+need='forward 10.77.0.0/16 192.168.50.0/24\n'; other='forward 10.88.0.0/16 192.168.50.0/24\n'
 for order in 'mesh0 mesh1' 'mesh1 mesh0'; do
   set -- $order; up mesh1; state mesh0 "$base$need"; state mesh1 "$w$other"; is "$(forwards lan0)" 1 "lan0 forwards"
   if [ "$1" = mesh0 ]; then state mesh0 "$base"; else kill9 mesh1; fi
@@ -523,7 +568,7 @@ up mesh0; state mesh0 "$base$need"; is "$got" -1 "no change without a safe place
 
 cleanup() {
 echo "--- cleanup"
-f=${base}'forward 10.77.0.0/16 192.168.50.0/24 nat\nforward 10.77.0.0/16 10.99.0.0/16 plain\nforward 10.77.0.0/16 exit\n'
+base="${base}address6 $H::2\n"; f="${base}forward 10.77.0.0/16 192.168.50.0/24\nforward6 $H::/48 $W::/48\nforward 10.77.0.0/16 exit\n"
 full="${f}route 10.88.0.0/16\nexit\n"
 up mesh0; state mesh0 "$full"; is "$got" 0 "everything at once"; kill9 mesh0; is "$(unblock)" 0 "unblock"; is "$(system)" "$before" "everything is back after kill -9"
 up mesh0; state mesh0 "$full"; finish mesh0; is "$(unblock)" 0 "unblock"; is "$(system)" "$before" "everything is back after a normal end"

@@ -2,28 +2,30 @@
 namespace mesh
 
 priv fn test_node(dir: str, move m: NetMap, own: Device, socket: i32) -> Node needs { Native } fails { Error } {
-    let zone = Zone { name: m.name.clone(), server: (own.ip & 0xffff0000) | DNS_HOST, hosts: [], others: [] }
+    let zone = Zone { name: m.name.clone(), server: 0, six: true, hosts: [], others: [] }
     Node {
         app_serial: 0, app_failed: false, gateway_pin: .None,
         demand: Demand.new(), active: [], dir: dir.clone(), key: DeviceKey { wg: random_key()?, sign: random_key()? }, own: own.clone(), admin: std.bytes.Bytes.new(), version: m.version, remotes: [],
         server: std.sys.SocketAddr.localhost(1), server_ip: m.devices[0].ip, port: 0, local: [], nonce: 0, next_probe: 0, next_hello: 0, map: m, members: [], ticket: .None,
         wall: 1, named: 0, next_want: 0, map_in: Assembly.new(), members_in: [], frame: std.bytes.Bytes.with_capacity(2048), links: [], next_links: 0,
-        shim: Shim { aliases: [] }, zone, consent: Consent { exit: false, ranges: [] }, asked: "", exit: "", exit_ip: 0, tun: -1, system: -1, applied: "", inside: [], retry_at: 0, socket, control: -1, flows: Map.new<Flow, u64>(),
+        shim: Shim.new(), zone, consent: Consent { exit: false, ranges: [] }, asked: "", exit: "", exit_ip: NO_IP, tun: -1, system: -1, applied: "", inside: [], retry_at: 0, socket, control: -1, flows: Map.new<Flow, u64>(),
     }
 }
 
-priv fn exit_route(via: u32) -> Route { Route { name: "exit", kind: ROUTE_EXIT, via, range: Range { net: 0, bits: 0 } } }
+priv fn exit_route(via: Ip) -> Route { Route { name: "exit", kind: ROUTE_EXIT, via, range: Range.of(Ip.four(0), 96) } }
 
 test "worker sockets pin ordinary and deferred TCP traffic to one gateway" {
     provide { Native, std.sys.Host } {
         let l = link(true, true, 0)?
         l.settle()?
         let net = test_net()?
+        net.m.devices[0].ip = mesh_ip(1)
+        net.m.devices[1].ip = mesh_ip(2)
         let peer = net.m.devices[0].clone()
         peer.id = l.a.config.peer_id
         let own = net.m.devices[1].clone()
         let n = test_node("/nonexistent", net.m, own, -1)?
-        n.server_ip = 0
+        n.server_ip = NO_IP
         let id = std.enc.hex_32(peer.id)
         assert worker_pin("workerfd:3:${id}")? == .Some(peer.id)
         assert worker_pin("fd:3")?.is_none()
@@ -40,7 +42,7 @@ test "worker sockets pin ordinary and deferred TCP traffic to one gateway" {
         for allowed in [false, true] {
             n.gateway_pin = .Some(if allowed { peer.id } else { own.id })
             assert n.worker_allows(0, out.view_of(), false) == allowed
-            assert !n.worker_allows(0, probe(TCP, own.ip, 5000, peer.ip + 3, 7443, 2).view_of(), false)
+            assert !n.worker_allows(0, probe(TCP, own.ip, 5000, mesh_ip(3), 7443, 2).view_of(), false)
             assert !n.worker_allows(0, probe(UDP, own.ip, 5000, peer.ip, 7443, 2).view_of(), false)
             let m = std.bytes.Bytes.new()
             l.b.send(l.now, incoming.view_of(), mut m)?
@@ -56,21 +58,22 @@ test "worker sockets pin ordinary and deferred TCP traffic to one gateway" {
 
 test "app sockets bind TCP packets to the authenticated device even after address reuse" {
     provide { std.sys.Host, Native } {
-        let a = test_device("a", 0x0a4d0004)?
-        let b = test_device("b", a.ip)?
-        let own = 0x0a4d0005u32
+        let a = test_device("a")?
+        let b = test_device("b")?
+        b.ip = a.ip
+        let own = mesh_ip(5)
         let sent = probe(TCP, own, 443, a.ip, 5000, 16)
         let received = probe(TCP, a.ip, 5000, own, 443, 2)
         assert app_packet(received.view_of(), a.ip, own)
-        assert !app_packet(received.view_of(), a.ip + 2, own)
-        assert !app_packet(received.view_of(), a.ip, own + 2)
+        assert !app_packet(received.view_of(), mesh_ip(6), own)
+        assert !app_packet(received.view_of(), a.ip, mesh_ip(7))
         assert !app_packet(probe(UDP, a.ip, 5000, own, 443, 0).view_of(), a.ip, own)
         let frame = app_frame(a, 7, sent.view_of())
         assert app_reply(frame.view_of(), a, 7, own)
         assert !app_reply(frame.view_of(), a, 8, own)
         assert !app_reply(frame.view_of(), b, 7, own)
         assert !app_reply(frame.view_of()[0..39], a, 7, own)
-        assert !app_reply(frame.view_of(), a, 7, own + 2)
+        assert !app_reply(frame.view_of(), a, 7, mesh_ip(7))
         let event = app_frame(a, 7, b"")
         assert event.len() == 40 && u64_le(event.view_of(), 32) == 7
         assert !app_reply(event.view_of(), a, 7, own)
@@ -80,7 +83,7 @@ test "app sockets bind TCP packets to the authenticated device even after addres
 test "removing and rejoining with the same key retires the gateway generation" {
     provide { Native, std.sys.Host } {
         let net = test_net()?
-        let own = test_device("me", 0x0a4d0009)?
+        let own = test_device("me")?
         let n = test_node("/nonexistent", net.m, own, -1)?
         n.system = APP_FD
         n.regroup()?
@@ -100,8 +103,8 @@ test "removing and rejoining with the same key retires the gateway generation" {
 test "a known device keeps its place and its tunnel when the list changes" {
     provide { std.sys.Host, Native } {
         let net = test_net()?
-        let own = test_device("me", 0x0a4d0009)?
-        let e = Member.open(net.m, Member.sign(net.k, test_device("job", 0x0a4d8001)?)?.view_of(), 1, 0)?
+        let own = test_device("me")?
+        let e = Member.open(net.m, Member.sign(net.k, test_device("job")?)?.view_of(), 1, 0)?
         let n = test_node("/nonexistent", net.m, own, -1)?
         n.members.push(e)
         for round in 0..3u64 {
@@ -126,7 +129,9 @@ test "the coordination server reaches neither a device nor the network behind it
         l.settle()?
         assert l.talk() == 2
         let net = test_net()?
-        net.m.routes.push(Route { name: "office", kind: ROUTE_LAN, via: 0x0a4d0002, range: Range { net: 0xc0a80100, bits: 24 } })
+        net.m.devices[0].ip = mesh_ip(1)
+        net.m.devices[1].ip = mesh_ip(2)
+        net.m.routes.push(Route { name: "office", kind: ROUTE_LAN, via: mesh_ip(2), range: Range.of(Ip.four(0xc0a80100), 120) })
         let fd = open_socket(0)?
         defer std.sys.Net.close_quiet(move fd)
         let peer = net.m.devices[0].clone()
@@ -136,25 +141,25 @@ test "the coordination server reaches neither a device nor the network behind it
         let spare = Tunnel.new(l.a.config)?
         let t = std.mem.replace(mut l.a, spare)
         n.remotes.push(Remote { app_generation: 0, device: peer, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
-        assert n.next_hop(0x0a4d0001).is_none()
-        for to in [0x0a4d0002u32, 0xc0a80109] {
+        assert n.next_hop(mesh_ip(1)).is_none()
+        for to in [HIGH_END, 0xc0a80109] {
             let m = std.bytes.Bytes.new()
-            l.b.send(l.now, packet(0x0a4d0001, to).view_of(), mut m)?
+            l.b.send(l.now, small_packet(LOW_END, to).view_of(), mut m)?
             let size = m.len()
             let got: Option<u64> = try n.receive(fd, l.now, .None, mut m.slice_mut(0, size))
-            assert n.serves(to) && got.is_none()
+            assert n.serves(l.b.ends().peer) && n.serves(Ip.four(0xc0a80109)) && got.is_none()
         }
         // The same packets from a device other than the server arrive.
-        n.server_ip = 0
+        n.server_ip = NO_IP
         let m = std.bytes.Bytes.new()
-        l.b.send(l.now, packet(0x0a4d0001, 0xc0a80109).view_of(), mut m)?
+        l.b.send(l.now, small_packet(LOW_END, 0xc0a80109).view_of(), mut m)?
         let size = m.len()
         assert n.receive(fd, l.now, .None, mut m.slice_mut(0, size))? == 30
         // Without a shared segment that is open, neither to this device nor to the network behind it.
         n.map.isolated = ALL_SEGMENTS
-        for to in [0x0a4d0002u32, 0xc0a80109] {
+        for to in [HIGH_END, 0xc0a80109] {
             let m = std.bytes.Bytes.new()
-            l.b.send(l.now, packet(0x0a4d0001, to).view_of(), mut m)?
+            l.b.send(l.now, small_packet(LOW_END, to).view_of(), mut m)?
             let size = m.len()
             let got: Option<u64> = try n.receive(fd, l.now, .None, mut m.slice_mut(0, size))
             assert got.is_none()
@@ -168,19 +173,20 @@ test "a new list works at once, also when it cannot be saved" {
         let dsa = random_key()?
         let net = test_net()?
         let own = net.m.devices[1].clone()
-        let next = NetMap { root: [0u8; 32], count: 0, compact: false, version: 6, next_ip: 9, name: "home", devices: [net.m.devices[0].clone(), own.clone()], tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [] }
+        let next = NetMap { root: [0u8; 32], count: 0, compact: false, version: 6, net: net.m.net, name: "home", devices: [net.m.devices[0].clone(), own.clone()], tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [] }
         let n = test_node("/nonexistent", net.m, own, -1)?
         n.admin = Sig.Ed25519.public(ed)?
         n.admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
         n.regroup()?
-        assert n.find(0x0a4d0003).is_some()
+        let db = n.map.devices[2].ip
+        assert n.find(db).is_some()
         let b = next.sign(ed, dsa)?
         let parts = (b.len() + 999) / 1000
         for i in 0..parts {
             let p = test_part(6, i.to_u16(), parts.to_u16(), b.view_of()[i * 1000..std.num.min<u64>(i * 1000 + 1000, b.len())])
             n.on_map_part(p.view_of())?
         }
-        assert n.version == 6 && n.map.version == 6 && n.find(0x0a4d0003).is_none()
+        assert n.version == 6 && n.map.version == 6 && n.find(db).is_none()
     }
 }
 
@@ -188,7 +194,7 @@ test "an exit that this system could not switch to is reported" {
     provide { std.sys.Host, Native } {
         let net = test_net()?
         net.m.devices[2].segments = ALL_SEGMENTS
-        net.m.routes.push(exit_route(0x0a4d0003))
+        net.m.routes.push(exit_route(net.m.devices[2].ip))
         let own = net.m.devices[1].clone()
         let n = test_node("/nonexistent", net.m, own, -1)?
         n.regroup()?
@@ -203,16 +209,58 @@ test "a gateway needs its owner's consent for a private network and for an exit"
         let net = test_net()?
         let own = net.m.devices[1].clone()
         // The range of another mesh, named as a private network: only that mesh's admin may open it.
-        net.m.routes.push(Route { name: "work", kind: ROUTE_LAN, via: own.ip, range: Range { net: 0x0a580000, bits: 16 } })
+        net.m.routes.push(Route { name: "work", kind: ROUTE_LAN, via: own.ip, range: Range.of(Ip.four(0x0a580000), 112) })
         net.m.routes.push(exit_route(own.ip))
         let n = test_node("/nonexistent", net.m, own, -1)?
         n.regroup()?
-        assert !n.serves(0x0a580002) && !n.serves(0x08080808) && !n.applied.contains("forward") && n.serves(own.ip)
+        assert !n.serves(Ip.four(0x0a580002)) && !n.serves(Ip.four(0x08080808)) && !n.applied.contains("forward") && n.serves(own.ip)
         assert n.asked.contains("mesh allow /nonexistent 10.88.0.0/16\n") && n.asked.contains("mesh allow /nonexistent exit\n")
         assert n.status(0).routes[0].state == "not allowed"
         n.consent = Consent.parse("exit")?
         n.refresh()?
-        assert !n.serves(0x0a580002) && n.serves(0x08080808) && n.applied.contains("forward 10.77.0.0/16 exit\n") && !n.applied.contains("nat")
+        assert !n.serves(Ip.four(0x0a580002)) && n.serves(Ip.four(0x08080808)) && n.applied.contains("forward ${n.shim.net.text()} exit\n") && !n.applied.contains("nat")
         assert n.status(0).routes[1].state == "available"
+    }
+}
+
+test "traffic needs a shared open segment and never comes from the server" {
+    provide { std.sys.Host, Native } {
+        let l = link(true, true, 0)?
+        l.settle()?
+        let (theirs, ours) = (mesh_ip(1), mesh_ip(2))
+        let net = test_net()?
+        net.m.devices[0].ip = theirs
+        net.m.devices[1].ip = ours
+        let peer = net.m.devices[0].clone()
+        let own = net.m.devices[1].clone()
+        let n = test_node("/nonexistent", net.m, own, -1)?
+        let fd = open_socket(0)?
+        defer std.sys.Net.close_quiet(move fd)
+        let spare = Tunnel.new(l.a.config)?
+        let t = std.mem.replace(mut l.a, spare)
+        n.remotes.push(Remote { app_generation: 0, device: peer, t, addr: .None, seen: 0, online: false, observed: .None, candidates: [], probes: [], version: 0 })
+        n.refresh()?
+        // Nothing goes to the server.
+        assert n.next_hop(theirs).is_none()
+        let server = n.server_ip
+        n.server_ip = NO_IP
+        n.refresh()?
+        assert n.next_hop(theirs) == .Some(0)
+        for round in 0..3u64 {
+            if round == 1 { n.map.isolated = ALL_SEGMENTS }
+            if round == 2 {
+                n.map.isolated = 0
+                n.server_ip = server
+            }
+            let m = std.bytes.Bytes.new()
+            l.b.send(l.now, packet6(theirs, ours, 10).view_of(), mut m)?
+            let size = m.len()
+            let got: Option<u64> = try n.receive(fd, l.now, .None, mut m.slice_mut(0, size))
+            assert got == if round == 0 { Option<u64>.Some(50) } else { .None }
+            // Nor anything for a device that is not here.
+            l.b.send(l.now, packet6(theirs, mesh_ip(3), 10).view_of(), mut m)?
+            let astray: Option<u64> = try n.receive(fd, l.now, .None, mut m.slice_mut(0, size))
+            assert astray.is_none()
+        }
     }
 }

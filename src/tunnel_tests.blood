@@ -14,8 +14,8 @@ priv fn link(quantum_a: bool, quantum_b: bool, loss: u64) -> Link needs { Native
     let id_a = device_id(Sig.MlDsa87.public(sa)?.view_of())?
     let id_b = device_id(Sig.MlDsa87.public(sb)?.view_of())?
     let timers = Timers.scaled(120 * SEC)
-    let a = Config { private: ka, peer: public_key(kb)?, psk, local_ip: 0x0a4d0002, peer_ip: 0x0a4d0001, dial: true, quantum: quantum_a, sign_seed: sa, peer_id: id_b, timers }
-    let b = Config { private: kb, peer: public_key(ka)?, psk, local_ip: 0x0a4d0001, peer_ip: 0x0a4d0002, dial: false, quantum: quantum_b, sign_seed: sb, peer_id: id_a, timers }
+    let a = Config { private: ka, peer: public_key(kb)?, psk, local_ip: mesh_ip(2), peer_ip: mesh_ip(1), dial: true, quantum: quantum_a, sign_seed: sa, peer_id: id_b, timers }
+    let b = Config { private: kb, peer: public_key(ka)?, psk, local_ip: mesh_ip(1), peer_ip: mesh_ip(2), dial: false, quantum: quantum_b, sign_seed: sb, peer_id: id_a, timers }
     Link { a: Tunnel.new(a)?, b: Tunnel.new(b)?, now: SEC, seed: 1, loss }
 }
 
@@ -48,7 +48,7 @@ pub fn Link.settle(mut l: Link) needs { Native } fails { Error } {
     }
 }
 
-priv fn packet(from: u32, to: u32) -> std.bytes.Bytes {
+priv fn small_packet(from: u32, to: u32) -> std.bytes.Bytes {
     let p = std.bytes.Bytes.new()
     p.push_u32_be(0x4500001e)
     p.push_u32_be(0)
@@ -64,12 +64,12 @@ pub fn Link.talk(mut l: Link) -> u64 needs { Native } {
     let m = std.bytes.Bytes.new()
     let got = 0u64
     let ab = try {
-        l.a.send(l.now, packet(0x0a4d0002, 0x0a4d0001).view_of(), mut m)?
+        l.a.send(l.now, small_packet(HIGH_END, LOW_END).view_of(), mut m)?
         if l.lost() { 0u64 } else { l.b.receive(l.now, mut m.slice_mut(0, m.len()))? }
     } catch { _ => 0u64 }
     if ab == 30 { got += 1 }
     let ba = try {
-        l.b.send(l.now, packet(0x0a4d0001, 0x0a4d0002).view_of(), mut m)?
+        l.b.send(l.now, small_packet(LOW_END, HIGH_END).view_of(), mut m)?
         if l.lost() { 0u64 } else { l.a.receive(l.now, mut m.slice_mut(0, m.len()))? }
     } catch { _ => 0u64 }
     if ba == 30 { got += 1 }
@@ -267,12 +267,12 @@ test "user packets cannot reach the exchange or fake a source address" {
         let l = link(true, true, 0)?
         l.settle()?
         let m = std.bytes.Bytes.new()
-        let p = packet(0x0a4d0002, 0x0a4d0001)
-        p.resize(1139, 0)
-        put_u16(mut p, 22, CONTROL_PORT)
-        put_u16(mut p, 8, 0x4011)
-        assert (try l.a.send(l.now, p.view_of(), mut m)).err() == .Some(Error.BadPacket)
-        l.a.send(l.now, packet(0x0a4d0009, 0x0a4d0001).view_of(), mut m)?
+        for port in [CONTROL_PORT, SERVICE_PORT] {
+            let p = std.bytes.Bytes.new()
+            udp_packet(mesh_ip(2), mesh_ip(1), 7, port, b"0123456789", mut p)
+            assert (try l.a.send(l.now, p.view_of(), mut m)).err() == .Some(Error.BadPacket)
+        }
+        l.a.send(l.now, small_packet(0xc0000009, LOW_END).view_of(), mut m)?
         assert (try l.b.receive(l.now, mut m.slice_mut(0, m.len()))).err() == .Some(Error.BadPacket)
     }
 }
@@ -295,5 +295,52 @@ test "a peer without the expected signing key gets no traffic" {
             }
             assert l.a.quantum_sessions == 0 && l.a.sessions > 0
         }
+    }
+}
+
+priv fn packet6(from: Ip, to: Ip, body: u16) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_u32_be(0x60000000)
+    p.push_u16_be(body)
+    p.push_u16_be(0x3b40)
+    push_ip(mut p, from)
+    push_ip(mut p, to)
+    p.push_bytes(b"0123456789")
+    p
+}
+
+test "a packet passes only between the addresses of the two devices" {
+    provide { Native } {
+        let (a, b, other) = (mesh_ip(2), mesh_ip(1), mesh_ip(3))
+        let l = link(true, true, 0)?
+        l.settle()?
+        let m = std.bytes.Bytes.new()
+        l.a.send(l.now, packet6(a, b, 10).view_of(), mut m)?
+        assert l.b.receive(l.now, mut m.slice_mut(0, m.len()))? == 50
+        l.b.send(l.now, packet6(b, a, 10).view_of(), mut m)?
+        assert l.a.receive(l.now, mut m.slice_mut(0, m.len()))? == 50
+        // Another source, no address, and a length beyond the packet.
+        for p in [packet6(other, b, 10), packet6(NO_IP, NO_IP, 10), packet6(a, b, 900)] {
+            l.a.send(l.now, p.view_of(), mut m)?
+            assert (try l.b.receive(l.now, mut m.slice_mut(0, m.len()))).err() == .Some(Error.BadPacket)
+        }
+        assert (try l.a.send(l.now, packet6(a, b, 0).view_of()[0..39], mut m)).err() == .Some(Error.BadPacket)
+        // Bytes 12 to 20 of this packet are the two IPv4 addresses that stand for the devices.
+        let fake = packet6(other, b, 10)
+        put_u32_be(mut fake.slice_mut(0, 50), 12, HIGH_END)
+        put_u32_be(mut fake.slice_mut(0, 50), 16, LOW_END)
+        assert !l.b.is_own(fake.view_of())
+        assert l.talk() == 2
+    }
+}
+
+test "an address follows from the admin key and the device's keys" {
+    provide { Native } {
+        let (wg, id) = (random_key()?, random_key()?)
+        let net = mesh_net(b"admin")?
+        let ip = device_ip(net, wg, id)?
+        assert ip.is_mesh() && Range.of(ip, 48).net == net && ip == device_ip(net, wg, id)?
+        let other = device_ip(mesh_net(b"other")?, wg, id)?
+        assert other.hi != ip.hi && other.lo == ip.lo && device_ip(net, wg, random_key()?)?.lo != ip.lo
     }
 }

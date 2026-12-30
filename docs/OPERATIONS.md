@@ -38,7 +38,7 @@ Its expiry or revocation ends access for every device enrolled with it.
 Store private keys, maps, tickets and invitation images outside the checkout.
 
     mesh keygen DIR                          # on each device and the server; prints its card
-    mesh init ADMIN_DIR home SERVER_CARD     # on the admin's device; picks a random 10.x.0.0/16
+    mesh init ADMIN_DIR home SERVER_CARD     # on the admin's device; the admin key gives the IPv6 range
     mesh add ADMIN_DIR laptop CARD all       # segments: names, or all
     mesh server DIR 51820                    # on the server
     mesh up DIR SERVER:51820 mesh0           # on each device, as root (utun on macOS)
@@ -48,18 +48,17 @@ DIR must belong to an ordinary user: `mesh` needs root only to start and then ru
 Copy `admin.pub` and `network.map` from ADMIN_DIR to each DIR once. After a change, copy
 `network.map` to the server only; it passes the new list on.
 
-For on-demand discovery, upgrade the server and every client before enabling v5.
-Run `mesh sparse ADMIN_DIR` to opt in. Signing a map with more than 256 records
-(including the server) also enables v5. Keep the full `network.map` on the server.
+For on-demand discovery, run `mesh sparse ADMIN_DIR` to opt in. Signing a map with more than 256 records
+(including the server) also turns it on. Keep the full `network.map` on the server.
 For a new approved client, run `mesh export ADMIN_DIR laptop`, then install
 `laptop.map` as its `network.map` alongside `admin.pub`. Ticket joins receive
 compact maps automatically. Existing clients receive updates from the server.
 
-- **Names:** `laptop.home.mesh`. The client looks up uncached names through the coordinator in v5.
+- **Names:** `laptop.home.mesh`. The client looks up uncached names through the coordinator with on-demand discovery.
 - **Segments:** devices sharing an open segment can reach every port on each other.
 - **Rules:** `mesh rule` opens single ports across segments, see [port rules](#open-single-ports-only).
 - **Tickets:** `mesh ticket` lets short-lived machines join on their own and removes them when idle.
-- **Status:** `mesh status DIR` shows paths, ranges, routes and the exit.
+- **Status:** `mesh status DIR` shows addresses, paths, routes and the exit.
 - **At system start:** `mesh install up DIR SERVER:51820 mesh0`.
 
 ## Linux, containers and CI jobs
@@ -77,8 +76,8 @@ through any remote shell, such as `ssh user@host` or `docker exec -i CONTAINER s
 - [Rootless access](rootless.md) provides SOCKS5 and loopback TCP forwarding using a separate Go helper.
 - [GitHub Actions](../ci/action/README.md) uses a [signed CI policy](../ci/broker/README.md)
   on the same enrollment service as devices. Each job gets a short-lived ticket.
-- [On-demand discovery](SCALE.md) is built into `mesh`. The IPv6 prototype in `scale/` uses a separate protocol.
-  It supports signed lookups, shared segments and direct IPv6 tunnels. The Blood client handles
+- [On-demand discovery](SCALE.md) is built into `mesh`. The Go prototype in `scale/` uses a separate protocol.
+  It supports signed lookups, shared segments and direct tunnels. The Blood client handles
   tickets, port rules, NAT traversal, relays and exits. The two formats are incompatible.
 
 ## Open single ports only
@@ -104,29 +103,39 @@ tcp/443,udp/8000-8100`. Each `mesh rule` replaces the ports for its target, and 
 
 `mesh list ADMIN_DIR` shows the rules, `mesh status DIR` the ports that a device may open.
 
+## Addresses
+
+Every device has one IPv6 address inside the mesh, such as `fd22:3344:5566:d6e6:1f92:5808:72a9:4934`.
+The first 48 bits come from the admin key and the rest from the device's own keys, so nobody assigns
+addresses and networks have separate ranges.
+
+Programs that only know IPv4 use a stand-in: each machine picks a private /16 and gives every peer an
+address in it. Stand-ins mean something on that machine only and stay the same after a restart. A name
+answers with both. `mesh alias DIR 10.77.0.0` chooses the /16, and `mesh alias DIR 10.77.0.2` the
+device's own stand-in as well. Machines with IPv6 switched off use the stand-ins alone.
+
+`mesh status DIR` shows both. `mesh addresses DIR` prints them before the tunnel exists, for a client
+that sets up its own.
+
+A service listening only on `0.0.0.0` answers at stand-ins. Listen on `::` to answer at both.
+
 ## Several networks on one device
 
-Run `mesh up` once per network, each with its own DIR. When a network's range is already in use on
-the device, the device uses a stand-in range for it. Names give the right address, and `mesh status`
-shows both ranges. The device keeps its stand-in after a restart.
+Run `mesh up` once per network, each with its own DIR. Each network has its own IPv6 range, and the
+device picks a separate /16 of IPv4 stand-ins for each.
 
 ## Bridge two networks
 
 One Linux device joins both networks and becomes the gateway. Both admins approve it, each for the
-other network's range:
+other network's range, which `mesh status` shows:
 
-    mesh route HOME_ADMIN gateway mesh work 10.88.0.0/16
-    mesh route WORK_ADMIN gateway mesh home 10.77.0.0/16
+    mesh route HOME_ADMIN gateway mesh work fd22:3344:5566::/48
+    mesh route WORK_ADMIN gateway mesh home fdaa:bbcc:ddee::/48
 
 Names of the other network work too: `db.work.mesh`. The gateway serves devices that share
 an open segment with it or have a rule. Traffic crosses one gateway, never two in a row.
 
-When both networks have the same range, choose two free ones on the gateway first, and approve those:
-
-    mesh alias HOME_DIR 10.98.0.0            # home, as work will see it
-    mesh alias WORK_DIR 10.99.0.0            # work, as home will see it
-
-Always approve the range that `mesh status` shows on the gateway.
+A bridge carries IPv6 only. IPv4 stand-ins belong to one machine and do not cross it.
 
 ## Reach a private network
 

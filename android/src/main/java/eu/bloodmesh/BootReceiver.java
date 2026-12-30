@@ -12,7 +12,7 @@ public final class BootReceiver extends BroadcastReceiver {
         if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
         SharedPreferences prefs = MeshProfiles.current(context).settings(context);
         if (!prefs.getBoolean("boot", false) || !prefs.getBoolean("wanted", false)
-                || !prefs.getBoolean("joined", false) || VpnService.prepare(context) != null) return;
+                || !prefs.getBoolean("joined", false) || MeshProfiles.outdated(prefs) || VpnService.prepare(context) != null) return;
         try {
             context.startForegroundService(new Intent(context, MeshService.class).setAction("connect"));
         } catch (RuntimeException e) {

@@ -2,6 +2,15 @@
 
 The pilot targets ARM64 phones running Android 9 or later. Install the signed APK. Android's VPN prompt replaces any current VPN.
 
+The phone's address in the mesh is IPv6. The app shows and copies that one.
+Apps that only speak IPv4 reach other devices at stand-in addresses, which
+**Mesh DNS** returns and which are valid on this phone only.
+
+A phone that joined before meshes had IPv6 addresses shows **Enroll again**.
+Its old keys and tickets no longer work. Tap the button to delete them, then
+scan a new invitation. The server, device name and VPN settings stay, except
+for the exit gateway.
+
 ## Join with a device invitation
 
 On Android 10 or later, select **Scan QR code** and scan your individual
@@ -19,7 +28,7 @@ the same phone. The pending device keys survive the retry.
 The invitation deadline limits registration. The policy controls the
 device's membership separately. Guest QR codes still use a temporary ticket.
 For a guest, review the server and device name and tap **Join network**.
-Manual guest setup accepts a 148-byte ticket and an IPv4 address with a UDP port.
+Manual guest setup accepts a 144-byte ticket and the server's IPv4 address with a UDP port.
 
 ### Issue device invitations
 
@@ -101,7 +110,7 @@ the identity and cancels automatic reconnect until the next connection.
   fail. Android 9 forwards A and AAAA queries only.
 - **Exit gateway** lists gateways in the signed routes. Selecting one sends
   public IPv4 through the gateway, sets public DNS to 1.1.1.1 through it
-  and blocks IPv6. Local LAN destinations outside the mesh may be unreachable.
+  and blocks IPv6 outside the mesh. Local LAN destinations outside the mesh may be unreachable.
   The VPN retains its routes during engine retries. Android can remove the
   routes when the VPN stops. This is not a system lockdown VPN.
 - **App exclusions** lets selected launchable apps bypass mesh routing,
@@ -120,6 +129,13 @@ access disabled. The VPN controls and status labels are native Android views.
 Open `liquid.html` to preview the shared renderer. Run
 `node android/liquid.test.cjs` from the repository root to check the crossover
 in both connection states, rotation and reduced motion.
+
+## Unit tests
+
+Run `gradle -p android testDebugUnitTest`. This also builds the engine.
+Run `uv run android/invite.test.py` for invitation round trips. For the DNS
+packet tests, compile `android_dns_test.c` with `cc` and run it. On Linux link
+`tun_linux.c` and `tun_shim.c` with `-Wl,--wrap=send` as well.
 
 ## Build
 
@@ -167,7 +183,8 @@ with `Blood Mesh simulated public HTTP`. Test disconnect and reconnect from
 Quick Settings. Forget the network, delete the invitation from Downloads
 and run `bash nat-test/android.sh stop`.
 
-Run `uv run android/invite.test.py` for invitation round trips. The Android 16
-Pixel 9 Pro emulator exercised QR image enrollment, DNS, a Wi-Fi/mobile data
-handoff, reconnect on boot, Quick Settings, app exclusions, TCP fallback and
-the isolated exit. Physical phones and extended Doze remain untested.
+The signed 0.4 passed an update from 0.3, QR enrollment, HTTP by name, IPv6
+and stand-in, and a reconnect on an Android 16 emulator. Earlier versions
+exercised a Wi-Fi/mobile data handoff, reconnect on boot, Quick Settings, app
+exclusions, TCP fallback and the isolated exit there. Physical phones and
+extended Doze remain untested.

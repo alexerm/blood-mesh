@@ -54,7 +54,7 @@ priv fn app_check(cidrs: str, answers: str) fails { Error } {
     let allowed: Vec<Range> = []
     for cidr in cidrs.split(",") {
         let r = parse_range(cidr)?
-        if r.text() != cidr { fail .Usage }
+        if r.text() != cidr || !r.is_four() { fail .Usage }
         allowed.push(r)
     }
     if allowed.len() == 0 || answers == "" { fail .Usage }
@@ -62,7 +62,7 @@ priv fn app_check(cidrs: str, answers: str) fails { Error } {
         let ip = std.sys.Ipv4Addr.parse(answer) catch { _ => fail .Usage }
         if ip.text() != answer { fail .Usage }
         let ok = false
-        for r in allowed { if r.has(ip.bits()) { ok = true } }
+        for r in allowed { if r.has(Ip.four(ip.bits())) { ok = true } }
         if !ok { fail .Auth }
     }
 }
@@ -75,7 +75,7 @@ priv fn app_gateway(m: NetMap, name: str) -> Device fails { Error } {
 }
 
 priv fn app_endpoint(d: Device) -> str {
-    "${std.enc.hex_32(d.id)} ${std.sys.Ipv4Addr.from_bits(d.ip).text()}"
+    "${std.enc.hex_32(d.id)} ${d.ip.text()}"
 }
 
 /// Require the issuer's full signed map. A compact client map omits other identities.
@@ -89,7 +89,7 @@ priv fn app_access(dir: str, worker: str, gateway: str, listener: str) needs { N
         if t.name == worker {
             if t.expires <= wall { fail Error.Expired }
             // A ticket authorizes a segment. The issuer binds the actual member key separately.
-            let d = Device { name: worker.clone(), ip: 0, wg: t.wg, id: t.id, segments: t.segments }
+            let d = Device { name: worker.clone(), ip: NO_IP, wg: t.wg, id: t.id, segments: t.segments }
             effective_access(m, d, gw, port.to_u16())?
             std.sys.Stdio.write_out("ticket ${app_endpoint(gw)}\n")?
             return
@@ -105,7 +105,7 @@ priv fn effective_access(m: NetMap, worker: Device, gateway: Device, port: u16) 
         std.sys.Stdio.eprintln("App access requires a full map and isolated worker segments.")
         fail .Reported
     }
-    let target = Range.of(gateway.ip, 32)
+    let target = Range.of(gateway.ip, 128)
     let found = false
     for r in m.rules {
         if !r.starts(worker.segments) { continue }

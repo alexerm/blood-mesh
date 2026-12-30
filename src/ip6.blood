@@ -1,0 +1,168 @@
+/// Addresses. Inside the mesh every device has one IPv6 address, and nobody assigns it: the first 48 bits
+/// come from the hash of the admin key, and the other 80 from the hash of the device's two public keys. So
+/// every device computes the same address for a peer from the signed list, which holds both keys.
+///
+/// Private networks behind a gateway and the internet behind an exit have IPv4 addresses. They use the same
+/// type, written as ::ffff:a.b.c.d.
+namespace mesh
+
+/// An IPv6 address, or an IPv4 address in its mapped form.
+@derive(Eq, Hash, Copy)
+pub struct Ip { hi: u64, lo: u64 }
+
+priv const NO_IP: Ip = Ip { hi: 0, lo: 0 }
+priv const IP6_HEADER: u64 = 40
+priv const IP4_HEADER: u64 = 20
+
+/// Between two devices an IPv4 packet carries these in place of their addresses, because each machine picks
+/// its own IPv4 stand-ins: the first is the device with the lower mesh address, the second the other one.
+priv const LOW_END: u32 = 0xc0000001
+priv const HIGH_END: u32 = 0xc0000002
+
+pub fn Ip.four(ip: u32) -> Ip { Ip { hi: 0, lo: 0xffff00000000 | ip.to_u64() } }
+pub fn Ip.is_four(ip: Ip) -> bool { ip.hi == 0 && ip.lo >> 32 == 0xffff }
+/// The IPv4 address of a mapped one.
+pub fn Ip.v4(ip: Ip) -> u32 { (ip.lo & 0xffffffff).to_u32() }
+/// Whether this is the address of a device in some mesh.
+pub fn Ip.is_mesh(ip: Ip) -> bool { ip.hi >> 56 == 0xfd }
+pub fn Ip.below(a: Ip, b: Ip) -> bool { a.hi < b.hi || a.hi == b.hi && a.lo < b.lo }
+
+/// Reads the 16 bytes at `at`.
+priv fn ip_at(p: [u8], at: u64) -> Ip { Ip { hi: u64_be(p, at), lo: u64_be(p, at + 8) } }
+priv fn u64_be(p: [u8], at: u64) -> u64 { (u32_be(p, at).to_u64() << 32) | u32_be(p, at + 4).to_u64() }
+
+priv fn push_ip(mut b: std.bytes.Bytes, ip: Ip) {
+    for v in [ip.hi, ip.lo] {
+        b.push_u32_be((v >> 32).to_u32())
+        b.push_u32_be((v & 0xffffffff).to_u32())
+    }
+}
+
+priv fn put_ip(mut p: [u8], at: u64, ip: Ip) {
+    for i in 0..8u64 {
+        p[at + i] = ((ip.hi >> (56 - 8 * i)) & 0xff).to_u8()
+        p[at + 8 + i] = ((ip.lo >> (56 - 8 * i)) & 0xff).to_u8()
+    }
+}
+
+/// The first 48 bits of every address in the mesh of `admin`.
+pub fn mesh_net(admin: [u8]) -> Ip needs { Native } fails { Error } {
+    let h = hash2(b"blood-mesh ipv6 network v1", admin)?
+    Ip { hi: 0xfd00000000000000 | (u64_be(h[0..32], 0) >> 24 << 16), lo: 0 }
+}
+
+/// The address of a device with these public keys in the mesh `net`.
+pub fn device_ip(net: Ip, wg: [u8; 32], id: [u8; 32]) -> Ip needs { Native } fails { Error } {
+    let keys = std.bytes.Bytes.new()
+    keys.push_bytes(wg[0..32])
+    keys.push_bytes(id[0..32])
+    let h = hash2(b"blood-mesh ipv6 device v1", keys.view_of())?
+    Ip { hi: net.hi | std.bytes.load_u16_be(h[0..32], 0).to_u64(), lo: u64_be(h[0..32], 2) }
+}
+
+pub fn Ip.group(ip: Ip, i: u64) -> u64 { ((if i < 4 { ip.hi } else { ip.lo }) >> (48 - 16 * (i % 4))) & 0xffff }
+
+priv fn hex_group(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [12u64, 8, 4, 0] {
+        let d = (v >> shift) & 15
+        if d != 0 || out.len() > 0 || shift == 0 { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+/// The usual short form, with the longest run of zero groups left out.
+pub fn Ip.text(ip: Ip) -> str {
+    if ip.is_four() { return std.sys.Ipv4Addr.from_bits(ip.v4()).text() }
+    let (at, len) = (8u64, 1u64)
+    for i in 0..8u64 {
+        let n = 0u64
+        while i + n < 8 && ip.group(i + n) == 0 { n += 1 }
+        if n > len { at = i; len = n }
+    }
+    let out = ""
+    for i in 0..8u64 {
+        if i == at { out.push("::") }
+        if i >= at && i < at + len { continue }
+        if i > 0 && i != at + len { out.push(":") }
+        out.push(hex_group(ip.group(i)))
+    }
+    out
+}
+
+pub fn Ip.parse(s: str) -> Ip fails { Error } {
+    if !s.contains(":") {
+        let four = std.sys.Ipv4Addr.parse(s) catch { std.Malformed { .. } => fail .Usage }
+        return Ip.four(four.bits())
+    }
+    let halves: Vec<Vec<u64>> = []
+    for half in s.split("::") {
+        let groups: Vec<u64> = []
+        if half != "" { for g in half.split(":") { groups.push(parse_group(g)?) } }
+        halves.push(groups)
+    }
+    let count = halves[0].len() + (if halves.len() > 1 { halves[1].len() } else { 0u64 })
+    if halves.len() > 2 || count > 8 || (halves.len() == 1) != (count == 8) { fail .Usage }
+    let v = [0u64, 0]
+    for i in 0..halves[0].len() { v[i / 4] = v[i / 4] | (halves[0][i] << (48 - 16 * (i % 4))) }
+    if halves.len() == 2 {
+        for k in 0..halves[1].len() {
+            let i = 8 - halves[1].len() + k
+            v[i / 4] = v[i / 4] | (halves[1][k] << (48 - 16 * (i % 4)))
+        }
+    }
+    Ip { hi: v[0], lo: v[1] }
+}
+
+priv fn parse_group(g: str) -> u64 fails { Error } {
+    if g.len() == 0 || g.len() > 4 { fail .Usage }
+    let v = 0u64
+    for i in 0..g.len() {
+        let c = g.byte(i)
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { fail .Usage }
+        v = v << 4 | d.to_u64()
+    }
+    v
+}
+
+/// The two devices of a tunnel.
+@derive(Copy)
+pub struct Ends { pub own: Ip, pub peer: Ip }
+
+/// What stands for `ip`, one of the two devices, in an IPv4 packet between them.
+pub fn Ends.stand_in(e: Ends, ip: Ip) -> u32 { if (ip == e.own) == e.own.below(e.peer) { LOW_END } else { HIGH_END } }
+
+/// The device that an address in an IPv4 packet between them stands for. Other addresses stay.
+pub fn Ends.real(e: Ends, ip: Ip) -> Ip {
+    if ip == Ip.four(LOW_END) { return if e.own.below(e.peer) { e.own } else { e.peer } }
+    if ip == Ip.four(HIGH_END) { return if e.own.below(e.peer) { e.peer } else { e.own } }
+    ip
+}
+
+/// The addresses of a whole IPv4 or IPv6 packet.
+priv fn packet_ends(p: [u8]) -> Option<(Ip, Ip)> {
+    if p.len >= IP4_HEADER && p[0] >> 4 == 4 { return .Some((Ip.four(u32_be(p, 12)), Ip.four(u32_be(p, 16)))) }
+    if p.len >= IP6_HEADER && p[0] >> 4 == 6 { return .Some((ip_at(p, 8), ip_at(p, 24))) }
+    .None
+}
+
+/// A made-up address of a device.
+priv fn mesh_ip(n: u64) -> Ip { Ip { hi: 0xfd00000000000000, lo: n } }
+
+test "addresses as text" {
+    for good in ["fd12:3456:789a::", "::", "::1", "fd00::1:0:0:2", "1:2:3:4:5:6:7:8", "fd12:0:3:4:5:6:7:8", "10.193.0.2", "1:0:0:2::", "fe80:0:0:1::2"] {
+        assert Ip.parse(good)?.text() == (if good == "fe80:0:0:1::2" { "fe80:0:0:1::2" } else { good })
+    }
+    assert Ip.parse("FD00:0:0:0:0:0:0:000a")?.text() == "fd00::a"
+    for bad in ["", ":", "1:2", ":::", "1::2::3", "1:2:3:4:5:6:7:8:9", "g::", "12345::", "10.0.0", "1.2.3.4.5", "::1:2:3:4:5:6:7:8:9"] { assert (try Ip.parse(bad)).is_err() }
+}
+
+test "the two ends of a tunnel agree on who is who" {
+    let (a, b) = (Ip.parse("fd00::1")?, Ip.parse("fd00::2")?)
+    let (at_a, at_b) = (Ends { own: a, peer: b }, Ends { own: b, peer: a })
+    for ip in [a, b] {
+        assert at_a.stand_in(ip) == at_b.stand_in(ip) && at_a.real(Ip.four(at_a.stand_in(ip))) == ip && at_b.real(Ip.four(at_b.stand_in(ip))) == ip
+    }
+    assert at_a.stand_in(a) != at_a.stand_in(b) && at_a.real(Ip.four(0x08080808)) == Ip.four(0x08080808)
+}

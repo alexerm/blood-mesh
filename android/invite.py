@@ -13,6 +13,8 @@ from pathlib import Path
 
 import qrcode
 
+TICKET_BYTES = 144
+
 
 def invitation(address: str, ticket: bytes) -> str:
     host, separator, port = address.partition(":")
@@ -22,8 +24,8 @@ def invitation(address: str, ticket: bytes) -> str:
         raise ValueError("address must be an IPv4 address and port") from exc
     if not separator or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
         raise ValueError("port must be a number from 1 to 65535")
-    if len(ticket) != 148:
-        raise ValueError("ticket must contain exactly 148 bytes")
+    if len(ticket) != TICKET_BYTES:
+        raise ValueError(f"ticket must contain exactly {TICKET_BYTES} bytes")
     encoded = base64.urlsafe_b64encode(ticket).rstrip(b"=").decode("ascii")
     return f"bloodmesh:v1:{host}:{port}:{encoded}"
 
@@ -38,12 +40,12 @@ def main() -> None:
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("address", help="coordinator IPv4:port")
-    parser.add_argument("ticket", type=Path, help="148-byte ticket file")
+    parser.add_argument("ticket", type=Path, help="ticket file from mesh ticket")
     parser.add_argument("output", type=Path, help="new PNG file")
     args = parser.parse_args()
     try:
         with args.ticket.open("rb") as source:
-            payload = invitation(args.address, source.read(149))
+            payload = invitation(args.address, source.read(TICKET_BYTES + 1))
         image = qrcode.make(payload)
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

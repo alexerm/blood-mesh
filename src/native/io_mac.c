@@ -64,10 +64,10 @@ int bm_tun_read(int fd, uint8_t *b, size_t bn, uint32_t *m, size_t mn) {
 }
 
 void bm_tun_write(int fd, const uint8_t *b, size_t bn, const uint32_t *m, size_t mn) {
-  uint32_t family = htonl(AF_INET);
   for (; mn >= WORDS; m += WORDS, mn -= WORDS) {
+    if (!inside(m, bn) || !m[LEN]) continue;
+    uint32_t family = htonl(b[m[AT]] >> 4 == 6 ? AF_INET6 : AF_INET);
     struct iovec v[2] = {{&family, sizeof family}, {(void *)(b + m[AT]), m[LEN]}};
-    if (!inside(m, bn)) continue;
     if (fd == bm_raw_fd) (void)send(fd, b + m[AT], m[LEN], 0);
     else (void)writev(fd, v, 2);
   }

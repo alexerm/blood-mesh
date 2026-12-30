@@ -7,9 +7,9 @@
 namespace mesh
 
 priv const MEMBER_CONTEXT: [u8] = b"blood-mesh member v1"
-/// What follows the name in a membership record: address, keys, ML-DSA-87 public key, signatures.
-priv const MEMBER_TAIL: u64 = 68 + 2592 + MAP_SIGNATURES
-priv const TICKET_FILE_LEN: u64 = 148
+/// What follows the name in a membership record: keys, ML-DSA-87 public key, signatures.
+priv const MEMBER_TAIL: u64 = 64 + 2592 + MAP_SIGNATURES
+priv const TICKET_FILE_LEN: u64 = 144
 priv const MAX_MEMBERS: u64 = 1000
 priv const MAX_AWAY: u64 = 1000
 priv const MAX_JOINS: u64 = 32
@@ -17,14 +17,17 @@ priv const MAX_JOINS: u64 = 32
 priv const MIN_IDLE: u64 = 30000000000
 priv const JOIN_TIMEOUT: u64 = 30000000000
 
+/// Both ends of the tunnel of a joining device have an address in this network, because the device does not
+/// know the mesh's own yet.
+priv const JOIN_NET: Ip = Ip { hi: 0xfd00000000000000, lo: 0 }
+
 /// The server's answer to a membership record.
-priv const REFUSED_ADDRESS: u8 = 1
 priv const REFUSED_NAME: u8 = 2
 priv const REFUSED_FULL: u8 = 3
 
 /// A device that joined with a ticket. `last` is when the server last saw it, or on another device,
 /// when the server last named it. The server keeps a member that was offline for too long as `away`:
-/// nobody hears of it and its address is free, but it returns by itself while its ticket is valid.
+/// nobody hears of it and its name is free, but it returns by itself while its ticket is valid.
 pub struct Member { device: Device, ticket: [u8; 32], last: u64, away: bool, record: std.bytes.Bytes }
 
 /// A ticket's private keys.
@@ -44,7 +47,6 @@ pub fn Member.sign(k: TicketKeys, d: Device) -> std.bytes.Bytes needs { Native }
     let b = std.bytes.Bytes.new()
     b.push_bytes(public_key(k.wg)?[0..32])
     put_name(mut b, d.name)
-    b.push_u32_le(d.ip)
     b.push_bytes(d.wg[0..32])
     b.push_bytes(d.id[0..32])
     let signed = std.bytes.Bytes.new()
@@ -57,7 +59,7 @@ pub fn Member.sign(k: TicketKeys, d: Device) -> std.bytes.Bytes needs { Native }
 }
 
 /// Checks a record against the signed list: a ticket that is valid now, both of its signatures, and
-/// an address, name and keys that no approved device has.
+/// a name and keys that no approved device has.
 pub fn Member.open(m: NetMap, b: [u8], wall: u64, now: u64) -> Member needs { Native } fails { Error } {
     if b.len < 33 { fail .BadPacket }
     let ticket = m.tickets[m.ticket(take32(b, 0), wall) ?? fail .Expired]
@@ -66,14 +68,14 @@ pub fn Member.open(m: NetMap, b: [u8], wall: u64, now: u64) -> Member needs { Na
     if at + MEMBER_TAIL != b.len { fail .BadPacket }
     let signed = std.bytes.Bytes.new()
     signed.push_bytes(MEMBER_CONTEXT)
-    signed.push_bytes(b[0..at + 68])
-    let dsa = b[at + 68..at + 68 + 2592]
-    let sigs = at + 68 + 2592
+    signed.push_bytes(b[0..at + 64])
+    let dsa = b[at + 64..at + 64 + 2592]
+    let sigs = at + 64 + 2592
     if device_id(dsa)? != ticket.id { fail .Auth }
     Sig.Ed25519.verify(ticket.ed[0..32], signed.view_of(), b[sigs..sigs + 64])?
     Sig.MlDsa87.verify(dsa, signed.view_of(), b[sigs + 64..b.len])?
-    let device = Device { name, ip: u32_le(b, at), wg: take32(b, at + 4), id: take32(b, at + 36), segments: ticket.segments }
-    if !member_ip(m, device.ip) { fail .BadPacket }
+    let (wg, id) = (take32(b, at), take32(b, at + 32))
+    let device = Device { name, ip: device_ip(m.net, wg, id)?, wg, id, segments: ticket.segments }
     let record = std.bytes.Bytes.new()
     record.push_bytes(b)
     let member = Member { device, ticket: ticket.wg, last: now, away: false, record }
@@ -89,11 +91,6 @@ pub fn NetMap.claims(m: NetMap, d: Device) -> bool {
     for e in m.devices { if e.wg == d.wg || e.id == d.id { return true } }
     for t in m.tickets { if t.wg == d.wg || t.id == d.id { return true } }
     false
-}
-
-priv fn member_ip(m: NetMap, ip: u32) -> bool {
-    let floor = if m.next_ip & 0xffff > FIRST_MEMBER { LARGE_MEMBER } else { FIRST_MEMBER }
-    same_net(ip, m.devices[0].ip) && ip & 0xffff >= floor && ip & 0xffff < DNS_HOST
 }
 
 /// Drops members whose ticket ended or whose name or keys an approved device now has, and those the
@@ -139,7 +136,6 @@ priv fn roster(m: NetMap, members: Vec<Member>, own: Device) -> Vec<Device> {
 
 /// Why `d` cannot join, or 0. The same record again is fine: the answer to the first may be lost.
 priv fn refusal(members: Vec<Member>, d: Device, ticket: [u8; 32]) -> u8 {
-    let taken = false
     let count = 0u64
     for e in members {
         if e.device.same(d) && e.ticket == ticket { return 0 }
@@ -148,18 +144,16 @@ priv fn refusal(members: Vec<Member>, d: Device, ticket: [u8; 32]) -> u8 {
         if !e.away {
             if same_name(e.device.name, d.name) { return REFUSED_NAME }
             count += 1
-            if e.device.ip == d.ip { taken = true }
         }
     }
-    if taken { REFUSED_ADDRESS } else if count >= MAX_MEMBERS { REFUSED_FULL } else { 0 }
+    if count >= MAX_MEMBERS { REFUSED_FULL } else { 0 }
 }
 
-/// Adds a member in place of an away one with its keys or address. The longest-known away members
+/// Adds a member in place of an away one with its keys. The longest-known away members
 /// make room when there are too many.
 priv fn admit(mut members: Vec<Member>, move e: Member) {
-    let ip = e.device.ip
     let wg = e.device.wg
-    members.retain(|o| o.device.ip != ip && o.device.wg != wg)
+    members.retain(|o| o.device.wg != wg)
     let away = 0u64
     for o in members { if o.away { away += 1 } }
     if away > MAX_AWAY {
@@ -171,13 +165,13 @@ priv fn admit(mut members: Vec<Member>, move e: Member) {
 }
 
 /// Whether the handshake in `d` comes from an away member, who then counts as present again. Its next
-/// try finds a tunnel. Fails when its address or name has gone to another device: then it has to join again.
+/// try finds a tunnel. Fails when its name has gone to another device: then it has to join again.
 priv fn welcome_back(mut members: Vec<Member>, m: NetMap, key: DeviceKey, d: [u8], wall: u64, now: u64) -> bool needs { Native } fails { Error } {
     if d.len < 32 || u32_le(d, 0) != 1 { return false }
     let wg = open_initiation(key.wg, d)?.remote
     for i in 0..members.len() {
         if !members[i].away || members[i].device.wg != wg || m.ticket(members[i].ticket, wall).is_none() { continue }
-        for o in members { if !o.away && (o.device.ip == members[i].device.ip || same_name(o.device.name, members[i].device.name)) { fail .Usage } }
+        for o in members { if !o.away && same_name(o.device.name, members[i].device.name) { fail .Usage } }
         members[i].away = false
         members[i].last = now
         return true
@@ -271,7 +265,7 @@ priv fn serve_join(mut joins: Vec<Join>, m: NetMap, members: Vec<Member>, key: D
             if joins.len() >= MAX_JOINS { let _ = try joins.remove(0) }
             let ticket = m.tickets[i]
             let config = Config {
-                private: key.wg, peer: ticket.wg, psk: [0u8; 32], local_ip: m.devices[0].ip, peer_ip: (m.devices[0].ip & 0xffff0000) | JOINING,
+                private: key.wg, peer: ticket.wg, psk: [0u8; 32], local_ip: device_ip(JOIN_NET, m.devices[0].wg, m.devices[0].id)?, peer_ip: device_ip(JOIN_NET, ticket.wg, ticket.id)?,
                 dial: false, quantum: true, sign_seed: key.sign, peer_id: ticket.id, timers: Timers.scaled(120000 * MS),
             }
             at = joins.len()
@@ -281,10 +275,10 @@ priv fn serve_join(mut joins: Vec<Join>, m: NetMap, members: Vec<Member>, key: D
     if at == joins.len() { fail .UnknownPeer }
     let n = joins[at].t.receive(now, mut d)?
     joins[at].addr = from
-    if n < 42 { return .None }
+    if n < MESSAGE_AT + 14 { return .None }
     let p = d[16..16 + n]
-    if udp_port(p) != SERVICE_PORT || p[28] != JOIN { return .None }
-    let record = joins[at].data.add(p[29..n], 10) ?? return .None
+    if udp_port(p) != SERVICE_PORT || p[MESSAGE_AT] != JOIN { return .None }
+    let record = joins[at].data.add(p[MESSAGE_AT + 1..n], 10) ?? return .None
     let opened = try Member.open(m, record.view_of(), wall, now)
     let refused = REFUSED_NAME
     if opened is .Ok(e) { if e.ticket == joins[at].ticket { refused = refusal(members, e.device, e.ticket) } }
@@ -339,7 +333,6 @@ priv fn admin_ticket(dir: str, name: str, expires: str, idle: str, segments: str
     b.push_bytes(m.devices[0].id[0..32])
     b.push_bytes(admin_hash(load("${dir}/admin.pub")?.view_of())?[0..32])
     b.push_u64_le(m.version)
-    b.push_u32_le(m.devices[0].ip)
     b.push_u64_le(until)
     write_private(path, b.view_of())?
     save_map(dir, m)?
@@ -348,12 +341,6 @@ priv fn admin_ticket(dir: str, name: str, expires: str, idle: str, segments: str
 
 priv fn admin_hash(public: [u8]) -> [u8; 32] needs { Native } fails { Error } { hash2(b"blood-mesh admin v1", public)? }
 
-/// A free host number for a member, chosen at random. The server refuses one that is in use.
-priv fn random_ip(server: u32) -> u32 needs { Native } fails { Error } {
-    let r = random_key()?
-    (server & 0xffff0000) | (LARGE_MEMBER + u32_le(r[0..32], 0) % (DNS_HOST - LARGE_MEMBER))
-}
-
 /// Joins a network with a ticket file and fills DIR, after which `mesh up` works. Running it again
 /// with the same DIR and ticket renews the membership.
 priv fn join(dir: str, server: std.sys.SocketAddr, file: str, name: str) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -361,10 +348,8 @@ priv fn join(dir: str, server: std.sys.SocketAddr, file: str, name: str) needs {
     if b.len() != TICKET_FILE_LEN || !valid_name(name) { fail Error.Usage }
     let k = TicketKeys.derive(take32(b.view_of(), 0))?
     let ticket = public_key(k.wg)?
-    let server_ip = u32_le(b.view_of(), 136)
-    if std.sys.Clock.wall().ns.to_u64() >= u64_le(b.view_of(), 140) { fail Error.Expired }
+    if std.sys.Clock.wall().ns.to_u64() >= u64_le(b.view_of(), 136) { fail Error.Expired }
     std.sys.Fs.make_dir_all(dir)?
-    let ip = random_ip(server_ip)?
     if std.sys.Fs.exists("${dir}/member")? {
         let old = load("${dir}/member")?
         let o = old.view_of()
@@ -372,18 +357,19 @@ priv fn join(dir: str, server: std.sys.SocketAddr, file: str, name: str) needs {
             std.sys.Stdio.eprintln("${dir} belongs to a device that joined with another ticket. Use an empty folder.")
             fail Error.Usage
         }
-        ip = u32_le(o, 33 + o[32].to_u64())
     } else if std.sys.Fs.exists("${dir}/network.map")? {
         std.sys.Stdio.eprintln("${dir} belongs to a device that an admin approved. Use an empty folder.")
         fail Error.Usage
     }
     if !std.sys.Fs.exists("${dir}/device.key")? { create_key(dir)? }
     let key = load_key(dir)?
-    let own = Device { name: name.clone(), ip, wg: public_key(key.wg)?, id: device_id(Sig.MlDsa87.public(key.sign)?.view_of())?, segments: 0 }
+    let own = Device { name: name.clone(), ip: NO_IP, wg: public_key(key.wg)?, id: device_id(Sig.MlDsa87.public(key.sign)?.view_of())?, segments: 0 }
     let record = Member.sign(k, own)?
+    let (server_wg, server_id) = (take32(b.view_of(), 32), take32(b.view_of(), 64))
     let t = Tunnel.new(Config {
-        private: k.wg, peer: take32(b.view_of(), 32), psk: [0u8; 32], local_ip: (server_ip & 0xffff0000) | JOINING, peer_ip: server_ip,
-        dial: true, quantum: true, sign_seed: k.dsa, peer_id: take32(b.view_of(), 64), timers: Timers.scaled(120000 * MS),
+        private: k.wg, peer: server_wg, psk: [0u8; 32],
+        local_ip: device_ip(JOIN_NET, ticket, device_id(Sig.MlDsa87.public(k.dsa)?.view_of())?)?, peer_ip: device_ip(JOIN_NET, server_wg, server_id)?,
+        dial: true, quantum: true, sign_seed: k.dsa, peer_id: server_id, timers: Timers.scaled(120000 * MS),
     })?
     let fd = open_socket(0)?
     defer std.sys.Net.close_quiet(move fd)
@@ -400,7 +386,7 @@ priv fn join(dir: str, server: std.sys.SocketAddr, file: str, name: str) needs {
         t.tick(now, std.sys.Clock.wall().ns.to_u64())?
         if t.ready(now) && now >= next_send {
             next_send = now + 1000 * MS
-            send_parts(mut t, now, JOIN, own.ip.to_u64(), record.view_of())?
+            send_parts(mut t, now, JOIN, 0, record.view_of())?
         }
         for m in t.out { xmit(fd, server, m.view_of()) }
         t.out.clear()
@@ -410,30 +396,25 @@ priv fn join(dir: str, server: std.sys.SocketAddr, file: str, name: str) needs {
             let start = batch.start(i)
             let end = batch.end(i)
             let n = try { t.receive(now, mut batch.data.slice_mut(start, end))? } catch { _ => 0u64 }
-            if n < 30 { continue }
+            if n < MESSAGE_AT + 2 { continue }
             let p = batch.data.view_of()[start + 16..start + 16 + n]
             if udp_port(p) != SERVICE_PORT { continue }
-            if p[28] == REFUSED {
-                if p[29] != REFUSED_ADDRESS {
-                    std.sys.Stdio.eprintln(if p[29] == REFUSED_FULL { "the network has no room for more devices" } else { "the name or the keys of this device are already in use" })
-                    fail Error.Usage
-                }
-                own.ip = random_ip(server_ip)?
-                record = Member.sign(k, own)?
-                next_send = 0
+            if p[MESSAGE_AT] == REFUSED {
+                std.sys.Stdio.eprintln(if p[MESSAGE_AT + 1] == REFUSED_FULL { "the network has no room for more devices" } else { "the name or the keys of this device are already in use" })
+                fail Error.Usage
             }
-            if p[28] != JOINED { continue }
-            if answer.add(p[29..n], 1000) is .Some(a) {
-                finish_join(dir, b.view_of(), a.view_of(), record.view_of())?
-                std.sys.Stdio.write_out("${own.name} is ${std.sys.Ipv4Addr.from_bits(own.ip).text()}\n")?
+            if p[MESSAGE_AT] != JOINED { continue }
+            if answer.add(p[MESSAGE_AT + 1..n], 1000) is .Some(a) {
+                let ip = finish_join(dir, b.view_of(), a.view_of(), record.view_of())?
+                std.sys.Stdio.write_out("${own.name} is ${ip.text()}\n")?
                 return
             }
         }
     }
 }
 
-/// Checks what the server sent against the ticket file, then saves it.
-priv fn finish_join(dir: str, ticket: [u8], answer: [u8], record: [u8]) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+/// Checks what the server sent against the ticket file, then saves it. Returns the address of this device.
+priv fn finish_join(dir: str, ticket: [u8], answer: [u8], record: [u8]) -> Ip needs { Native, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
     if answer.len < ADMIN_PUBLIC_LEN { fail Error.BadPacket }
     let admin = answer[0..ADMIN_PUBLIC_LEN]
     let map = answer[ADMIN_PUBLIC_LEN..answer.len]
@@ -441,10 +422,11 @@ priv fn finish_join(dir: str, ticket: [u8], answer: [u8], record: [u8]) needs { 
     let m = NetMap.open(admin, map)?
     // An older list could still name devices that were revoked before the ticket was made.
     if m.version < u64_le(ticket, 128) { fail Error.Expired }
-    let _ = Member.open(m, record, std.sys.Clock.wall().ns.to_u64(), 0)?
+    let ip = Member.open(m, record, std.sys.Clock.wall().ns.to_u64(), 0)?.device.ip
     replace_file("${dir}/admin.pub", admin)?
     replace_file("${dir}/member", record)?
     replace_file("${dir}/network.map", map)?
+    ip
 }
 
 // ---------------------------------------------------------------- tests
@@ -458,22 +440,21 @@ priv fn test_net() -> TestNet needs { Native } fails { Error } {
         name: "ci", wg: public_key(k.wg)?, id: device_id(Sig.MlDsa87.public(k.dsa)?.view_of())?,
         ed: take32(Sig.Ed25519.public(k.ed)?.view_of(), 0), expires: 1000, idle: 50, segments: 2,
     }
-    let devices: Vec<Device> = [
-        Device { name: "server", ip: 0x0a4d0001, wg: random_key()?, id: random_key()?, segments: ALL_SEGMENTS },
-        Device { name: "laptop", ip: 0x0a4d0002, wg: random_key()?, id: random_key()?, segments: ALL_SEGMENTS },
-        Device { name: "db", ip: 0x0a4d0003, wg: random_key()?, id: random_key()?, segments: 4 },
-    ]
-    TestNet { m: NetMap { root: [0u8; 32], count: 0, compact: false, version: 5, next_ip: 0x0a4d0004, name: "home", devices, tickets: [ticket], segments: ["main", "web", "db"], routes: [], isolated: 0, rules: [] }, k }
+    let devices: Vec<Device> = [test_device("server")?, test_device("laptop")?, test_device("db")?]
+    devices[2].segments = 4
+    TestNet { m: NetMap { root: [0u8; 32], count: 0, compact: false, version: 5, net: mesh_ip(0), name: "home", devices, tickets: [ticket], segments: ["main", "web", "db"], routes: [], isolated: 0, rules: [] }, k }
 }
 
-priv fn test_device(name: str, ip: u32) -> Device needs { Native } fails { Error } {
-    Device { name: name.clone(), ip, wg: random_key()?, id: random_key()?, segments: ALL_SEGMENTS }
+/// A device in the network of `test_net` with keys that nobody can use.
+priv fn test_device(name: str) -> Device needs { Native } fails { Error } {
+    let (wg, id) = (random_key()?, random_key()?)
+    Device { name: name.clone(), ip: device_ip(mesh_ip(0), wg, id)?, wg, id, segments: ALL_SEGMENTS }
 }
 
 test "a record holds only with its own ticket, unchanged and in time" {
     provide { Native } {
         let n = test_net()?
-        let d = test_device("job", 0x0a4d8001)?
+        let d = test_device("job")?
         let b = Member.sign(n.k, d)?
         let e = Member.open(n.m, b.view_of(), 999, 7)?
         // The segments come from the ticket, never from the device.
@@ -495,20 +476,16 @@ test "a record holds only with its own ticket, unchanged and in time" {
     }
 }
 
-test "a ticket cannot take the address, name or keys of an approved device" {
+test "a ticket cannot take the name or keys of an approved device" {
     provide { Native } {
         let n = test_net()?
-        for ip in [0x0a4d0002u32, 0x0a4d7fff, 0x0a4dfffe, 0x0a4dffff, 0x0a4e8001] {
-            let b = Member.sign(n.k, test_device("job", ip)?)?
-            assert (try Member.open(n.m, b.view_of(), 1, 0)).is_err()
-        }
-        let keys = test_device("job", 0x0a4d8001)?
+        let keys = test_device("job")?
         keys.wg = n.m.devices[2].wg
-        for d in [test_device("laptop", 0x0a4d8001)?, test_device("LAPtop", 0x0a4d8001)?, keys] {
+        for d in [test_device("laptop")?, test_device("LAPtop")?, keys] {
             let b = Member.sign(n.k, d)?
             assert (try Member.open(n.m, b.view_of(), 1, 0)).err() == .Some(Error.Usage)
         }
-        let weak = test_device("job", 0x0a4d8001)?
+        let weak = test_device("job")?
         weak.wg = [0u8; 32]
         assert (try Member.open(n.m, Member.sign(n.k, weak)?.view_of(), 1, 0)).err() == .Some(Error.Crypto)
     }
@@ -517,7 +494,7 @@ test "a ticket cannot take the address, name or keys of an approved device" {
 test "devices meet only in a shared segment, seen from both sides" {
     provide { Native } {
         let n = test_net()?
-        let b = Member.sign(n.k, test_device("job", 0x0a4d8001)?)?
+        let b = Member.sign(n.k, test_device("job")?)?
         let members: Vec<Member> = [Member.open(n.m, b.view_of(), 1, 0)?]
         let all: Vec<Device> = roster(n.m, members, n.m.devices[0])
         assert all.len() == 3
@@ -540,7 +517,7 @@ test "devices meet only in a shared segment, seen from both sides" {
 test "a membership ends with its ticket, after its idle time, and when the ticket is revoked" {
     provide { Native } {
         let n = test_net()?
-        let b = Member.sign(n.k, test_device("job", 0x0a4d8001)?)?
+        let b = Member.sign(n.k, test_device("job")?)?
         let members: Vec<Member> = [Member.open(n.m, b.view_of(), 1, 100)?]
         assert !prune(mut members, n.m, 999, 149, .None) && members.len() == 1
         n.m.tickets[0].segments = 4
@@ -560,33 +537,33 @@ test "a membership ends with its ticket, after its idle time, and when the ticke
     }
 }
 
-test "a member keeps its keys and address while it is known" {
+test "a member keeps its keys and name while it is known" {
     provide { Native } {
         let n = test_net()?
-        let first = test_device("job", 0x0a4d8001)?
+        let first = test_device("job")?
         let b = Member.sign(n.k, first)?
         let members: Vec<Member> = [Member.open(n.m, b.view_of(), 1, 0)?]
         let ticket = n.m.tickets[0].wg
         assert refusal(members, first, ticket) == 0
-        assert refusal(members, test_device("other", 0x0a4d8001)?, ticket) == REFUSED_ADDRESS
-        assert refusal(members, test_device("other", 0x0a4d8002)?, ticket) == 0
-        assert refusal(members, test_device("Job", 0x0a4d8002)?, ticket) == REFUSED_NAME
-        let copy = test_device("job", 0x0a4d8003)?
+        assert refusal(members, test_device("other")?, ticket) == 0
+        assert refusal(members, test_device("Job")?, ticket) == REFUSED_NAME
+        let copy = test_device("job")?
         copy.wg = first.wg
         assert refusal(members, copy, ticket) == REFUSED_NAME
         members[0].away = true
         assert refusal(members, copy, ticket) == REFUSED_NAME
-        assert refusal(members, test_device("job", 0x0a4d8001)?, ticket) == 0
+        assert refusal(members, test_device("job")?, ticket) == 0
     }
 }
 
-test "an away member returns with its own handshake, unless its address is taken" {
+test "an away member returns with its own handshake, unless its name is taken" {
     provide { Native } {
         let n = test_net()?
         let server = DeviceKey { wg: random_key()?, sign: random_key()? }
         let private = random_key()?
-        let d = test_device("job", 0x0a4d8001)?
+        let d = test_device("job")?
         d.wg = public_key(private)?
+        d.ip = device_ip(n.m.net, d.wg, d.id)?
         let members: Vec<Member> = [Member.open(n.m, Member.sign(n.k, d)?.view_of(), 1, 0)?]
         let hello = Initiator.start(private, public_key(server.wg)?, [0u8; 32], 7, 1)?
         let other = Initiator.start(random_key()?, public_key(server.wg)?, [0u8; 32], 7, 1)?
@@ -596,7 +573,7 @@ test "an away member returns with its own handshake, unless its address is taken
         assert !welcome_back(mut members, n.m, server, hello.message.view_of(), 1000, 5)?
         assert welcome_back(mut members, n.m, server, hello.message.view_of(), 1, 5)? && !members[0].away && members[0].last == 5
         members[0].away = true
-        members.push(Member.open(n.m, Member.sign(n.k, test_device("new", 0x0a4d8001)?)?.view_of(), 1, 0)?)
+        members.push(Member.open(n.m, Member.sign(n.k, test_device("job")?)?.view_of(), 1, 0)?)
         assert (try welcome_back(mut members, n.m, server, hello.message.view_of(), 1, 5)).is_err()
     }
 }

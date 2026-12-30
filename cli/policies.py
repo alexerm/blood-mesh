@@ -546,9 +546,9 @@ class Store:
                     ):
                         raise RuntimeError("Could not issue ticket")
                     ticket = path.read_bytes()
-                    if len(ticket) != 148:
+                    if len(ticket) != 144:
                         raise RuntimeError("Invalid ticket")
-                    deadline = int.from_bytes(ticket[140:], "little") / 1e9
+                    deadline = int.from_bytes(ticket[136:], "little") / 1e9
                     self.publish()
                     if time.time() >= deadline:
                         raise RuntimeError("Ticket expired during publication")

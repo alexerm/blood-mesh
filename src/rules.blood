@@ -7,9 +7,10 @@
 namespace mesh
 
 priv const ICMP: u8 = 1
+priv const ICMP6: u8 = 58
 priv const TCP: u8 = 6
 priv const UDP: u8 = 17
-priv const RULE_LEN: u64 = 14
+priv const RULE_LEN: u64 = 26
 /// How long after the last UDP packet of this device an answer may still come in.
 priv const FLOW_LIFE: u64 = 180000 * MS
 priv const MAX_FLOWS: u64 = 4096
@@ -21,21 +22,24 @@ pub struct Rule { pub from: u32, pub to: Range, pub kind: u8, pub first: u16, pu
 
 /// A TCP or UDP exchange that this device opened, as its answers show it.
 @derive(Eq, Hash, Copy)
-pub struct Flow { kind: u8, from: u32, to: u32, source: u16, target: u16 }
+pub struct Flow { kind: u8, from: Ip, to: Ip, source: u16, target: u16 }
 
 /// The addresses and ports of a packet. `opens` marks the packet that starts a TCP connection.
 @derive(Copy)
-priv struct Head { from: u32, to: u32, kind: u8, source: u16, target: u16, opens: bool, body: u64 }
+priv struct Head { from: Ip, to: Ip, kind: u8, source: u16, target: u16, opens: bool, body: u64 }
 
-/// Reads the headers of a packet. A `quoted` one is inside an ICMP error, cut off after 8 bytes of its body.
-/// Fragments give none: only the first has ports, and tunnels carry whole packets.
-priv fn head(p: [u8], quoted: bool) -> Option<Head> {
-    if p.len < 20 || p[0] >> 4 != 4 || std.bytes.load_u16_be(p, 6) & 0x3fff != 0 { return .None }
-    let body = (p[0] & 15).to_u64() * 4
-    let kind = p[9]
-    if body < 20 || p.len < body + (if kind == TCP && !quoted { 20u64 } else { 8 }) { return .None }
+/// Reads the headers of a packet between two devices. A `quoted` one is inside an ICMP error, cut off after 8
+/// bytes of its body. Fragments and packets with IPv6 extension headers give none or a kind that no rule
+/// opens: only the first fragment has ports, and tunnels carry whole packets.
+priv fn head(p: [u8], ends: Ends, quoted: bool) -> Option<Head> {
+    let (from, to) = packet_ends(p) ?? return .None
+    let four = p[0] >> 4 == 4
+    if four && std.bytes.load_u16_be(p, 6) & 0x3fff != 0 { return .None }
+    let body = if four { (p[0] & 15).to_u64() * 4 } else { IP6_HEADER }
+    let kind = if four { p[9] } else { p[6] }
+    if body < 20 || p.len < body + (if kind == TCP && !quoted { 20u64 } else { 8 }) || kind == (if four { ICMP6 } else { ICMP }) { return .None }
     .Some(Head {
-        from: u32_be(p, 12), to: u32_be(p, 16), kind, source: std.bytes.load_u16_be(p, body), target: std.bytes.load_u16_be(p, body + 2),
+        from: ends.real(from), to: ends.real(to), kind, source: std.bytes.load_u16_be(p, body), target: std.bytes.load_u16_be(p, body + 2),
         opens: kind == TCP && !quoted && p[body + 13] & 0x12 == 2, body,
     })
 }
@@ -46,13 +50,13 @@ pub fn NetMap.shares(m: NetMap, a: u64, b: u64) -> bool { a & b & (m.isolated ^ 
 pub fn Rule.starts(r: Rule, segments: u64) -> bool { (segments >> r.from) & 1 == 1 }
 
 /// Whether a rule lets a device with these segments open connections to `ip` on this port.
-pub fn NetMap.allows(m: NetMap, segments: u64, ip: u32, kind: u8, port: u16) -> bool {
+pub fn NetMap.allows(m: NetMap, segments: u64, ip: Ip, kind: u8, port: u16) -> bool {
     for r in m.rules { if r.kind == kind && port >= r.first && port <= r.last && r.starts(segments) && r.to.has(ip) { return true } }
     false
 }
 
 /// Whether a rule lets a device with these segments open connections to any port of `ip`.
-pub fn NetMap.allows_some(m: NetMap, segments: u64, ip: u32) -> bool {
+pub fn NetMap.allows_some(m: NetMap, segments: u64, ip: Ip) -> bool {
     for r in m.rules { if r.starts(segments) && r.to.has(ip) { return true } }
     false
 }
@@ -84,23 +88,24 @@ pub fn NetMap.uses(m: NetMap, own: Device, via: Device, r: Route) -> bool {
 
 /// Whether this device takes the packet `p` from a device with the segments `peer`. The addresses were checked
 /// before. TCP and UDP replies must match an exchange this device started.
-pub fn NetMap.admits(m: NetMap, own: u64, peer: u64, p: [u8], flows: Map<Flow, u64>, now: u64) -> bool {
+pub fn NetMap.admits(m: NetMap, own: u64, peer: u64, ends: Ends, p: [u8], flows: Map<Flow, u64>, now: u64) -> bool {
     if m.shares(own, peer) { return true }
-    let h = head(p, false) ?? return false
+    let h = head(p, ends, false) ?? return false
     if h.kind == TCP || h.kind == UDP {
         if m.allows(peer, h.to, h.kind, h.target) { return true }
         if h.opens || !m.allows(own, h.from, h.kind, h.source) { return false }
         let last = flows.get(Flow { kind: h.kind, from: h.from, to: h.to, source: h.source, target: h.target }) ?? return false
         return now - last < lifetime(h.kind)
     }
-    if h.kind != ICMP { return false }
+    if h.kind != ICMP && h.kind != ICMP6 { return false }
     let kind = p[h.body]
+    let six = h.kind == ICMP6
     // A ping works wherever some port is open.
-    if kind == 8 { return m.allows_some(peer, h.to) }
-    if kind == 0 { return m.allows_some(own, h.from) }
-    if kind != 3 && kind != 11 && kind != 12 { return false }
+    if kind == (if six { 128u8 } else { 8 }) { return m.allows_some(peer, h.to) }
+    if kind == (if six { 129u8 } else { 0 }) { return m.allows_some(own, h.from) }
+    if !(if six { kind >= 1 && kind <= 4 } else { kind == 3 || kind == 11 || kind == 12 }) { return false }
     // An error about a packet this device sent, to open a connection or to answer on one.
-    let q = head(p[h.body + 8..p.len], true) ?? return false
+    let q = head(p[h.body + 8..p.len], ends, true) ?? return false
     q.from == h.to && (m.allows(own, q.to, q.kind, q.target) || m.allows(peer, q.from, q.kind, q.source))
 }
 
@@ -108,8 +113,8 @@ pub fn NetMap.admits(m: NetMap, own: u64, peer: u64, p: [u8], flows: Map<Flow, u
 priv fn lifetime(kind: u8) -> u64 { if kind == TCP { 86400000 * MS } else { FLOW_LIFE } }
 
 /// Only an outbound SYN starts a TCP exchange. Later packets refresh its idle timer.
-priv fn note_flow(mut flows: Map<Flow, u64>, m: NetMap, own: u64, p: [u8], now: u64) {
-    let h = head(p, false) ?? return
+priv fn note_flow(mut flows: Map<Flow, u64>, m: NetMap, own: u64, ends: Ends, p: [u8], now: u64) {
+    let h = head(p, ends, false) ?? return
     if (h.kind != UDP && h.kind != TCP) || !m.allows(own, h.to, h.kind, h.target) { return }
     let f = Flow { kind: h.kind, from: h.to, to: h.from, source: h.target, target: h.source }
     if h.kind == TCP && !h.opens {
@@ -162,7 +167,7 @@ priv fn parse_ports(list: str, from: u32, to: Range) -> Vec<Rule> fails { Error 
 
 /// Whether `to` is an approved device or lies in an approved network behind one.
 pub fn NetMap.has_target(m: NetMap, to: Range) -> bool {
-    for i in 1..m.devices.len() { if to.bits == 32 && to.net == m.devices[i].ip { return true } }
+    for i in 1..m.devices.len() { if to.bits == 128 && to.net == m.devices[i].ip { return true } }
     for r in m.routes { if r.kind != ROUTE_EXIT && r.range.bits <= to.bits && r.range.has(to.net) { return true } }
     false
 }
@@ -183,8 +188,8 @@ pub fn NetMap.segment(m: NetMap, name: str) -> Option<u32> {
 /// Replaces the ports that devices in `segment` may open on `target`. `none` closes them.
 priv fn set_rule(mut m: NetMap, segment: str, target: str, ports: str) fails { Error } {
     let from = m.segment(segment) ?? fail .Usage
-    let to = Range { net: 0, bits: 0 }
-    for i in 1..m.devices.len() { if m.devices[i].name == target { to = Range.of(m.devices[i].ip, 32) } }
+    let to = ANYWHERE
+    for i in 1..m.devices.len() { if m.devices[i].name == target { to = Range.of(m.devices[i].ip, 128) } }
     if to.bits == 0 { to = parse_range(if target.contains("/") { target.clone() } else { "${target}/32" })? }
     if ports != "none" && !m.has_target(to) { fail .Usage }
     let added: Vec<Rule> = if ports == "none" { [] } else { parse_ports(ports, from, to)? }
@@ -214,25 +219,31 @@ priv fn admin_isolate(dir: str, name: str, on: bool) needs { Native, std.sys.Fs,
 
 // ---------------------------------------------------------------- tests
 
-priv const JOB: u32 = 0x0a4d8001
-priv const DB: u32 = 0x0a4d0003
-priv const PRINTER: u32 = 0xc0a80a09
+priv const JOB: Ip = Ip { hi: 0xfd00000000000000, lo: 0x8001 }
+priv const DB: Ip = Ip { hi: 0xfd00000000000000, lo: 3 }
+priv const PRINTER: Ip = Ip { hi: 0, lo: 0xffffc0a80a09 }
+priv const ENDS: Ends = Ends { own: DB, peer: JOB }
+
+priv fn after(ip: Ip) -> Ip { Ip { hi: ip.hi, lo: ip.lo + 1 } }
 
 /// Jobs in the isolated segment web may open tcp/5432 and udp/53 on db, and tcp/80 on a printer behind it.
 priv fn rules_net() -> NetMap needs { Native } fails { Error } {
     let m = test_net()?.m
+    m.devices[2].ip = DB
     m.isolated = 2
-    m.routes.push(Route { name: "office", kind: ROUTE_LAN, via: DB, range: Range { net: 0xc0a80a00, bits: 24 } })
+    m.routes.push(Route { name: "office", kind: ROUTE_LAN, via: DB, range: Range.four(0xc0a80a00, 24) })
     set_rule(mut m, "web", "db", "tcp/5432,udp/53")?
     set_rule(mut m, "web", "192.168.10.9", "tcp/80")?
     m
 }
 
-/// A TCP packet with these flags, a UDP packet, or an ICMP message of type `flags`.
-priv fn probe(kind: u8, from: u32, source: u16, to: u32, target: u16, flags: u8) -> std.bytes.Bytes {
+/// A TCP packet with these flags, a UDP packet, or an ICMP message of type `flags`. It is IPv4 when `four` is set or
+/// one side is an IPv4 address, and then the two devices have their stand-ins.
+priv fn packet(four: bool, kind: u8, from: Ip, source: u16, to: Ip, target: u16, flags: u8) -> std.bytes.Bytes {
+    let v4 = four || from.is_four() || to.is_four()
     let b = std.bytes.Bytes.new()
     if kind == ICMP {
-        b.push_byte(flags)
+        b.push_byte(if v4 { flags } else if flags == 8 { 128u8 } else if flags == 0 { 129u8 } else { 137u8 })
         b.push_byte(0)
         b.push_u16_be(0)
         b.push_u32_be(1)
@@ -248,7 +259,21 @@ priv fn probe(kind: u8, from: u32, source: u16, to: u32, target: u16, flags: u8)
         b.push_u16_be(1000)
         b.push_u32_be(0)
     }
-    test_packet(from, to, kind, 0, 0x4000, true, b.view_of())
+    if v4 { test_packet(outside(from), outside(to), kind, 0, 0x4000, true, b.view_of()) } else { test_packet6(from, to, if kind == ICMP { ICMP6 } else { kind }, b.view_of()) }
+}
+
+priv fn outside(ip: Ip) -> u32 { if ip.is_four() { ip.v4() } else { ENDS.stand_in(ip) } }
+
+priv fn probe(kind: u8, from: Ip, source: u16, to: Ip, target: u16, flags: u8) -> std.bytes.Bytes { packet(false, kind, from, source, to, target, flags) }
+
+/// An ICMP error about `sent`, of the IPv4 type `kind` or what IPv6 has for it. The quote ends 8 bytes after the
+/// headers, or one byte before that.
+priv fn about(from: Ip, to: Ip, kind: u8, sent: std.bytes.Bytes, whole: bool) -> std.bytes.Bytes {
+    let cut = if whole { 0u64 } else { 1 }
+    if sent.view_of()[0] >> 4 == 4 { return test_error(outside(from), outside(to), kind, sent, 28 - cut) }
+    let b = test_body(if kind == 3 { 1u8 } else if kind == 11 { 3 } else if kind == 12 { 4 } else { 137 }, 8, 0)
+    b.push_bytes(sent.view_of()[0..48 - cut])
+    test_packet6(from, to, ICMP6, b.view_of())
 }
 
 test "a rule opens its ports in one direction and nothing else" {
@@ -256,51 +281,56 @@ test "a rule opens its ports in one direction and nothing else" {
         let m = rules_net()?
         let flows: Map<Flow, u64> = Map.new<Flow, u64>()
         let (job, db) = (2u64, 4u64)
-        note_flow(mut flows, m, job, probe(TCP, JOB, 4000, DB, 5432, 2).view_of(), 4)
-        note_flow(mut flows, m, job, probe(TCP, JOB, 4000, PRINTER, 80, 2).view_of(), 4)
+        note_flow(mut flows, m, job, ENDS, probe(TCP, JOB, 4000, DB, 5432, 2).view_of(), 4)
+        note_flow(mut flows, m, job, ENDS, probe(TCP, JOB, 4000, PRINTER, 80, 2).view_of(), 4)
         // (what arrives, whether at db from the job, whether at the job from db)
         for c in [
-            (probe(TCP, JOB, 4000, DB, 5432, 2), true, false),
-            (probe(TCP, JOB, 4000, DB, 5432, 0x10), true, false),
-            (probe(TCP, JOB, 4000, DB, 5433, 2), false, false),
-            (probe(TCP, JOB, 5432, DB, 22, 2), false, false),
-            (probe(TCP, JOB, 5432, DB, 22, 0x10), false, false),
-            (probe(UDP, JOB, 4000, DB, 53, 0), true, false),
-            (probe(UDP, JOB, 4000, DB, 5432, 0), false, false),
-            (probe(TCP, JOB, 4000, DB, 53, 2), false, false),
-            (probe(TCP, JOB, 4000, PRINTER, 80, 2), true, false),
-            (probe(TCP, JOB, 4000, PRINTER, 5432, 2), false, false),
-            (probe(TCP, JOB, 4000, PRINTER + 1, 80, 2), false, false),
-            (probe(ICMP, JOB, 0, DB, 0, 8), true, false),
-            (probe(ICMP, JOB, 0, PRINTER, 0, 8), true, false),
-            (probe(ICMP, JOB, 0, PRINTER + 1, 0, 8), false, false),
-            (probe(ICMP, JOB, 0, DB, 0, 5), false, false),
+            (TCP, JOB, 4000u16, DB, 5432u16, 2u8, true, false),
+            (TCP, JOB, 4000, DB, 5432, 0x10, true, false),
+            (TCP, JOB, 4000, DB, 5433, 2, false, false),
+            (TCP, JOB, 5432, DB, 22, 2, false, false),
+            (TCP, JOB, 5432, DB, 22, 0x10, false, false),
+            (UDP, JOB, 4000, DB, 53, 0, true, false),
+            (UDP, JOB, 4000, DB, 5432, 0, false, false),
+            (TCP, JOB, 4000, DB, 53, 2, false, false),
+            (TCP, JOB, 4000, PRINTER, 80, 2, true, false),
+            (TCP, JOB, 4000, PRINTER, 5432, 2, false, false),
+            (TCP, JOB, 4000, after(PRINTER), 80, 2, false, false),
+            (ICMP, JOB, 0, DB, 0, 8, true, false),
+            (ICMP, JOB, 0, PRINTER, 0, 8, true, false),
+            (ICMP, JOB, 0, after(PRINTER), 0, 8, false, false),
+            (ICMP, JOB, 0, DB, 0, 5, false, false),
             // Between two jobs with the same ticket.
-            (probe(TCP, JOB, 4000, JOB + 1, 5432, 2), false, false),
-            (probe(TCP, JOB, 5432, JOB + 1, 4000, 0x10), false, false),
-            (probe(UDP, JOB, 53, JOB + 1, 53, 0), false, false),
-            (probe(ICMP, JOB, 0, JOB + 1, 0, 8), false, false),
+            (TCP, JOB, 4000, after(JOB), 5432, 2, false, false),
+            (TCP, JOB, 5432, after(JOB), 4000, 0x10, false, false),
+            (UDP, JOB, 53, after(JOB), 53, 0, false, false),
+            (ICMP, JOB, 0, after(JOB), 0, 8, false, false),
             // From db: answers only.
-            (probe(TCP, DB, 5432, JOB, 4000, 0x12), false, true),
-            (probe(TCP, DB, 5432, JOB, 4000, 0x10), false, true),
-            (probe(TCP, DB, 5432, JOB, 4000, 4), false, true),
-            (probe(TCP, DB, 5432, JOB, 22, 2), false, false),
-            (probe(TCP, DB, 5432, JOB, 22, 0xc2), false, false),
-            (probe(TCP, DB, 22, JOB, 4000, 0x12), false, false),
-            (probe(TCP, PRINTER, 80, JOB, 4000, 0x12), false, true),
-            (probe(TCP, PRINTER, 5432, JOB, 4000, 0x12), false, false),
-            (probe(UDP, DB, 53, JOB, 4000, 0), false, false),
-            (probe(ICMP, DB, 0, JOB, 0, 0), false, true),
-            (probe(ICMP, DB, 0, JOB, 0, 8), false, false),
-            (test_packet(JOB, DB, 47, 0, 0, true, b"12345678901234567890"), false, false),
+            (TCP, DB, 5432, JOB, 4000, 0x12, false, true),
+            (TCP, DB, 5432, JOB, 4000, 0x10, false, true),
+            (TCP, DB, 5432, JOB, 4000, 4, false, true),
+            (TCP, DB, 5432, JOB, 22, 2, false, false),
+            (TCP, DB, 5432, JOB, 22, 0xc2, false, false),
+            (TCP, DB, 22, JOB, 4000, 0x12, false, false),
+            (TCP, PRINTER, 80, JOB, 4000, 0x12, false, true),
+            (TCP, PRINTER, 5432, JOB, 4000, 0x12, false, false),
+            (UDP, DB, 53, JOB, 4000, 0, false, false),
+            (ICMP, DB, 0, JOB, 0, 0, false, true),
+            (ICMP, DB, 0, JOB, 0, 8, false, false),
         ] {
-            let (p, at_db, at_job) = c
-            assert m.admits(db, job, p.view_of(), flows, 5) == at_db
-            assert m.admits(job, db, p.view_of(), flows, 5) == at_job
+            let (kind, from, source, to, target, flags, at_db, at_job) = c
+            for four in [false, true] {
+                let p = packet(four, kind, from, source, to, target, flags)
+                assert m.admits(db, job, ENDS, p.view_of(), flows, 5) == at_db
+                assert m.admits(job, db, Ends { own: JOB, peer: DB }, p.view_of(), flows, 5) == at_job
 
-            // In a segment that both share and that is open, everything passes.
-            assert m.admits(db, db | job, p.view_of(), flows, 5)
+                // In a segment that both share and that is open, everything passes.
+                assert m.admits(db, db | job, ENDS, p.view_of(), flows, 5)
+            }
         }
+        // Another protocol, and an ICMP message of the other address family.
+        for kind in [47u8, 44, ICMP] { assert !m.admits(db, job, ENDS, test_packet6(JOB, DB, kind, b"12345678901234567890").view_of(), flows, 5) }
+        for kind in [47u8, ICMP6] { assert !m.admits(db, job, ENDS, test_packet(HIGH_END, LOW_END, kind, 0, 0, true, b"12345678901234567890").view_of(), flows, 5) }
     }
 }
 
@@ -309,14 +339,14 @@ test "TCP replies require an outbound connection on the same ports and protocol"
         let m = rules_net()?
         set_rule(mut m, "web", "db", "tcp/5432,udp/5432")?
         let flows: Map<Flow, u64> = Map.new<Flow, u64>()
-        note_flow(mut flows, m, 2, probe(UDP, JOB, 4000, DB, 5432, 0).view_of(), 1)
+        note_flow(mut flows, m, 2, ENDS, probe(UDP, JOB, 4000, DB, 5432, 0).view_of(), 1)
         for flags in [0x12u8, 0x10, 4] {
-            assert !m.admits(2, 4, probe(TCP, DB, 5432, JOB, 4000, flags).view_of(), flows, 2)
+            assert !m.admits(2, 4, ENDS, probe(TCP, DB, 5432, JOB, 4000, flags).view_of(), flows, 2)
         }
-        note_flow(mut flows, m, 2, probe(TCP, JOB, 4000, DB, 5432, 2).view_of(), 3)
-        assert m.admits(2, 4, probe(TCP, DB, 5432, JOB, 4000, 0x12).view_of(), flows, 4)
-        assert !m.admits(2, 4, probe(TCP, DB, 5432, JOB, 4001, 0x10).view_of(), flows, 4)
-        assert !m.admits(2, 4, probe(TCP, DB, 5432, JOB, 4000, 2).view_of(), flows, 4)
+        note_flow(mut flows, m, 2, ENDS, probe(TCP, JOB, 4000, DB, 5432, 2).view_of(), 3)
+        assert m.admits(2, 4, ENDS, probe(TCP, DB, 5432, JOB, 4000, 0x12).view_of(), flows, 4)
+        assert !m.admits(2, 4, ENDS, probe(TCP, DB, 5432, JOB, 4001, 0x10).view_of(), flows, 4)
+        assert !m.admits(2, 4, ENDS, probe(TCP, DB, 5432, JOB, 4000, 2).view_of(), flows, 4)
     }
 }
 
@@ -325,21 +355,21 @@ test "a UDP answer comes in only after a question, and for a limited time" {
         let m = rules_net()?
         let flows: Map<Flow, u64> = Map.new<Flow, u64>()
         let answer = probe(UDP, DB, 53, JOB, 4000, 0)
-        note_flow(mut flows, m, 2, probe(UDP, JOB, 4000, DB, 54, 0).view_of(), 7)
-        note_flow(mut flows, m, 2, probe(TCP, JOB, 4000, DB, 5432, 0x10).view_of(), 7)
+        note_flow(mut flows, m, 2, ENDS, probe(UDP, JOB, 4000, DB, 54, 0).view_of(), 7)
+        note_flow(mut flows, m, 2, ENDS, probe(TCP, JOB, 4000, DB, 5432, 0x10).view_of(), 7)
         assert flows.len() == 0
-        assert !m.admits(2, 4, answer.view_of(), flows, 7)
-        note_flow(mut flows, m, 2, probe(UDP, JOB, 4000, DB, 53, 0).view_of(), 7)
-        assert m.admits(2, 4, answer.view_of(), flows, 7 + FLOW_LIFE - 1)
-        assert !m.admits(2, 4, answer.view_of(), flows, 7 + FLOW_LIFE)
-        assert !m.admits(2, 4, probe(UDP, DB, 53, JOB, 4001, 0).view_of(), flows, 8)
-        assert !m.admits(2, 4, probe(UDP, DB, 54, JOB, 4000, 0).view_of(), flows, 8)
+        assert !m.admits(2, 4, ENDS, answer.view_of(), flows, 7)
+        note_flow(mut flows, m, 2, ENDS, probe(UDP, JOB, 4000, DB, 53, 0).view_of(), 7)
+        assert m.admits(2, 4, ENDS, answer.view_of(), flows, 7 + FLOW_LIFE - 1)
+        assert !m.admits(2, 4, ENDS, answer.view_of(), flows, 7 + FLOW_LIFE)
+        assert !m.admits(2, 4, ENDS, probe(UDP, DB, 53, JOB, 4001, 0).view_of(), flows, 8)
+        assert !m.admits(2, 4, ENDS, probe(UDP, DB, 54, JOB, 4000, 0).view_of(), flows, 8)
         // The end of the rule ends the exchange.
         set_rule(mut m, "web", "db", "tcp/5432")?
-        assert !m.admits(2, 4, answer.view_of(), flows, 8)
+        assert !m.admits(2, 4, ENDS, answer.view_of(), flows, 8)
         // The table stays small, and old entries make room first.
         set_rule(mut m, "web", "db", "udp/53")?
-        for i in 0..MAX_FLOWS + 5 { note_flow(mut flows, m, 2, probe(UDP, JOB, (10000 + i).to_u16(), DB, 53, 0).view_of(), 7 + FLOW_LIFE) }
+        for i in 0..MAX_FLOWS + 5 { note_flow(mut flows, m, 2, ENDS, probe(UDP, JOB, (10000 + i).to_u16(), DB, 53, 0).view_of(), 7 + FLOW_LIFE) }
         assert flows.len() == MAX_FLOWS && !flows.contains(Flow { kind: UDP, from: DB, to: JOB, source: 53, target: 4000 })
     }
 }
@@ -349,21 +379,24 @@ test "ICMP errors pass only about packets of an open port" {
         let m = rules_net()?
         let flows: Map<Flow, u64> = Map.new<Flow, u64>()
         for c in [
-            (probe(TCP, JOB, 4000, DB, 5432, 2), true),
-            (probe(TCP, JOB, 4000, DB, 22, 2), false),
-            (probe(TCP, JOB, 4000, PRINTER, 80, 2), true),
-            (probe(TCP, DB, 4000, DB, 5432, 2), false),
+            (TCP, JOB, 4000u16, DB, 5432u16, 2u8, true),
+            (TCP, JOB, 4000, DB, 22, 2, false),
+            (TCP, JOB, 4000, PRINTER, 80, 2, true),
+            (TCP, DB, 4000, DB, 5432, 2, false),
         ] {
-            let (sent, passes) = c
-            for kind in [3u8, 11, 12, 5] {
-                let e = test_error(DB, JOB, kind, sent, 28)
-                assert m.admits(2, 4, e.view_of(), flows, 5) == (passes && kind != 5)
+            let (proto, from, source, to, target, flags, passes) = c
+            for four in [false, true] {
+                let sent = packet(four, proto, from, source, to, target, flags)
+                for kind in [3u8, 11, 12, 5] {
+                    let e = about(DB, JOB, kind, sent, true)
+                    assert m.admits(2, 4, ENDS, e.view_of(), flows, 5) == (passes && kind != 5)
+                }
+                assert !m.admits(2, 4, ENDS, about(DB, JOB, 3, sent, false).view_of(), flows, 5)
             }
-            assert !m.admits(2, 4, test_error(DB, JOB, 3, sent, 27).view_of(), flows, 5)
         }
         // The job tells db that an answer did not fit.
-        assert m.admits(4, 2, test_error(JOB, DB, 3, probe(TCP, DB, 5432, JOB, 4000, 0x10), 28).view_of(), flows, 5)
-        assert !m.admits(4, 2, test_error(JOB, DB, 3, probe(TCP, DB, 22, JOB, 4000, 0x10), 28).view_of(), flows, 5)
+        assert m.admits(4, 2, ENDS, about(JOB, DB, 3, probe(TCP, DB, 5432, JOB, 4000, 0x10), true).view_of(), flows, 5)
+        assert !m.admits(4, 2, ENDS, about(JOB, DB, 3, probe(TCP, DB, 22, JOB, 4000, 0x10), true).view_of(), flows, 5)
     }
 }
 
@@ -371,18 +404,20 @@ test "fragments and cut packets do not pass a rule" {
     provide { Native } {
         let m = rules_net()?
         let flows: Map<Flow, u64> = Map.new<Flow, u64>()
-        let whole = probe(TCP, JOB, 4000, DB, 5432, 2)
-        for n in 0..whole.len() { assert !m.admits(4, 2, whole.view_of()[0..n], flows, 5) }
+        let six = probe(TCP, JOB, 4000, DB, 5432, 2)
+        for n in 0..six.len() { assert !m.admits(4, 2, ENDS, six.view_of()[0..n], flows, 5) }
+        let whole = packet(true, TCP, JOB, 4000, DB, 5432, 2)
+        for n in 0..whole.len() { assert !m.admits(4, 2, ENDS, whole.view_of()[0..n], flows, 5) }
         for part in [0x2000u16, 0x2001, 0x0001, 0x1fff] {
             let p = whole.clone()
             put_u16(mut p, 6, part)
-            assert !m.admits(4, 2, p.view_of(), flows, 5)
+            assert !m.admits(4, 2, ENDS, p.view_of(), flows, 5)
         }
         for first in [0x44u8, 0x4f, 0x65] {
             let p = whole.clone()
             let s = p.slice_mut(0, 1)
             s[0] = first
-            assert !m.admits(4, 2, p.view_of(), flows, 5)
+            assert !m.admits(4, 2, ENDS, p.view_of(), flows, 5)
         }
     }
 }
@@ -390,10 +425,11 @@ test "fragments and cut packets do not pass a rule" {
 test "who gets a tunnel, and which networks a device uses" {
     provide { Native } {
         let m = rules_net()?
-        let job = test_device("job", JOB)?
+        let job = test_device("job")?
+        job.ip = JOB
         job.segments = 2
         let twin = job.clone()
-        twin.ip = JOB + 1
+        twin.ip = after(JOB)
         let (server, laptop, db) = (m.devices[0].clone(), m.devices[1].clone(), m.devices[2].clone())
         assert m.meets(job, db) && m.meets(db, job) && m.meets(job, server) && m.meets(server, job) && m.meets(laptop, db)
         // An isolated segment also keeps out the devices that are in every segment.
@@ -402,7 +438,7 @@ test "who gets a tunnel, and which networks a device uses" {
         // A rule for the gateway alone does not lead into the network behind it.
         set_rule(mut m, "web", "192.168.10.9", "none")?
         assert m.meets(job, db) && !m.uses(job, db, m.routes[0]) && m.uses(laptop, db, m.routes[0])
-        assert !m.uses(job, db, Route { name: "exit", kind: ROUTE_EXIT, via: DB, range: Range { net: 0, bits: 0 } })
+        assert !m.uses(job, db, Route { name: "exit", kind: ROUTE_EXIT, via: DB, range: ANYWHERE })
         // A rule for the network alone is enough to reach its gateway.
         set_rule(mut m, "web", "db", "none")?
         assert !m.meets(job, db)
@@ -410,7 +446,7 @@ test "who gets a tunnel, and which networks a device uses" {
         assert m.meets(db, job) && m.uses(job, db, m.routes[0]) && !m.allows_some(2, DB)
         // A bridge that may open connections to this device brings in devices of the other mesh, so the answers need its route.
         laptop.segments = 1
-        m.routes.push(Route { name: "work", kind: ROUTE_MESH, via: DB, range: Range { net: 0x0a580000, bits: 16 } })
+        m.routes.push(Route { name: "work", kind: ROUTE_MESH, via: DB, range: parse_range("fd12:3456:789a::/48")? })
         assert !m.meets(laptop, db) && !m.uses(laptop, db, m.routes[1])
         set_rule(mut m, "db", "laptop", "tcp/22")?
         assert m.meets(laptop, db) && m.uses(laptop, db, m.routes[1]) && !m.uses(laptop, db, m.routes[0])
@@ -433,7 +469,7 @@ test "rules as text" {
         for bad in ["", "tcp", "tcp/", "tcp/0", "tcp/65536", "tcp/9-8", "tcp/1-2-3", "icmp/1", "tcp/22,", "5432", "tcp/-1"] {
             assert (try set_rule(mut m, "web", "db", bad)).is_err()
         }
-        for bad in [("new", "db"), ("web", "server"), ("web", "nobody"), ("web", "192.168.11.1"), ("web", "192.168.0.0/16"), ("web", "10.77.0.0/16"), ("all", "db")] {
+        for bad in [("new", "db"), ("web", "server"), ("web", "nobody"), ("web", "192.168.11.1"), ("web", "192.168.0.0/16"), ("web", "fd00::/48"), ("all", "db")] {
             let (segment, target) = bad
             assert (try set_rule(mut m, segment, target, "tcp/1")).is_err()
         }

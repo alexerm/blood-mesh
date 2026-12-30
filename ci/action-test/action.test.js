@@ -20,7 +20,7 @@ function fixture() {
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-secret',
     INPUT_BROKER_URL: 'https://broker.example', INPUT_AUDIENCE: 'audience /?',
     INPUT_MESH_PATH: '/trusted/mesh', INPUT_SERVER: '192.0.2.1:51820',
-    INPUT_DEVICE_NAME: 'job-123', INPUT_TARGET_HOST: '10.77.0.2', INPUT_TARGET_PORT: '5432',
+    INPUT_DEVICE_NAME: 'job-123', INPUT_TARGET_HOST: 'db.home.mesh', INPUT_TARGET_PORT: '5432',
   };
   const calls = [];
   const io = {
@@ -76,7 +76,7 @@ test('obtains OIDC with the audience, sends raw ticket to mesh, verifies TCP and
   const started = f.calls.find(c => c[0] === 'start');
   assert.equal(started[1], 'sudo');
   assert.deepEqual(started[2].slice(7), ['/trusted/mesh', 'up', path.join(dir(f), 'device'), '192.0.2.1:51820', 'mesh0']);
-  assert.deepEqual(f.calls.at(-1), ['connect', '10.77.0.2', 5432]);
+  assert.deepEqual(f.calls.at(-1), ['connect', 'db.home.mesh', 5432]);
   assert.equal(fs.existsSync(path.join(dir(f), 'ticket')), false);
   await cleanup(dir(f), f.io);
   assert.equal(fs.existsSync(dir(f)), false);
@@ -124,7 +124,7 @@ for (const ready of [true, false]) test('rootless waits for gateway refresh, rea
   f.io.request = async (url, opts) => {
     if (url.pathname !== '/v1/join') return request(url, opts);
     assert.equal(opts.headers['X-Mesh-Apps'], 'bb'.repeat(32));
-    return Buffer.from(JSON.stringify({ticket: Buffer.alloc(148).toString('base64'),
+    return Buffer.from(JSON.stringify({ticket: Buffer.alloc(144).toString('base64'),
       profile: profile.toString('base64'), signature: signature.toString('base64')}));
   };
   f.io.start = () => assert.fail('unexpected privileged launcher');

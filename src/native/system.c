@@ -39,16 +39,23 @@
 #endif
 
 enum { TEXT = 65536, LINES = 1024, MTU = 1280, SECONDS = 20 };
-enum { NAT = 1, PLAIN, EXIT };
+enum { NAT = 1, EXIT };
 
 struct range { uint32_t net, bits; };
 struct forward { struct range from, to; uint32_t kind; };
+/* The first 48 bits of the addresses of a mesh. */
+struct net6 { uint8_t b[6]; };
+struct forward6 { struct net6 from, to; };
 /* What the text asks for, or what is applied now. */
 struct state {
   uint32_t address, exit, dns;
+  uint8_t address6[16]; /* zeros for none */
   size_t routes, forwards;
   struct range route[LINES];
   struct forward forward[LINES];
+  size_t routes6, forwards6;
+  struct net6 route6[LINES];
+  struct forward6 forward6[LINES];
   char names[TEXT];
 };
 
@@ -90,6 +97,8 @@ static char *text(const char *format, ...) {
 static char *ip_text(uint32_t ip) { return text("%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); }
 static char *range_text(struct range r) { return text("%s/%u", ip_text(r.net), r.bits); }
 
+static char *net6_text(struct net6 n) { return text("%x:%x:%x::/48", n.b[0] << 8 | n.b[1], n.b[2] << 8 | n.b[3], n.b[4] << 8 | n.b[5]); }
+
 /* ---- Reading the wanted state ---- */
 
 static int eat(const char **s, const char *word) {
@@ -124,6 +133,21 @@ static int range(const char **s, struct range *r) {
   return address(s, &r->net) && eat(s, "/") && number(s, 32, &r->bits) && r->bits >= 8 && (r->net & ~mask(r->bits)) == 0 && is_private(*r);
 }
 
+/* An IPv6 /48 under fd00::/8, up to a space or the end. */
+static int range6(const char **s, struct net6 *out) {
+  char b[INET6_ADDRSTRLEN];
+  uint8_t a[16];
+  size_t n = strcspn(*s, "/");
+  if (n >= sizeof b) return 0;
+  memcpy(b, *s, n);
+  b[n] = 0;
+  *s += n;
+  if (inet_pton(AF_INET6, b, a) != 1 || a[0] != 0xfd || !eat(s, "/48")) return 0;
+  for (int i = 6; i < 16; i++) if (a[i]) return 0;
+  memcpy(out->b, a, 6);
+  return 1;
+}
+
 /* Domains under .mesh, with one space between them. */
 static int domains(const char *s) {
   for (;;) {
@@ -144,6 +168,10 @@ static int parse_line(const char *s, struct state *w) {
   if (eat(&s, "address ")) {
     if (w->address || !address(&s, &ip) || *s) return -1;
     w->address = ip;
+  } else if (eat(&s, "address6 ")) {
+    uint8_t six[16];
+    if (w->address6[0] || inet_pton(AF_INET6, s, six) != 1 || six[0] != 0xfd) return -1;
+    memcpy(w->address6, six, sizeof six);
   } else if (eat(&s, "route ")) {
     struct range r;
     if (!range(&s, &r) || *s) return -1;
@@ -161,10 +189,18 @@ static int parse_line(const char *s, struct state *w) {
     if (!range(&s, &f.from) || !eat(&s, " ")) return -1;
     if (strcmp(s, "exit") == 0) f.kind = EXIT;
     else if (!range(&s, &f.to)) return -1;
-    else if (strcmp(s, " nat") == 0) f.kind = NAT;
-    else if (strcmp(s, " plain") == 0) f.kind = PLAIN;
+    else if (!*s) f.kind = NAT;
     else return -1;
     w->forward[w->forwards++] = f;
+  } else if (eat(&s, "route6 ")) {
+    struct net6 r;
+    if (!range6(&s, &r) || *s) return -1;
+    for (size_t i = 0; i < w->routes6; i++) if (memcmp(&w->route6[i], &r, sizeof r) == 0) return 0;
+    w->route6[w->routes6++] = r;
+  } else if (eat(&s, "forward6 ")) {
+    struct forward6 f;
+    if (!range6(&s, &f.from) || !eat(&s, " ") || !range6(&s, &f.to) || *s) return -1;
+    w->forward6[w->forwards6++] = f;
   } else return -1;
   return 0;
 }
@@ -263,9 +299,9 @@ static int run_with(char *const argv[], const char *in, char *out, size_t size, 
 
 /* ---- Reading the route table ---- */
 
-/* `net` holds the first 32 bits of an IPv6 network. `usable` is 0 for a route that refuses packets,
+/* `net` holds the first 32 bits of an IPv6 network and `six` all of it. `usable` is 0 for a route that refuses packets,
    `scoped` 1 for one that serves only sockets bound to its interface. */
-struct seen { struct range range; unsigned index; int usable, scoped, refuses, ours, family; uint32_t table, metric, source; };
+struct seen { struct range range; unsigned index; int usable, scoped, refuses, ours, family; uint32_t table, metric, source; uint8_t six[16]; };
 typedef void (*visit)(void *arg, const struct seen *s);
 
 static int device_name(int tun, char name[IFNAMSIZ]) {
@@ -319,6 +355,7 @@ static int routes(int family, visit f, void *arg) {
     struct seen s = {.index = m->rtm_index, .usable = !(m->rtm_flags & (RTF_REJECT | RTF_BLACKHOLE)), .scoped = !!(m->rtm_flags & RTF_IFSCOPE)};
     memcpy(&s.range.net, (const char *)to + (family == AF_INET ? offsetof(struct sockaddr_in, sin_addr) : offsetof(struct sockaddr_in6, sin6_addr)), 4);
     s.range.net = ntohl(s.range.net);
+    if (family == AF_INET6) memcpy(s.six, &((const struct sockaddr_in6 *)(const void *)to)->sin6_addr, 16);
     s.range.bits = m->rtm_flags & RTF_HOST ? (family == AF_INET ? 32 : 128) : bits ? prefix(bits, family) : 0;
     f(arg, &s);
   }
@@ -374,6 +411,7 @@ static void read_route(void *arg, const struct nlmsghdr *h) {
   int left = (int)RTM_PAYLOAD(h);
   for (struct rtattr *a = RTM_RTA(r); RTA_OK(a, left); a = RTA_NEXT(a, left)) {
     if (a->rta_type == RTA_DST) s.range.net = ntohl(value(a));
+    if (a->rta_type == RTA_DST && r->rtm_family == AF_INET6 && RTA_PAYLOAD(a) == 16) memcpy(s.six, RTA_DATA(a), 16);
     if (a->rta_type == RTA_OIF) s.index = value(a);
     if (a->rta_type == RTA_TABLE) s.table = value(a);
     if (a->rta_type == RTA_PRIORITY) s.metric = value(a);
@@ -506,6 +544,58 @@ static int route_add(struct range r) {
   return find_route(AF_INET, r, dev_index) ? 0 : -1;
 }
 static void route_drop(struct range r) { (void)QUIET(ROUTE, "delete", "-inet", range_text(r), "-interface", dev); }
+
+struct find6 { struct net6 net; int found; };
+static void see_find6(void *arg, const struct seen *s) {
+  struct find6 *a = arg;
+  if (s->range.bits == 48 && !s->scoped && s->usable && s->index == dev_index && memcmp(s->six, a->net.b, 6) == 0) a->found = 1;
+}
+static int find_route6(struct net6 n) {
+  struct find6 a = {n, 0};
+  (void)routes(AF_INET6, see_find6, &a);
+  return a.found;
+}
+static int route6_add(struct net6 n) {
+  if (find_route6(n)) return 0;
+  (void)RUN(ROUTE, "add", "-inet6", net6_text(n), "-interface", dev);
+  return find_route6(n) ? 0 : -1;
+}
+static void route6_drop(struct net6 n) { (void)QUIET(ROUTE, "delete", "-inet6", net6_text(n), "-interface", dev); }
+
+static int address6_apply(void) {
+  char a[INET6_ADDRSTRLEN];
+  struct net6 n;
+  int result = 0;
+  if (memcmp(now.address6, want.address6, 16) != 0 && now.address6[0]) {
+    memcpy(n.b, now.address6, 6);
+    route6_drop(n);
+    (void)QUIET("/sbin/ifconfig", dev, "inet6", (char *)inet_ntop(AF_INET6, now.address6, a, sizeof a), "delete");
+    memset(now.address6, 0, 16);
+  }
+  if (want.address6[0]) {
+    if (!now.address6[0]) {
+      if (RUN("/sbin/ifconfig", dev, "inet6", (char *)inet_ntop(AF_INET6, want.address6, a, sizeof a), "prefixlen", "128", "alias") < 0) return -1;
+      memcpy(now.address6, want.address6, 16);
+    }
+    memcpy(n.b, want.address6, 6);
+    if (route6_add(n) < 0) result = -1;
+  }
+  for (size_t i = now.routes6; i-- > 0;) {
+    int wanted = 0;
+    for (size_t k = 0; k < want.routes6; k++) wanted |= memcmp(&now.route6[i], &want.route6[k], sizeof now.route6[i]) == 0;
+    if (wanted) continue;
+    route6_drop(now.route6[i]);
+    now.route6[i] = now.route6[--now.routes6];
+  }
+  for (size_t i = 0; i < want.routes6; i++) {
+    int applied = 0;
+    for (size_t k = 0; k < now.routes6; k++) applied |= memcmp(&now.route6[k], &want.route6[i], sizeof now.route6[k]) == 0;
+    if (applied) continue;
+    if (route6_add(want.route6[i]) < 0) { result = -1; continue; }
+    now.route6[now.routes6++] = want.route6[i];
+  }
+  return result;
+}
 
 static int block(int i) {
   if (!find_route(AF_INET6, halves[i], 0)) (void)RUN(ROUTE, "add", "-inet6", half6(i), "::1", "-reject");
@@ -678,8 +768,9 @@ static int apply(void) {
   if (want.exit) { now.exit = 1; if (exit_on() < 0) result = -1; }
   /* A fresh helper cannot tell which mesh left a block behind. */
   else if (now.exit) { now.exit = 0; if (exit_off() < 0) { now.exit = 1; result = -1; } }
+  if (address6_apply() < 0) result = -1;
   if (apply_dns() < 0) result = -1;
-  if (want.forwards) {
+  if (want.forwards || want.forwards6) {
     say_once(&said, "a gateway needs Linux: this system does not pass packets on\n");
     result = -1;
   }
@@ -700,14 +791,15 @@ static void forget(void) {}
 #define EXITS 0x646d0000u   /* + index: the default route of its exit */
 #define LAST 0x00ffffffu
 #define SETTINGS "/proc/sys/net/ipv4/conf/"
+#define SETTINGS6 "/proc/sys/net/ipv6/conf/"
 enum { MESH_RULE = 10000, EXIT_RULE = 10100, OUTS = 64, NEEDS = 256, OUTPUT = 1 << 20 };
-static char *iptables, *iptables_restore, *resolvectl;
+static char *iptables[2], *iptables_restore[2], *resolvectl; /* for IPv4 and IPv6 */
 static int old_mtu, old_up, link_changed;   /* the device before the first change */
 static char output[OUTPUT];
 
 static char *program(const char *name) {
   static const char *const folders[] = {"/usr/sbin", "/sbin", "/usr/bin", "/bin"};
-  static char all[4][64];
+  static char all[8][64];
   static int next;
   for (int i = 0; i < 4; i++) {
     snprintf(all[next], sizeof all[0], "%s/%s", folders[i], name);
@@ -717,8 +809,10 @@ static char *program(const char *name) {
 }
 static void open_state(void);
 static void find_programs(void) {
-  iptables = program("iptables");
-  iptables_restore = program("iptables-restore");
+  iptables[0] = program("iptables");
+  iptables_restore[0] = program("iptables-restore");
+  iptables[1] = program("ip6tables");
+  iptables_restore[1] = program("ip6tables-restore");
   /* resolved uses interface indices in its own network namespace. A nested
      namespace can reuse the index of the host's default interface. */
   struct stat init_net, self_net;
@@ -797,7 +891,7 @@ static void see_out(unsigned index) {
 }
 static void see_route(void *arg, const struct seen *s) {
   (void)arg;
-  if (index_of(s->table) || (s->ours && s->refuses && s->table == RT_TABLE_MAIN)) {
+  if (index_of(s->table) || (s->ours && s->table == RT_TABLE_MAIN && (s->refuses || s->family == AF_INET6))) {
     if (room((void **)&real.route, real.routes, &real.route_room, sizeof *s)) real.route[real.routes++] = *s;
   } else if (s->family == AF_INET && s->usable && s->index && is_public(s->range)) see_out(s->index);
 }
@@ -861,7 +955,7 @@ static unsigned leads_to(struct range r) {
 /* ---- Linux: the state that outlives a helper ---- */
 
 /* /run/blood-mesh has one file per helper, locked while it runs. It has its device (i NAME), and lists the interfaces that must
-   forward (n NAME INDEX, index 0 for src_valid_mark) and the domains it serves (d NAME). One more file
+   forward (n NAME INDEX, index 0 for src_valid_mark, or for IPv6 on the whole system with the name 6) and the domains it serves (d NAME). One more file
    per network namespace lists the settings that meshes switched on (NAME INDEX GLOBAL). */
 struct need { char name[IFNAMSIZ]; unsigned index, global; };
 struct needs { size_t n; struct need at[NEEDS]; };
@@ -978,8 +1072,38 @@ static int change(const char *path, const char *value) {
 static const char *path_of(const struct need *n) {
   static char path[96];
   if (n->index) snprintf(path, sizeof path, SETTINGS "%s/forwarding", n->name);
+  else if (strcmp(n->name, "6") == 0) snprintf(path, sizeof path, SETTINGS6 "all/forwarding");
   else snprintf(path, sizeof path, SETTINGS "all/src_valid_mark");
   return path;
+}
+
+/* IPv6 has one switch for the whole system, which also changes every interface: one that forwards takes no
+   addresses and routes from routers any more. So the interfaces get their own values back. While the switch
+   moves, the value 2 keeps the routes that routers gave. */
+static int change6(const char *value) {
+  struct { char name[IFNAMSIZ], forwards[2]; int accepts; } all[256];
+  size_t n = 0;
+  DIR *d = opendir(SETTINGS6);
+  if (!d) return -1;
+  for (struct dirent *e; n < 256 && (e = readdir(d));) {
+    if (e->d_name[0] == '.' || strcmp(e->d_name, "all") == 0 || strlen(e->d_name) >= IFNAMSIZ) continue;
+    int forwards = setting(text(SETTINGS6 "%s/forwarding", e->d_name)), accepts = setting(text(SETTINGS6 "%s/accept_ra", e->d_name));
+    if (forwards < 0) continue;
+    strcpy(all[n].name, e->d_name);
+    snprintf(all[n].forwards, sizeof all[n].forwards, "%d", forwards != 0);
+    all[n++].accepts = accepts == 1;
+  }
+  closedir(d);
+  for (size_t i = 0; i < n; i++) if (all[i].accepts) (void)change(text(SETTINGS6 "%s/accept_ra", all[i].name), "2");
+  int result = change(SETTINGS6 "all/forwarding", value);
+  for (size_t i = 0; i < n; i++) {
+    (void)change(text(SETTINGS6 "%s/forwarding", all[i].name), all[i].forwards);
+    if (all[i].accepts) (void)change(text(SETTINGS6 "%s/accept_ra", all[i].name), "1");
+  }
+  return result;
+}
+static int change_need(const struct need *n, const char *value) {
+  return !n->index && strcmp(n->name, "6") == 0 ? change6(value) : change(path_of(n), value);
 }
 
 static struct need *find_need(struct needs *all, const char *name, unsigned index) {
@@ -1036,7 +1160,7 @@ static void settings_off(void) {
   each_other(see_need, &all);
   for (size_t i = changed.n; i-- > 0;) {
     if (find_need(&all, changed.at[i].name, changed.at[i].index)) continue;
-    if (setting(path_of(&changed.at[i])) == 1) (void)change(path_of(&changed.at[i]), "0");
+    if (setting(path_of(&changed.at[i])) == 1) (void)change_need(&changed.at[i], "0");
     changed.at[i] = changed.at[--changed.n];
   }
   (void)write_changed();
@@ -1050,7 +1174,7 @@ static int settings_on(void) {
     if (setting(path_of(n)) == 1) continue;
     if (f < 0) { f = lock(); read_changed(); }
     add_need(&changed, n->name, n->index, global_forwarding());
-    if (!find_need(&changed, n->name, n->index) || write_changed() < 0 || own_file < 0 || change(path_of(n), "1") < 0) result = -1;
+    if (!find_need(&changed, n->name, n->index) || write_changed() < 0 || own_file < 0 || change_need(n, "1") < 0) result = -1;
   }
   unlock(f);
   return result;
@@ -1104,6 +1228,7 @@ enum { DROP, ADD, REPLACE };
 static int route_change(int how, const struct seen *r) {
   struct change c;
   uint32_t to[4] = {htonl(r->range.net)}, source = htonl(r->source);
+  if (r->six[0]) memcpy(to, r->six, 16);
   struct rtmsg m = {.rtm_family = (unsigned char)r->family, .rtm_dst_len = (unsigned char)r->range.bits, .rtm_table = RT_TABLE_UNSPEC,
                     .rtm_protocol = how != DROP || r->ours ? PROTOCOL : RTPROT_UNSPEC, .rtm_type = r->refuses ? RTN_UNREACHABLE : RTN_UNICAST,
                     .rtm_scope = how == DROP ? RT_SCOPE_NOWHERE : r->refuses ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK};
@@ -1198,6 +1323,46 @@ static int address_add(uint32_t a) {
 }
 static void address_drop(uint32_t a) { (void)address_change(0, a); }
 
+/* The kernel adds the route to the /48 of the mesh with the address, and removes it with it. */
+static int address6_change(int add, const uint8_t a[16]) {
+  struct change c;
+  struct ifaddrmsg m = {.ifa_family = AF_INET6, .ifa_prefixlen = 48, .ifa_flags = IFA_F_NODAD, .ifa_index = dev_index};
+  begin(&c, add ? RTM_NEWADDR : RTM_DELADDR, add ? NLM_F_CREATE | NLM_F_REPLACE : 0, &m, sizeof m);
+  put(&c, IFA_LOCAL, a, 16);
+  put(&c, IFA_ADDRESS, a, 16);
+  return finish_change(&c, add ? "the IPv6 address" : NULL);
+}
+static int has_address6(const uint8_t a[16]) {
+  struct ifaddrs *all, *i;
+  int found = 0;
+  if (getifaddrs(&all) < 0) return 0;
+  for (i = all; i; i = i->ifa_next)
+    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET6 && strcmp(i->ifa_name, dev) == 0 &&
+        memcmp(&((struct sockaddr_in6 *)(void *)i->ifa_addr)->sin6_addr, a, 16) == 0) found = 1;
+  freeifaddrs(all);
+  return found;
+}
+/* Needs the link up. A system without IPv6 keeps its mesh over IPv4, which is no failure. */
+static int address6_apply(void) {
+  static int own, said;
+  char path[96];
+  if (memcmp(now.address6, want.address6, 16) != 0) {
+    if (own) (void)address6_change(0, now.address6);
+    own = 0;
+    memcpy(now.address6, want.address6, 16);
+  }
+  if (!want.address6[0] || has_address6(want.address6)) return 0;
+  snprintf(path, sizeof path, "/proc/sys/net/ipv6/conf/%s/disable_ipv6", dev);
+  if (setting(path) != 0) {
+    if (!said) dprintf(2, "IPv6 is off on this system, so the mesh uses IPv4 only\n");
+    said = 1;
+    return 0;
+  }
+  if (address6_change(1, want.address6) < 0) return -1;
+  own = 1;
+  return 0;
+}
+
 static struct rule make_rule(int family, uint32_t pref, uint32_t table) {
   struct rule r;
   memset(&r, 0, sizeof r);
@@ -1237,6 +1402,27 @@ static int mesh_routes(void) {
     if (route_change(REPLACE, &r) < 0) result = -1;
   }
   if (want.routes && !has_rule(&r) && rule_change(1, &r) < 0) result = -1;
+  return result;
+}
+
+/* The routes to other meshes behind a bridge. The device's number as the metric keeps two meshes apart that
+   both lead there. */
+static int routes6(void) {
+  int result = 0, on = now.address6[0] && has_address6(now.address6);
+  for (size_t k = 0; k < real.routes; k++) {
+    struct seen *s = &real.route[k];
+    int wanted = 0;
+    if (s->family != AF_INET6 || s->table != RT_TABLE_MAIN || s->refuses || s->index != dev_index) continue;
+    for (size_t i = 0; on && i < want.routes6; i++) wanted |= s->range.bits == 48 && memcmp(s->six, want.route6[i].b, 6) == 0;
+    if (!wanted) (void)route_change(DROP, s);
+  }
+  for (size_t i = 0; on && i < want.routes6; i++) {
+    struct seen r = {.range = {0, 48}, .family = AF_INET6, .index = dev_index, .ours = 1, .table = RT_TABLE_MAIN, .metric = 1024 + dev_index};
+    int there = 0;
+    memcpy(r.six, want.route6[i].b, 6);
+    for (size_t k = 0; k < real.routes; k++) there |= real.route[k].family == AF_INET6 && real.route[k].index == dev_index && real.route[k].table == RT_TABLE_MAIN && memcmp(real.route[k].six, r.six, 16) == 0;
+    if (!there && route_change(ADD, &r) < 0) result = -1;
+  }
   return result;
 }
 
@@ -1384,7 +1570,7 @@ static unsigned stale_block(void) {
   for (size_t i = 0; i < real.rules; i++) if (is_stale(index = index_in(EXITS, real.rule[i].table))) return index;
   for (size_t i = 0; i < real.routes; i++) {
     struct seen *s = &real.route[i];
-    index = s->table == RT_TABLE_MAIN ? s->metric : index_in(EXITS, s->table);
+    index = s->table == RT_TABLE_MAIN ? (s->refuses ? s->metric : 0) : index_in(EXITS, s->table);
     if (is_stale(index)) return index;
   }
   return 0;
@@ -1467,12 +1653,13 @@ static void choose_names(char *names) {
 
 struct chain { const char *from, *kind, *after; };
 /* `applied` is what we wrote, `seen` how iptables shows it. */
-static struct table { const char *name; struct chain chain[2]; char *applied, *seen; } tables[] = {
+static struct table { const char *name; struct chain chain[2]; char *applied, *seen; int six; } tables[] = {
   /* All chains that accept come before all that drop, so the order of several meshes does not matter. */
-  {"filter", {{"FORWARD", "fwd", NULL}, {"FORWARD", "end", "fwd"}}, NULL, NULL},
-  {"nat", {{"POSTROUTING", "nat", NULL}, {NULL, NULL, NULL}}, NULL, NULL},
-  {"mangle", {{"PREROUTING", "in", NULL}, {"POSTROUTING", "out", NULL}}, NULL, NULL}};
-enum { TABLE_COUNT = 3 };
+  {"filter", {{"FORWARD", "fwd", NULL}, {"FORWARD", "end", "fwd"}}, NULL, NULL, 0},
+  {"nat", {{"POSTROUTING", "nat", NULL}, {NULL, NULL, NULL}}, NULL, NULL, 0},
+  {"mangle", {{"PREROUTING", "in", NULL}, {"POSTROUTING", "out", NULL}}, NULL, NULL, 0},
+  {"filter", {{"FORWARD", "fwd", NULL}, {"FORWARD", "end", "fwd"}}, NULL, NULL, 1}};
+enum { TABLE_COUNT = 4 };
 
 /* Finds our jump in the output of `iptables -S FROM`. Returns 1 when it is there once and before all
    rules of others. `count` is how often it is there, `place` the number it should get. */
@@ -1495,8 +1682,8 @@ static int find_jump(const struct chain *c, const char *list, int *count, int *p
   }
   return good && *count == 1;
 }
-static int list_chain(const char *table, const char *chain) {
-  return run_with((char *[]){iptables, "-w", "5", "-t", (char *)table, "-S", (char *)chain, NULL}, NULL, output, sizeof output, 1);
+static int list_chain(const struct table *t, const char *chain) {
+  return run_with((char *[]){iptables[t->six], "-w", "5", "-t", (char *)t->name, "-S", (char *)chain, NULL}, NULL, output, sizeof output, 1);
 }
 
 /* The rules of our chains as iptables shows them, NULL when a chain or a jump is not as it should be. */
@@ -1507,23 +1694,23 @@ static char *read_chains(const struct table *t) {
   FILE *f = open_memstream(&b, &n);
   if (!f) return NULL;
   for (int i = 0; ok && i < 2 && t->chain[i].kind; i++) {
-    ok = list_chain(t->name, text("bm-%s-%s", t->chain[i].kind, dev)) == 0;
+    ok = list_chain(t, text("bm-%s-%s", t->chain[i].kind, dev)) == 0;
     fputs(output, f);
-    ok = ok && list_chain(t->name, t->chain[i].from) == 0 && find_jump(&t->chain[i], output, &count, &place);
+    ok = ok && list_chain(t, t->chain[i].from) == 0 && find_jump(&t->chain[i], output, &count, &place);
   }
   if (fclose(f) == 0 && ok) return b;
   free(b);
   return NULL;
 }
 
-static void chain_drop(const char *table, const struct chain *c, const char *name) {
-  char *chain = text("bm-%s-%s", c->kind, name), *t = (char *)table;
-  if (!iptables || QUIET(iptables, "-w", "5", "-t", t, "-F", chain) < 0) return;
-  for (int i = 0; i < 8 && QUIET(iptables, "-w", "5", "-t", t, "-D", (char *)c->from, "-j", chain) == 0; i++) {}
-  (void)QUIET(iptables, "-w", "5", "-t", t, "-X", chain);
+static void chain_drop(const struct table *of, const struct chain *c, const char *name) {
+  char *chain = text("bm-%s-%s", c->kind, name), *t = (char *)of->name, *tool = iptables[of->six];
+  if (!tool || QUIET(tool, "-w", "5", "-t", t, "-F", chain) < 0) return;
+  for (int i = 0; i < 8 && QUIET(tool, "-w", "5", "-t", t, "-D", (char *)c->from, "-j", chain) == 0; i++) {}
+  (void)QUIET(tool, "-w", "5", "-t", t, "-X", chain);
 }
 static void table_drop(struct table *t) {
-  if (t->applied) for (int i = 0; i < 2 && t->chain[i].kind; i++) chain_drop(t->name, &t->chain[i], dev);
+  if (t->applied) for (int i = 0; i < 2 && t->chain[i].kind; i++) chain_drop(t, &t->chain[i], dev);
   free(t->applied);
   free(t->seen);
   t->applied = t->seen = NULL;
@@ -1541,13 +1728,13 @@ static int table_write(struct table *t, const char *rules) {
   for (int i = 0; i < 2 && t->chain[i].kind; i++) {
     const struct chain *c = &t->chain[i];
     int count, place;
-    (void)list_chain(t->name, c->from);
+    (void)list_chain(t, c->from);
     if (find_jump(c, output, &count, &place)) continue;
     while (count-- > 0) fprintf(f, "-D %s -j bm-%s-%s\n", c->from, c->kind, dev);
     fprintf(f, "-I %s %d -j bm-%s-%s\n", c->from, place, c->kind, dev);
   }
   fprintf(f, "%sCOMMIT\n", rules);
-  ok = fclose(f) == 0 && run_with((char *[]){iptables_restore, "--noflush", "-w", "5", NULL}, b, NULL, 0, 0) == 0;
+  ok = fclose(f) == 0 && run_with((char *[]){iptables_restore[t->six], "--noflush", "-w", "5", NULL}, b, NULL, 0, 0) == 0;
   free(b);
   free(t->applied);
   free(t->seen);
@@ -1570,7 +1757,7 @@ static int table_set(struct table *t, const char *rules, int deep) {
   return table_write(t, rules);
 }
 
-static char via[LINES][IFNAMSIZ]; /* the interface of each forward, empty while there is none */
+static char via[LINES][IFNAMSIZ], via6[LINES][IFNAMSIZ]; /* the interface of each forward, empty while there is none */
 static char outs[OUTS][IFNAMSIZ];
 static size_t out_count;
 
@@ -1578,14 +1765,18 @@ static int is_mesh(unsigned index) {
   for (size_t i = 0; i < real.rules; i++) if (index_of(real.rule[i].table) == index) return 1;
   return index == dev_index;
 }
-/* The mesh device that has a route to all of a range. */
-static unsigned mesh_to(struct range r) {
-  for (size_t i = 0; i < real.routes; i++) {
-    struct seen *s = &real.route[i];
-    unsigned index = index_in(TABLES, s->table);
-    if (index && index != dev_index && s->index == index && s->usable && is_mesh(index) && within(r, s->range.net, s->range.bits)) return index;
+/* The device of the mesh with these addresses, when it runs on this system. */
+static unsigned mesh_of(struct net6 n) {
+  struct ifaddrs *all, *i;
+  unsigned found = 0;
+  if (getifaddrs(&all) < 0) return 0;
+  for (i = all; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || memcmp(&((struct sockaddr_in6 *)(void *)i->ifa_addr)->sin6_addr, n.b, 6) != 0) continue;
+    unsigned index = if_nametoindex(i->ifa_name);
+    if (index && index != dev_index && is_mesh(index) && good_name(i->ifa_name)) found = index;
   }
-  return 0;
+  freeifaddrs(all);
+  return found;
 }
 static int interface(unsigned index, char name[IFNAMSIZ]) {
   if (index && if_indextoname(index, name) && good_name(name)) { add_need(&mine, name, index, 0); return 1; }
@@ -1602,12 +1793,17 @@ static int choose_interfaces(void) {
     unsigned index = 0;
     via[i][0] = 0;
     if (w->kind == EXIT) { exits = 1; continue; }
-    index = w->kind == PLAIN ? mesh_to(w->to) : leads_to(w->to);
-    if (w->kind == NAT && index && is_mesh(index)) { result = -1; index = 0; }
+    index = leads_to(w->to);
+    if (index && is_mesh(index)) { result = -1; index = 0; }
     some |= interface(index, via[i]);
   }
   for (size_t i = 0; exits && i < real.outs; i++) if (!is_mesh(real.out[i])) out_count += (size_t)interface(real.out[i], outs[out_count]);
   if (some || out_count) add_need(&mine, dev, dev_index, 0);
+  for (size_t i = 0; i < want.forwards6; i++) {
+    unsigned index = mesh_of(want.forward6[i].to);
+    if (!index || !if_indextoname(index, via6[i])) via6[i][0] = 0;
+    if (via6[i][0]) add_need(&mine, "6", 0, 0);
+  }
   return result;
 }
 
@@ -1616,17 +1812,13 @@ static int choose_interfaces(void) {
 /* What may pass. */
 static void write_accept(FILE *f) {
   static const char *const closed[] = {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "168.63.129.16/32", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"};
-  for (uint32_t kind = PLAIN; kind; kind = kind == PLAIN ? NAT : 0)
-    for (size_t i = 0; i < want.forwards; i++) {
-      struct forward *w = &want.forward[i];
-      if (w->kind != kind) continue;
-      char *from = range_text(w->from), *to = range_text(w->to);
-      if (via[i][0]) {
-        fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s -j ACCEPT\n", dev, dev, via[i], from, to);
-        fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s %s -j ACCEPT\n", dev, via[i], dev, to, from, kind == NAT ? ESTABLISHED : "");
-      }
-      if (kind == PLAIN) fprintf(f, "-A bm-fwd-%s -i %s -s %s -d %s -j RETURN\n", dev, dev, from, to);
-    }
+  for (size_t i = 0; i < want.forwards; i++) {
+    struct forward *w = &want.forward[i];
+    if (w->kind != NAT || !via[i][0]) continue;
+    char *from = range_text(w->from), *to = range_text(w->to);
+    fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s -j ACCEPT\n", dev, dev, via[i], from, to);
+    fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s " ESTABLISHED " -j ACCEPT\n", dev, via[i], dev, to, from);
+  }
   for (size_t i = 0; i < want.forwards; i++) {
     struct forward *w = &want.forward[i];
     if (w->kind != EXIT) continue;
@@ -1676,16 +1868,26 @@ static void write_drop(FILE *f) {
 }
 static void write_filter(FILE *f) { write_accept(f); write_drop(f); }
 static void write_nat(FILE *f) {
-  /* Plain ranges keep their addresses also when the same sources use an exit. */
-  for (uint32_t kind = PLAIN; kind; kind = kind == PLAIN ? NAT : kind == NAT ? EXIT : 0)
-    for (size_t i = 0; i < want.forwards; i++) {
-      struct forward *w = &want.forward[i];
-      if (w->kind != kind) continue;
-      char *from = range_text(w->from);
-      if (kind == PLAIN) fprintf(f, "-A bm-nat-%s -s %s -d %s ! -o %s -j RETURN\n", dev, from, range_text(w->to), dev);
-      if (kind == NAT && via[i][0]) fprintf(f, "-A bm-nat-%s -s %s -d %s -o %s -j MASQUERADE\n", dev, from, range_text(w->to), via[i]);
-      if (kind == EXIT) for (size_t k = 0; k < out_count; k++) fprintf(f, "-A bm-nat-%s -s %s -o %s -j MASQUERADE\n", dev, from, outs[k]);
-    }
+  for (size_t i = 0; i < want.forwards; i++) {
+    struct forward *w = &want.forward[i];
+    if (w->kind == NAT && via[i][0]) fprintf(f, "-A bm-nat-%s -s %s -d %s -o %s -j MASQUERADE\n", dev, range_text(w->from), range_text(w->to), via[i]);
+  }
+  for (size_t i = 0; i < want.forwards; i++) {
+    if (want.forward[i].kind != EXIT) continue;
+    for (size_t k = 0; k < out_count; k++) fprintf(f, "-A bm-nat-%s -s %s -o %s -j MASQUERADE\n", dev, range_text(want.forward[i].from), outs[k]);
+  }
+}
+/* Between two meshes on this system. Nothing else passes into or out of the device over IPv6, and nothing at
+   all when this system forwards IPv6 only because of us. */
+static void write_filter6(FILE *f) {
+  for (size_t i = 0; i < want.forwards6; i++) {
+    char *from = net6_text(want.forward6[i].from), *to = net6_text(want.forward6[i].to);
+    if (!via6[i][0]) continue;
+    fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s -j ACCEPT\n", dev, dev, via6[i], from, to);
+    fprintf(f, "-A bm-fwd-%s -i %s -o %s -s %s -d %s -j ACCEPT\n", dev, via6[i], dev, to, from);
+  }
+  fprintf(f, "-A bm-end-%s -i %s -j DROP\n-A bm-end-%s -o %s -j DROP\n", dev, dev, dev, dev);
+  if (find_need(&mine, "6", 0) && (setting(SETTINGS6 "all/forwarding") != 1 || find_need(&changed, "6", 0))) fprintf(f, "-A bm-end-%s -j DROP\n", dev);
 }
 /* With a strict reverse path filter the kernel drops the server's packets, because their way back
    leads into the device. The connection's mark says that they came for a marked socket. */
@@ -1710,17 +1912,18 @@ static int filters_paths(void) {
 }
 /* Rules are there before an interface starts to forward, and go after it has stopped. */
 static int firewall(int deep) {
-  int result = 0, marks = want.exit && !closing, forwards = want.forwards > 0;
+  int result = 0, marks = want.exit && !closing, forwards = want.forwards > 0, six = want.forwards6 > 0;
   mine.n = 0;
   if (marks) add_need(&mine, "-", 0, 0);
-  if (forwards && choose_interfaces() < 0) result = -1;
+  if ((forwards || six) && choose_interfaces() < 0) result = -1;
   settings_off();
-  if (write_table(0, forwards ? write_filter : NULL, deep) < 0 || write_table(1, forwards ? write_nat : NULL, deep) < 0) {
+  if (write_table(0, forwards ? write_filter : NULL, deep) < 0 || write_table(1, forwards ? write_nat : NULL, deep) < 0 || write_table(3, six ? write_filter6 : NULL, deep) < 0) {
     mine.n = 0;
     if (marks) add_need(&mine, "-", 0, 0);
     settings_off();
     table_drop(&tables[0]);
     table_drop(&tables[1]);
+    table_drop(&tables[3]);
     result = -1;
   }
   if (settings_on() < 0) result = -1;
@@ -1735,7 +1938,8 @@ static int apply_all(int deep) {
   if (now.address != want.address) address_own = 0;
   now.address = want.address;
   if (want.address && address_add(want.address) < 0) result = -1;
-  if (look() < 0 || mesh_routes() < 0) result = -1;
+  if (address6_apply() < 0) result = -1;
+  if (look() < 0 || mesh_routes() < 0 || routes6() < 0) result = -1;
   if ((want.exit ? exit_on() : exit_off()) < 0) result = -1;
   if (old) address_drop(old); /* after the new routes, because the last address takes all routes with it */
   if (apply_dns() < 0) result = -1;
@@ -1760,7 +1964,7 @@ static int watch(void) {
   memset(&a, 0, sizeof a);
   a.nl_family = AF_NETLINK;
   a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_IPV4_RULE |
-                1u << (RTNLGRP_IPV6_RULE - 1) | 1u << (RTNLGRP_IPV4_NETCONF - 1);
+                1u << (RTNLGRP_IPV6_RULE - 1) | 1u << (RTNLGRP_IPV4_NETCONF - 1) | 1u << (RTNLGRP_IPV6_NETCONF - 1);
   if (fd >= 0 && bind(fd, (struct sockaddr *)(void *)&a, sizeof a) < 0) { close(fd); return -1; }
   return fd;
 }
@@ -1773,7 +1977,7 @@ static void wait_text(int fd) {
   if (events == -2) events = watch();
   for (;;) {
     struct pollfd p[2] = {{fd, POLLIN, 0}, {events, POLLIN, 0}};
-    int chains = tables[0].applied || tables[2].applied;
+    int chains = tables[0].applied || tables[2].applied || tables[3].applied;
     long t = milliseconds(), next = checked + 1000;
     if (chains && (!dirty || listed + 10000 < next)) next = listed + 10000;
     (void)poll(p, 2, !started || (!dirty && !chains) ? -1 : next > t ? (int)(next - t) : 0);
@@ -1796,15 +2000,16 @@ static void wait_text(int fd) {
 
 /* Removes the chains of devices that are gone, and those of this one. */
 static void remove_chains(void) {
-  for (int t = 0; iptables && t < TABLE_COUNT; t++) {
-    char *all = strdup(run_with((char *[]){iptables, "-w", "5", "-t", (char *)tables[t].name, "-S", NULL}, NULL, output, sizeof output, 1) < 0 ? "" : output);
+  for (int t = 0; t < TABLE_COUNT; t++) {
+    if (!iptables[tables[t].six]) continue;
+    char *all = strdup(run_with((char *[]){iptables[tables[t].six], "-w", "5", "-t", (char *)tables[t].name, "-S", NULL}, NULL, output, sizeof output, 1) < 0 ? "" : output);
     for (char *s = all, *next; s && *s; s = next) {
       next = s + strcspn(s, "\n");
       if (*next) *next++ = 0;
       for (int i = 0; i < 2 && tables[t].chain[i].kind; i++) {
         char *start = text("-N bm-%s-", tables[t].chain[i].kind), *name = s + strlen(start);
         if (strncmp(s, start, strlen(start)) == 0 && good_name(name) && (strcmp(name, dev) == 0 || !if_nametoindex(name)))
-          chain_drop(tables[t].name, &tables[t].chain[i], name);
+          chain_drop(&tables[t], &tables[t].chain[i], name);
       }
     }
     free(all);

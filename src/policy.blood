@@ -10,13 +10,13 @@ priv fn policy_rules(m: NetMap, from: u32, access: str) -> Vec<Rule> fails { Err
     for item in access.split(";") {
         let pair = item.split(":")
         if pair.len() != 2 || !valid_name(pair[0]) { fail .Usage }
-        let ip = 0u32
+        let ip = NO_IP
         for i in 1..m.devices.len() {
             if m.devices[i].name == pair[0] { ip = m.devices[i].ip }
         }
-        if ip == 0 { fail .Usage }
+        if ip == NO_IP { fail .Usage }
         for r in rules { if r.to.net == ip { fail .Usage } }
-        for r in parse_ports(pair[1], from, Range.of(ip, 32))? {
+        for r in parse_ports(pair[1], from, Range.of(ip, 128))? {
             for other in rules {
                 if r.to == other.to && r.kind == other.kind && r.first <= other.last && other.first <= r.last { fail .Usage }
             }
@@ -125,7 +125,7 @@ priv fn verify_record(dir: str, path: str, context: [u8]) needs { Native, std.sy
 /// Expiry follows the original keys across segment changes. A replacement with the same name stays.
 priv fn policy_expire(dir: str, name: str, card: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let m = admin_map(dir)?
-    let expected = parse_card(name, 0, card)?
+    let expected = parse_card(m.net, name, card)?
     for i in 1..m.devices.len() {
         let d = m.devices[i]
         if d.name == name && d.wg == expected.wg && d.id == expected.id {
@@ -139,7 +139,7 @@ priv fn policy_expire(dir: str, name: str, card: str) needs { Native, std.sys.Fs
 priv fn policy_match(dir: str, name: str, card: str, segment: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     if !valid_name(segment) || segment == "all" { fail Error.Usage }
     let m = admin_map(dir)?
-    let expected = parse_card(name, 0, card)?
+    let expected = parse_card(m.net, name, card)?
     for i in 1..m.devices.len() {
         let d = m.devices[i]
         if d.name != name || d.wg != expected.wg || d.id != expected.id { continue }

@@ -136,9 +136,10 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         item.addView(identity);
         expand(identity);
         text(identity, label, 16, INK, 600, 0);
-        TextView ip = text(identity, address, 15, MUTED, 400, 5);
+        TextView ip = text(identity, address, 14, MUTED, 400, 5);
         ip.setFontFeatureSettings("tnum");
-        ip.setTextIsSelectable(true);
+        ip.setSingleLine(true);
+        ip.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         TextView path = text(item, route, 14, MUTED, 400, 0);
         path.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
         path.setMaxWidth(dp(86));
@@ -190,6 +191,8 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         profile = MeshProfiles.current(this);
         prefs = profile.settings(this);
         invite = new File(profile.home, "invite");
+        // Tickets had another size before meshes had IPv6 addresses, and the engine refuses those.
+        if (invite.isFile() && invite.length() != Enrollment.TICKET_BYTES) invite.delete();
         enrollment = new Personal(profile.home,getApplicationInfo().nativeLibraryDir + "/libmesh.so");
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
@@ -362,6 +365,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
 
     private void render() {
         boolean ready = joined(), running = active();
+        boolean outdated = !running && MeshProfiles.outdated(prefs);
         boolean hasMeshes = ready || running || invite.exists() || MeshProfiles.ids(this).size() > 1;
         String label = hasMeshes ? MeshProfiles.label(prefs) : "Blood Mesh";
         meshPicker.setText(label);
@@ -381,9 +385,10 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         boolean blocked = online() && prefs.getBoolean("exitBlocked",false);
         boolean retry = value("detail").startsWith("Retry") || value("detail").startsWith("Reconnect");
         title.setText(blocked ? "Exit blocked" : online() ? "Connected" : running ? (retry ? "Reconnecting…" : "Connecting…") :
-                ready ? "Disconnected" : first ? "Join a network" : "Your invitation");
+                outdated ? "Enroll again" : ready ? "Disconnected" : first ? "Join a network" : "Your invitation");
         description.setVisibility(ready || running || first ? View.VISIBLE : View.GONE);
-        description.setText(online() ? value("name") + " · " + value("address") : running ? value("server") :
+        description.setText(online() ? ownAddress() : running ? value("server") :
+                outdated ? "This network now needs a new invitation. Ask your admin for a QR code or ticket." :
                 ready ? value("name") + " · " + value("server") :
                 "Scan an invitation from your network admin.");
         fields.setVisibility(hasTicket ? View.VISIBLE : View.GONE);
@@ -402,7 +407,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         action.setVisibility(first ? View.GONE : View.VISIBLE);
         ticket.setEnabled(!importing);
         action.setEnabled(!importing);
-        action.setText(online() ? "Disconnect" : running ? "Cancel" : ready ? "Connect" : "Join network");
+        action.setText(online() ? "Disconnect" : running ? "Cancel" : outdated ? "Enroll again" : ready ? "Connect" : "Join network");
         action.setAlpha(importing ? .5f : 1f);
         style(action, running ? 0xff35181f : RED, running ? ROSE : Color.WHITE, 0);
         more.setEnabled(!importing);
@@ -410,7 +415,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             description.append("\nExit · " + value("exit") +
                     (prefs.getBoolean("exitBlocked",false) ? " (blocked)" : ""));
         message(blocked ? "The exit gateway is unavailable. Change it in VPN settings."
-                : value("state").equals("error") ? value("detail") : "");
+                : value("state").equals("error") && !outdated ? value("detail") : "");
         if (running && !online() && !value("detail").isEmpty() && !"Reconnecting".equals(value("detail"))) {
             description.setText(value("detail") + "\n" + value("server"));
         }
@@ -426,9 +431,17 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                 if (peer == null) continue;
                 String path = peer.optString("path").split(" ", 2)[0];
                 if (!path.isEmpty()) path = Character.toUpperCase(path.charAt(0)) + path.substring(1);
-                device(peers, peer.optString("name"), peer.optString("address"), path);
+                device(peers, peer.optString("name"), peer.optString("address6"), path);
             }
         } catch (JSONException ignored) { /* Keep this phone visible. */ }
+    }
+
+    /** The name of this phone, with its mesh address on a line of its own. */
+    private CharSequence ownAddress() {
+        android.text.SpannableString text = new android.text.SpannableString(value("name") + "\n" + value("address"));
+        text.setSpan(new android.text.style.RelativeSizeSpan(.875f), value("name").length() + 1, text.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
     }
 
     private void showMeshes() {
@@ -536,6 +549,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             startService(new Intent(this, MeshService.class).setAction("disconnect"));
             return;
         }
+        if (MeshProfiles.outdated(prefs)) { confirmEnrollAgain(); return; }
         if (!joined()) {
             saveFields();
             if (!validServer(value("server"))) {
@@ -771,12 +785,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             File temp = new File(profile.home, "invite.tmp");
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null || !"content".equals(uri.getScheme())) throw new IOException();
-                // The native join command accepts exactly 148 bytes. Read one extra to detect overflow.
-                byte[] bytes = new byte[149];
-                int n = 0, got;
-                while (n < bytes.length && (got = in.read(bytes, n, bytes.length-n)) > 0) n += got;
-                if (n != 148) throw new IOException();
-                try (OutputStream out = new FileOutputStream(temp)) { out.write(bytes, 0, n); }
+                Files.write(temp.toPath(), Enrollment.readTicket(in));
                 ok = temp.renameTo(invite);
             } catch (IOException | RuntimeException ignored) {
                 ok = false;
@@ -788,6 +797,23 @@ public final class MainActivity extends Activity implements SharedPreferences.On
                 message(success ? "" : "Couldn’t import this ticket. Choose a Blood Mesh .ticket file.");
             });
         }, "ticket-import").start();
+    }
+
+    /** Keeps the server, the device name and the VPN settings of this mesh. */
+    private void confirmEnrollAgain() {
+        Sheet confirm = new Sheet(this,"Enroll again?");
+        confirm.note("This deletes the old keys on this phone. You need a new invitation to join.");
+        confirm.actions("Enroll again", () -> {
+            if (active() || importing || MeshService.running) return;
+            try {
+                delete(new File(profile.home, "device"));
+                delete(invite);
+                if (!prefs.edit().remove("joined").remove("address").remove("network").remove("routes").remove("exit")
+                        .remove("state").remove("detail").commit()) throw new IOException();
+                recreate();
+            } catch (IOException e) { message("Couldn’t remove the old keys. Try again."); }
+        });
+        confirm.show();
     }
 
     private void confirmForget() {

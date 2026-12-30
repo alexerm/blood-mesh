@@ -1,48 +1,146 @@
-/// Local stand-ins for address ranges that this machine already uses. The mesh keeps its real
-/// addresses; packets are rewritten where they enter and leave the tunnel device.
+/// IPv4 on this machine. The mesh itself has IPv6 addresses only, so each machine keeps a private /16 and gives
+/// every device it talks to an IPv4 stand-in there, for programs that know nothing else. A network behind a
+/// gateway gets a stand-in range when this machine already uses its range.
+///
+/// The stand-ins mean nothing to other machines: packets are rewritten where they enter and leave the tunnel
+/// device. By default all machines pick the same /16 and the same host numbers, so they rarely differ.
 namespace mesh
+
+/// An IPv4 range of this machine.
+@derive(Eq, Copy)
+pub struct Block { pub net: u32, pub bits: u32 }
+
+priv fn mask4(bits: u32) -> u32 { (0xffffffffu64 ^ ((1u64 << (32 - bits)) - 1)).to_u32() }
+
+pub fn Block.of(ip: u32, bits: u32) -> Block { Block { net: ip & mask4(bits), bits } }
+pub fn Block.has(r: Block, ip: u32) -> bool { ip & mask4(r.bits) == r.net }
+pub fn Block.overlaps(a: Block, b: Block) -> bool { a.has(b.net) || b.has(a.net) }
+pub fn Block.text(r: Block) -> str { "${std.sys.Ipv4Addr.from_bits(r.net).text()}/${r.bits}" }
+/// The IPv4 form of a range that `is_four`.
+pub fn Range.block(r: Range) -> Block { Block { net: r.net.v4(), bits: r.bits - 96 } }
 
 /// `local` stands for `real` on this machine. Both have the same size and the host part stays.
 @derive(Eq, Copy)
-pub struct Alias { pub real: Range, pub local: Range }
+pub struct Alias { pub real: Block, pub local: Block }
 
-/// After the first plan `aliases[0]` belongs to this mesh. Its two ranges are equal when the mesh
-/// uses its own range here.
-pub struct Shim { pub aliases: Vec<Alias> }
+/// `net` holds the stand-ins of devices and has 0 bits before the first plan. `hosts` and `stands` map between
+/// devices and their numbers in it, and `moved` is set when a line of `placed` is new. `aliases` are for the networks behind gateways.
+pub struct Shim { pub net: Block, pub aliases: Vec<Alias>, pub hosts: Map<u32, Ip>, pub stands: Map<Ip, u32>, pub moved: bool }
 
-/// The address this machine uses for the mesh address `ip`.
+priv const NO_BLOCK: Block = Block { net: 0, bits: 0 }
+
+pub fn Shim.new() -> Shim { Shim { net: NO_BLOCK, aliases: [], hosts: Map.new<u32, Ip>(), stands: Map.new<Ip, u32>(), moved: false } }
+
+/// What the devices of a tunnel are called: `own` and `peer` on this machine, the others on the wire.
+@derive(Copy)
+pub struct Crossing { own: u32, peer: u32, own_wire: u32, peer_wire: u32 }
+
+/// The /16 a mesh uses on a machine where nothing else has it. It avoids the first ranges of 10.0.0.0/8, which
+/// many networks use, and the defaults of Podman and Kubernetes.
+priv fn usual_net(mesh: Ip) -> Block {
+    let n = 64 + mesh.group(2) % 192
+    if n == 88 || n == 96 || n == 244 { n += 1 }
+    Block { net: 0x0a000000 | (n.to_u32() << 16), bits: 16 }
+}
+
+/// The host number a device gets where it is free. The resolver has 255.253.
+priv fn usual_host(ip: Ip) -> u32 {
+    let n = ip.group(7).to_u32()
+    if bad_host(n) { n ^ 0x5500 } else { n }
+}
+priv fn bad_host(n: u32) -> bool { n < 2 || n >= 0xfffd }
+
+/// The number of the device `ip`. A device whose usual number is taken gets the next free one.
+pub fn Shim.host(mut s: Shim, ip: Ip) -> u32 {
+    if s.stands.lookup(ip) is .Some(n) { return n }
+    let n = usual_host(ip)
+    let tries = 0u64
+    while (bad_host(n) || s.hosts.contains(n)) && tries < 0x10000 { n = (n + 1) & 0xffff; tries += 1 }
+    if tries == 0x10000 { return 0 }
+    s.place(ip, n)
+    n
+}
+
+/// Gives the device `ip` the number `n`, unless either has a partner already.
+pub fn Shim.place(mut s: Shim, ip: Ip, n: u32) {
+    if n > 0xffff || bad_host(n) || s.hosts.contains(n) || s.stands.contains(ip) { return }
+    s.hosts.insert(n, ip)
+    s.stands.insert(ip, n)
+    s.moved = true
+}
+
+pub fn Shim.forget(mut s: Shim, ip: Ip) {
+    if s.stands.remove(ip) is .Some(n) { let _ = s.hosts.remove(n) }
+}
+
+/// The devices and their numbers, a line each. A stand-in keeps its device after a restart, also when that
+/// device is not loaded: with on-demand discovery nothing else tells which one it was.
+pub fn Shim.placed(s: Shim) -> str {
+    let out = ""
+    for (ip, n) in s.stands.entries() { out.push("${ip.text()} ${n}\n") }
+    out
+}
+
+pub fn Shim.read_placed(mut s: Shim, text: str) fails { Error } {
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let parts: Vec<str> = []
+        for p in line.split(" ") { parts.push(p.clone()) }
+        if parts.len() != 2 { fail .Usage }
+        let n = std.num.parse_u64(parts[1]) catch { _ => fail .Usage }
+        if n > 0xffff { fail .Usage }
+        s.place(Ip.parse(parts[0])?, n.to_u32())
+    }
+}
+
+/// What this machine calls `ip`: a device, or an address behind a gateway.
+pub fn Shim.stand_in(mut s: Shim, ip: Ip) -> u32 { if ip.is_four() { s.local(ip.v4()) } else { s.net.net | s.host(ip) } }
+
+/// The stand-in of a device that has one already.
+pub fn Shim.known(s: Shim, ip: Ip) -> u32 { s.net.net | (s.stands.get(ip) ?? 0) }
+
+/// What the IPv4 address `ip` of this machine stands for. Nothing has the address 0 there.
+pub fn Shim.meant(s: Shim, ip: u32) -> Ip {
+    if s.net.bits > 0 && s.net.has(ip) { return s.hosts.get(ip ^ s.net.net) ?? NO_IP }
+    Ip.four(s.real(ip))
+}
+
+pub fn Shim.link(mut s: Shim, ends: Ends) -> Crossing {
+    Crossing { own: s.stand_in(ends.own), peer: s.stand_in(ends.peer), own_wire: ends.stand_in(ends.own), peer_wire: ends.stand_in(ends.peer) }
+}
+
+/// The address this machine uses for `ip` behind a gateway.
 pub fn Shim.local(s: Shim, ip: u32) -> u32 {
     for a in s.aliases { if a.real.has(ip) { return a.local.net | (ip ^ a.real.net) } }
     ip
 }
 
-/// The mesh address that `ip` stands for on this machine.
+/// The address behind a gateway that `ip` stands for on this machine.
 pub fn Shim.real(s: Shim, ip: u32) -> u32 {
     for a in s.aliases { if a.local.has(ip) { return a.real.net | (ip ^ a.local.net) } }
     ip
 }
 
-/// The range this machine uses for the mesh range `r`, which is a planned range or part of one.
-pub fn Shim.local_range(s: Shim, r: Range) -> Range {
-    for a in s.aliases { if a.real.bits <= r.bits && a.real.has(r.net) { return Range { net: a.local.net | (r.net ^ a.real.net), bits: r.bits } } }
+/// The range this machine uses for the range `r`, which is a planned range or part of one.
+pub fn Shim.local_range(s: Shim, r: Block) -> Block {
+    for a in s.aliases { if a.real.bits <= r.bits && a.real.has(r.net) { return Block { net: a.local.net | (r.net ^ a.real.net), bits: r.bits } } }
     r
 }
 
-/// Rewrites both addresses of an IPv4 packet that leaves for the mesh.
-pub fn Shim.to_mesh(s: Shim, mut p: [u8]) { if !s.idle() { let _ = s.rewrite(mut p, 0, p.len, true, false) } }
+/// Rewrites both addresses of an IPv4 packet that leaves through a tunnel.
+pub fn Shim.to_mesh(s: Shim, l: Crossing, mut p: [u8]) { let _ = s.rewrite(l, mut p, 0, p.len, true, false) }
 
-/// Rewrites both addresses of an IPv4 packet that arrived from the mesh.
-pub fn Shim.to_local(s: Shim, mut p: [u8]) { if !s.idle() { let _ = s.rewrite(mut p, 0, p.len, false, false) } }
+/// Rewrites both addresses of an IPv4 packet that arrived through a tunnel.
+pub fn Shim.to_local(s: Shim, l: Crossing, mut p: [u8]) { let _ = s.rewrite(l, mut p, 0, p.len, false, false) }
 
-/// Whether every address stays as it is.
-priv fn Shim.idle(s: Shim) -> bool {
-    let n = s.aliases.len()
-    n == 0 || n == 1 && s.aliases[0].real.net == s.aliases[0].local.net
+pub fn Shim.swap(s: Shim, l: Crossing, ip: u32, real: bool) -> u32 {
+    if real { return if ip == l.own { l.own_wire } else if ip == l.peer { l.peer_wire } else { s.real(ip) } }
+    if ip == l.own_wire { l.own } else if ip == l.peer_wire { l.peer } else { s.local(ip) }
 }
 
 /// Rewrites the IPv4 packet at `at`, which ends at `end` or before it. A `quoted` packet is the one
 /// inside an ICMP error and may be cut off. Returns the change of its one's complement sum.
-priv fn Shim.rewrite(s: Shim, mut p: [u8], at: u64, end: u64, real: bool, quoted: bool) -> u64 {
+pub fn Shim.rewrite(s: Shim, l: Crossing, mut p: [u8], at: u64, end: u64, real: bool, quoted: bool) -> u64 {
     if end < at + 20 || p[at] >> 4 != 4 { return 0 }
     let body = at + (p[at] & 15).to_u64() * 4
     let total = at + std.bytes.load_u16_be(p, at + 2).to_u64()
@@ -55,7 +153,7 @@ priv fn Shim.rewrite(s: Shim, mut p: [u8], at: u64, end: u64, real: bool, quoted
     let moved: u64 = 0
     for i in [at + 12, at + 16] {
         let old = u32_be(p, i)
-        let new = if real { s.real(old) } else { s.local(old) }
+        let new = s.swap(l, old, real)
         if new == old { continue }
         p[i] = (new >> 24).to_u8()
         p[i + 1] = ((new >> 16) & 0xff).to_u8()
@@ -67,7 +165,7 @@ priv fn Shim.rewrite(s: Shim, mut p: [u8], at: u64, end: u64, real: bool, quoted
     if kind == 6 && body + 18 <= stop { change += patch_sum(mut p, body + 16, moved, false) }
     if kind == 17 && body + 8 <= stop { change += patch_sum(mut p, body + 6, moved, true) }
     if kind == 1 && !quoted && (p[body] >= 3 && p[body] <= 5 || p[body] == 11 || p[body] == 12) {
-        let inner = s.rewrite(mut p, body + 8, stop, real, true)
+        let inner = s.rewrite(l, mut p, body + 8, stop, real, true)
         let _ = patch_sum(mut p, body + 2, inner, false)
     }
     change
@@ -86,32 +184,23 @@ priv fn patch_sum(mut p: [u8], at: u64, d: u64, udp: bool) -> u64 {
     0xffff - old + new
 }
 
-/// Gives each range of `wanted` that overlaps one of `used` a free local range.
-/// The alias of `wanted[0]`, this mesh itself, never changes once it exists.
-pub fn Shim.plan(mut s: Shim, wanted: Vec<Range>, used: Vec<Range>) {
-    if wanted.len() == 0 { return }
-    let mesh = Alias { real: wanted[0], local: wanted[0] }
-    let known = false
-    for a in s.aliases {
-        if a.real == wanted[0] && !known {
-            mesh = a
-            known = true
-        }
-    }
-    let blocked: Vec<Range> = []
+/// Settles the range for devices, which never changes once it exists, and gives each range of `wanted` that
+/// overlaps one of `used` a free local range.
+pub fn Shim.plan(mut s: Shim, usual: Block, wanted: Vec<Block>, used: Vec<Block>) {
+    let blocked: Vec<Block> = []
     for r in used { blocked.push(r) }
     for r in wanted { blocked.push(r) }
-    if !known && hits(used, wanted[0]) { mesh.local = free_range(wanted[0].bits, blocked) ?? wanted[0] }
+    if s.net.bits == 0 { s.net = if hits(blocked, usual) { free_range(16, blocked) ?? usual } else { usual } }
     // The local ranges in use here: aliases that stay, then the other ranges in their order.
-    let taken: Vec<Range> = [mesh.local]
-    let next: Vec<Alias> = [mesh]
+    let taken: Vec<Block> = [s.net]
+    let next: Vec<Alias> = []
     for a in s.aliases {
-        if a.real == wanted[0] || !wanted.contains(a.real) || hits(used, a.local) || hits(taken, a.local) { continue }
+        if !wanted.contains(a.real) || hits(used, a.local) || hits(taken, a.local) { continue }
         next.push(a)
         taken.push(a.local)
     }
     for r in taken { blocked.push(r) }
-    for i in 1..wanted.len() {
+    for i in 0..wanted.len() {
         let r = wanted[i]
         let done = false
         for a in next { if a.real == r { done = true } }
@@ -127,20 +216,22 @@ pub fn Shim.plan(mut s: Shim, wanted: Vec<Range>, used: Vec<Range>) {
     s.aliases = next
 }
 
-priv fn hits(list: Vec<Range>, r: Range) -> bool {
+priv fn hits(list: Vec<Block>, r: Block) -> bool {
     for o in list { if o.overlaps(r) { return true } }
     false
 }
 
 /// The last address of `r`.
-priv fn Range.last(r: Range) -> u32 { r.net | (mask(r.bits) ^ 0xffffffff) }
+priv fn Block.last(r: Block) -> u32 { r.net | (mask4(r.bits) ^ 0xffffffff) }
 
 /// A range of the given size that overlaps nothing in `blocked`: from 10.200.0.0 up, from there down,
 /// then in the other private ranges.
-priv fn free_range(bits: u32, blocked: Vec<Range>) -> Option<Range> {
-    for pool in private_ranges() {
+priv fn free_range(bits: u32, blocked: Vec<Block>) -> Option<Block> {
+    for p in private_ranges() {
+        if !p.is_four() { break }
+        let pool = p.block()
         if bits < pool.bits { continue }
-        let start = Range.of(if pool.bits == 8 { 0x0ac80000u32 } else { pool.net }, bits)
+        let start = Block.of(if pool.bits == 8 { 0x0ac80000u32 } else { pool.net }, bits)
         for up in [true, false] {
             let r = start
             while true {
@@ -158,11 +249,11 @@ priv fn free_range(bits: u32, blocked: Vec<Range>) -> Option<Range> {
                 if up {
                     let last = if hit.last() > r.last() { hit.last() } else { r.last() }
                     if last >= pool.last() { break }
-                    r = Range.of(last + 1, bits)
+                    r = Block.of(last + 1, bits)
                 } else {
                     let first = if hit.net < r.net { hit.net } else { r.net }
                     if first <= pool.net { break }
-                    r = Range.of(first - 1, bits)
+                    r = Block.of(first - 1, bits)
                 }
             }
         }
@@ -170,16 +261,41 @@ priv fn free_range(bits: u32, blocked: Vec<Range>) -> Option<Range> {
     .None
 }
 
-priv const MESH_IP: u32 = 0x0a4d0002
+priv const MESH_IP: u32 = LOW_END
 priv const LAN_IP: u32 = 0xc0a80107
 priv const OUTSIDE_IP: u32 = 0x08080808
 
-/// 10.77.0.0/16 is 10.200.0.0/16 here and 192.168.1.0/24 is 10.201.0.0/24.
+/// Here this device is 10.200.0.2 and 192.168.1.0/24 is 10.201.0.0/24.
 priv fn test_shim() -> Shim {
-    Shim { aliases: [
-        Alias { real: Range { net: 0x0a4d0000, bits: 16 }, local: Range { net: 0x0ac80000, bits: 16 } },
-        Alias { real: Range { net: 0xc0a80100, bits: 24 }, local: Range { net: 0x0ac90000, bits: 24 } },
-    ] }
+    let s = Shim.new()
+    s.net = Block { net: 0x0ac80000, bits: 16 }
+    s.aliases = [Alias { real: Block { net: 0xc0a80100, bits: 24 }, local: Block { net: 0x0ac90000, bits: 24 } }]
+    s
+}
+priv const LINK: Crossing = Crossing { own: 0x0ac80002, peer: 0x0ac80003, own_wire: LOW_END, peer_wire: HIGH_END }
+
+priv fn here(ip: u32) -> u32 { test_shim().swap(LINK, ip, false) }
+
+/// An IPv6 packet with its checksum.
+priv fn test_packet6(src: Ip, dst: Ip, proto: u8, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x60000000)
+    b.push_u16_be(body.len.to_u16())
+    b.push_byte(proto)
+    b.push_byte(64)
+    push_ip(mut b, src)
+    push_ip(mut b, dst)
+    b.push_bytes(body)
+    let c = std.bytes.Bytes.new()
+    c.push_bytes(b.view_of()[8..40])
+    c.push_u32_be(body.len.to_u32())
+    c.push_u32_be(proto.to_u32())
+    c.push_bytes(body)
+    let v = checksum(c.view_of())
+    if proto == 17 && v == 0 { v = 0xffff }
+    let at = if proto == 6 { 16u64 } else if proto == 17 { 6 } else { 2 }
+    if at + 2 <= body.len { put_u16(mut b, 40 + at, v) }
+    b
 }
 
 /// An IPv4 packet with `options` bytes of IP options. All checksums are computed from scratch, except
@@ -239,27 +355,48 @@ priv fn check_pair(real: std.bytes.Bytes, local: std.bytes.Bytes) -> bool {
     let n = real.len()
     let b = std.bytes.Bytes.new()
     b.push_bytes(real.view_of())
-    s.to_local(mut b.slice_mut(0, n))
+    s.to_local(LINK, mut b.slice_mut(0, n))
     let there = b.view_of() == local.view_of()
-    s.to_mesh(mut b.slice_mut(0, n))
+    s.to_mesh(LINK, mut b.slice_mut(0, n))
     there && b.view_of() == real.view_of()
 }
 
 test "addresses translate one to one" {
     let s = test_shim()
-    assert s.local(0x0a4d1234) == 0x0ac81234 && s.real(0x0ac81234) == 0x0a4d1234
     assert s.local(LAN_IP) == 0x0ac90007 && s.real(0x0ac90007) == LAN_IP
     assert s.local(OUTSIDE_IP) == OUTSIDE_IP && s.real(0x0ac90100) == 0x0ac90100
-    assert s.local_range(Range { net: 0x0a4d0500, bits: 24 }) == Range { net: 0x0ac80500, bits: 24 }
-    assert s.local_range(Range { net: 0xc0a80100, bits: 24 }) == Range { net: 0x0ac90000, bits: 24 }
-    assert s.local_range(Range { net: 0xc0a80000, bits: 16 }) == Range { net: 0xc0a80000, bits: 16 }
+    assert s.local_range(Block { net: 0xc0a80100, bits: 24 }) == Block { net: 0x0ac90000, bits: 24 }
+    assert s.local_range(Block { net: 0xc0a80000, bits: 16 }) == Block { net: 0xc0a80000, bits: 16 }
+    for ip in [LOW_END, HIGH_END, LAN_IP, OUTSIDE_IP] { assert s.swap(LINK, s.swap(LINK, ip, false), true) == ip }
+}
+
+test "every device gets its own number and keeps it" {
+    let s = test_shim()
+    let (a, b, c, odd) = (mesh_ip(0x10005), mesh_ip(0x20005), mesh_ip(6), mesh_ip(0xffff))
+    assert s.stand_in(a) == 0x0ac80005 && s.stand_in(b) == 0x0ac80006 && s.stand_in(c) == 0x0ac80007 && s.stand_in(a) == 0x0ac80005
+    assert s.meant(0x0ac80006) == b && s.meant(0x0ac80009) == NO_IP && s.meant(0x0ac90007) == Ip.four(LAN_IP) && s.stand_in(Ip.four(LAN_IP)) == 0x0ac90007
+    for n in [0u64, 1, 0xfffd, 0xffff] { assert !bad_host(s.host(mesh_ip(0x30000 + n))) }
+    assert !bad_host(s.host(odd))
+    // Another order after a restart changes nothing.
+    let t = test_shim()
+    t.read_placed(s.placed())?
+    assert t.stand_in(c) == 0x0ac80007 && t.stand_in(b) == 0x0ac80006 && t.stand_in(a) == 0x0ac80005
+    s.forget(a)
+    assert s.meant(0x0ac80005) == NO_IP && s.stand_in(mesh_ip(0x40005)) == 0x0ac80005
+    for bad in ["x 5\n", "fd00::1\n", "fd00::1 70000\n"] {
+        let s = test_shim()
+        assert (try s.read_placed(bad)).is_err()
+    }
+    let full = test_shim()
+    for n in 0..0x10100u64 { let _ = full.host(mesh_ip(n)) }
+    assert full.host(mesh_ip(0x99999)) == 0 && full.hosts.len() == 0xfffb
 }
 
 test "translated packets have the checksums of packets built from scratch" {
     let s = test_shim()
     for pair in [(MESH_IP, LAN_IP), (LAN_IP, MESH_IP), (OUTSIDE_IP, MESH_IP), (MESH_IP, OUTSIDE_IP), (OUTSIDE_IP, OUTSIDE_IP)] {
         let (a, b) = pair
-        let (x, y) = (s.local(a), s.local(b))
+        let (x, y) = (here(a), here(b))
         for size in [0u64, 1, 2, 7, 64, 1235] {
             for options in [0u64, 4, 40] {
                 // 0x2000 is a first fragment, 0x2010 a later one.
@@ -285,7 +422,7 @@ test "every checksum value, also a UDP checksum computed as 0" {
     for v in 0..0x10000u64 {
         put_u16(mut body, 20, v.to_u16())
         for kind in [6u8, 17] {
-            let local = test_packet(s.local(MESH_IP), s.local(LAN_IP), kind, 0, 0, true, body.view_of())
+            let local = test_packet(here(MESH_IP), here(LAN_IP), kind, 0, 0, true, body.view_of())
             if kind == 17 && std.bytes.load_u16_be(local.view_of(), 26) == 0xffff { zeros += 1 }
             assert check_pair(test_packet(MESH_IP, LAN_IP, kind, 0, 0, true, body.view_of()), local)
         }
@@ -298,13 +435,13 @@ test "a wrong checksum stays wrong" {
     let body = test_body(8, 20, 9)
     for kind in [6u8, 17] {
         let field = if kind == 6 { 36u64 } else { 26 }
-        let right = test_packet(s.local(MESH_IP), s.local(LAN_IP), kind, 0, 0, true, body.view_of())
+        let right = test_packet(here(MESH_IP), here(LAN_IP), kind, 0, 0, true, body.view_of())
         for at in [10u64, field] {
             let p = test_packet(MESH_IP, LAN_IP, kind, 0, 0, true, body.view_of())
             let bad = std.bytes.load_u16_be(p.view_of(), at) ^ 0x0100
             put_u16(mut p, at, bad)
             let n = p.len()
-            s.to_local(mut p.slice_mut(0, n))
+            s.to_local(LINK, mut p.slice_mut(0, n))
             for i in [10u64, field] { assert (std.bytes.load_u16_be(p.view_of(), i) == std.bytes.load_u16_be(right.view_of(), i)) == (i != at) }
         }
     }
@@ -319,12 +456,12 @@ test "ICMP errors: the quoted packet is translated too" {
                     for sum in [true, false] {
                         let body = test_body(8, 20, 30)
                         let real = test_packet(MESH_IP, LAN_IP, proto, options, fragment, sum, body.view_of())
-                        let local = test_packet(s.local(MESH_IP), s.local(LAN_IP), proto, options, fragment, sum, body.view_of())
+                        let local = test_packet(here(MESH_IP), here(LAN_IP), proto, options, fragment, sum, body.view_of())
                         // A TCP checksum of 0 is an ordinary value, so it does not fit the packet built from scratch.
                         if proto == 6 && !sum { continue }
                         for keep in [20 + options + 8, 20 + options + 16, 20 + options + 18, 70 + options] {
                             for from in [LAN_IP, OUTSIDE_IP] {
-                                assert check_pair(test_error(from, MESH_IP, kind, real, keep), test_error(s.local(from), s.local(MESH_IP), kind, local, keep))
+                                assert check_pair(test_error(from, MESH_IP, kind, real, keep), test_error(here(from), here(MESH_IP), kind, local, keep))
                             }
                         }
                     }
@@ -336,16 +473,16 @@ test "ICMP errors: the quoted packet is translated too" {
     let long = test_body(8, 20, 30)
     let half = test_error(LAN_IP, MESH_IP, 3, test_packet(MESH_IP, LAN_IP, 6, 0, 0, true, long.view_of()), 37)
     let last = half.view_of()[64]
-    s.to_local(mut half.slice_mut(0, 65))
-    assert half.view_of()[64] == last && u32_be(half.view_of(), 40) == s.local(MESH_IP) && u32_be(half.view_of(), 44) == s.local(LAN_IP)
+    s.to_local(LINK, mut half.slice_mut(0, 65))
+    assert half.view_of()[64] == last && u32_be(half.view_of(), 40) == here(MESH_IP) && u32_be(half.view_of(), 44) == here(LAN_IP)
     assert checksum(half.view_of()[0..20]) == 0 && checksum(half.view_of()[20..65]) == 0 && checksum(half.view_of()[28..48]) == 0
     // The quote alone needs a change here.
     let body = test_body(8, 8, 5)
     let real = test_packet(MESH_IP, OUTSIDE_IP, 17, 0, 0, true, body.view_of())
-    let local = test_packet(s.local(MESH_IP), OUTSIDE_IP, 17, 0, 0, true, body.view_of())
+    let local = test_packet(here(MESH_IP), OUTSIDE_IP, 17, 0, 0, true, body.view_of())
     assert check_pair(test_error(OUTSIDE_IP, OUTSIDE_IP, 11, real, 33), test_error(OUTSIDE_IP, OUTSIDE_IP, 11, local, 33))
     // An echo request may carry anything, also something that looks like a packet.
-    assert check_pair(test_error(MESH_IP, LAN_IP, 8, real, 33), test_error(s.local(MESH_IP), s.local(LAN_IP), 8, real, 33))
+    assert check_pair(test_error(MESH_IP, LAN_IP, 8, real, 33), test_error(here(MESH_IP), here(LAN_IP), 8, real, 33))
 }
 
 test "cut and malformed packets are safe" {
@@ -357,7 +494,7 @@ test "cut and malformed packets are safe" {
         for n in 0..p.len() {
             let cut = std.bytes.Bytes.new()
             cut.push_bytes(p.view_of()[0..n])
-            s.to_local(mut cut.slice_mut(0, n))
+            s.to_local(LINK, mut cut.slice_mut(0, n))
             assert cut.view_of() == p.view_of()[0..n]
             // The same cut with a total length that fits, inside a larger buffer.
             if n < 4 { continue }
@@ -365,7 +502,7 @@ test "cut and malformed packets are safe" {
             whole.push_bytes(p.view_of())
             put_u16(mut whole, 2, n.to_u16())
             let size = p.len()
-            s.to_local(mut whole.slice_mut(0, size))
+            s.to_local(LINK, mut whole.slice_mut(0, size))
             assert whole.view_of()[n..size] == p.view_of()[n..size]
         }
         // Every value of each header byte.
@@ -376,8 +513,8 @@ test "cut and malformed packets are safe" {
                 let size = p.len()
                 let field = odd.slice_mut(at, at + 1)
                 field[0] = v.to_u8()
-                s.to_local(mut odd.slice_mut(0, size))
-                s.to_mesh(mut odd.slice_mut(0, size))
+                s.to_local(LINK, mut odd.slice_mut(0, size))
+                s.to_mesh(LINK, mut odd.slice_mut(0, size))
             }
         }
     }
@@ -387,51 +524,54 @@ test "cut and malformed packets are safe" {
         let field = p.slice_mut(0, 1)
         field[0] = first
         let before = p.clone()
-        s.to_local(mut p.slice_mut(0, 52))
+        s.to_local(LINK, mut p.slice_mut(0, 52))
         assert p.view_of() == before.view_of()
     }
 }
 
 /// Parses "10.77.0.0/16 192.168.1.0/24".
-priv fn test_ranges(s: str) -> Vec<Range> fails { Error } {
-    let out: Vec<Range> = []
-    for p in s.split(" ") { if p != "" { out.push(parse_range(p)?) } }
+priv fn test_ranges(s: str) -> Vec<Block> fails { Error } {
+    let out: Vec<Block> = []
+    for p in s.split(" ") { if p != "" { out.push(parse_range(p)?.block()) } }
     out
 }
 
-/// Plans and shows the local range of each wanted range.
+/// Plans and shows the local range of each wanted range. The first is the usual one for devices.
 priv fn test_plan(mut s: Shim, wanted: str, used: str) -> str fails { Error } {
     let w = test_ranges(wanted)?
-    s.plan(w, test_ranges(used)?)
-    let out: Vec<str> = []
+    let usual = w[0]
+    let _ = try w.remove(0)
+    s.plan(usual, w, test_ranges(used)?)
+    let out: Vec<str> = [s.net.text()]
     for r in w { out.push(s.local_range(r).text()) }
     std.text.join(out, " ")
 }
 
 test "plan: the range of this mesh is settled by the first plan" {
-    let s = Shim { aliases: [] }
-    assert test_plan(mut s, "10.77.0.0/16", "192.168.1.0/24")? == "10.77.0.0/16" && s.idle()
-    assert test_plan(mut s, "10.77.0.0/16", "10.77.0.0/16")? == "10.77.0.0/16" && s.idle()
-    let t = Shim { aliases: [] }
-    assert test_plan(mut t, "10.77.0.0/16", "10.77.3.0/24")? == "10.200.0.0/16" && !t.idle()
+    let s = Shim.new()
+    assert test_plan(mut s, "10.77.0.0/16", "192.168.1.0/24")? == "10.77.0.0/16" && s.aliases.len() == 0
+    assert test_plan(mut s, "10.77.0.0/16", "10.77.0.0/16")? == "10.77.0.0/16" && s.aliases.len() == 0
+    let t = Shim.new()
+    assert test_plan(mut t, "10.77.0.0/16", "10.77.3.0/24")? == "10.200.0.0/16" && t.aliases.len() == 0
     assert test_plan(mut t, "10.77.0.0/16", "10.200.0.0/16")? == "10.200.0.0/16"
     assert test_plan(mut t, "10.77.0.0/16", "")? == "10.200.0.0/16"
     // The mesh keeps a pinned range, and a route to the same range makes room.
-    let p = Shim { aliases: [Alias { real: parse_range("10.77.0.0/16")?, local: parse_range("10.5.0.0/16")? }] }
+    let p = Shim.new()
+    p.net = parse_range("10.5.0.0/16")?.block()
     assert test_plan(mut p, "10.77.0.0/16 10.5.0.0/16", "10.5.0.0/16")? == "10.5.0.0/16 10.200.0.0/16"
-    assert p.local(0x0a4d0001) == 0x0a050001 && p.local(0x0a050001) == 0x0ac80001 && p.real(0x0a050001) == 0x0a4d0001
+    assert p.local(0x0a050001) == 0x0ac80001 && p.real(0x0ac80001) == 0x0a050001
 }
 
 test "plan: other aliases stay while they fit" {
-    let s = Shim { aliases: [] }
+    let s = Shim.new()
     let wanted = "10.77.0.0/16 192.168.1.0/24 192.168.2.0/24"
     assert test_plan(mut s, wanted, "192.168.0.0/16")? == "10.77.0.0/16 10.200.0.0/24 10.200.1.0/24"
     assert test_plan(mut s, wanted, "")? == "10.77.0.0/16 10.200.0.0/24 10.200.1.0/24"
     assert test_plan(mut s, wanted, "10.200.0.0/24 192.168.1.0/24")? == "10.77.0.0/16 10.200.2.0/24 10.200.1.0/24"
     assert test_plan(mut s, wanted, "10.200.2.0/24")? == "10.77.0.0/16 192.168.1.0/24 10.200.1.0/24"
-    assert test_plan(mut s, "10.77.0.0/16 192.168.1.0/24", "")? == "10.77.0.0/16 192.168.1.0/24" && s.idle()
+    assert test_plan(mut s, "10.77.0.0/16 192.168.1.0/24", "")? == "10.77.0.0/16 192.168.1.0/24" && s.aliases.len() == 0
     // A new route to a range that is already a stand-in gets another one.
-    let t = Shim { aliases: [] }
+    let t = Shim.new()
     assert test_plan(mut t, "10.77.0.0/16 192.168.1.0/24", "192.168.1.0/24")? == "10.77.0.0/16 10.200.0.0/24"
     assert test_plan(mut t, "10.77.0.0/16 10.200.0.0/16 192.168.1.0/24", "192.168.1.0/24")? == "10.77.0.0/16 10.201.0.0/16 10.200.0.0/24"
 }
@@ -449,12 +589,12 @@ test "plan: where free ranges come from" {
         ("10.77.0.0/16 192.168.1.9/32", "192.168.1.0/24 10.200.0.0/32", "10.77.0.0/16 10.200.0.1/32"),
     ] {
         let (wanted, used, expected) = c
-        let s = Shim { aliases: [] }
+        let s = Shim.new()
         assert test_plan(mut s, wanted, used)? == expected
     }
     // A default route leaves nothing free.
-    let s = Shim { aliases: [] }
-    let mesh = Range { net: 0x0a4d0000, bits: 16 }
-    s.plan([mesh], [Range { net: 0, bits: 0 }])
-    assert s.local_range(mesh) == mesh
+    let s = Shim.new()
+    let usual = Block { net: 0x0a4d0000, bits: 16 }
+    s.plan(usual, [], [NO_BLOCK])
+    assert s.net == usual
 }

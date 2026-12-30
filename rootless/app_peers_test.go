@@ -12,7 +12,7 @@ import (
 )
 
 func testPeerPacket(generation uint64) []byte {
-	b := make([]byte, 60)
+	b := make([]byte, 80)
 	b[0] = 1
 	binary.LittleEndian.PutUint64(b[32:], generation)
 	return b
@@ -49,7 +49,7 @@ func TestAppPeerLifecycle(t *testing.T) {
 	defer conn.Close()
 	defer remote.Close()
 	allowed := true
-	peers := newAppPeers(context.Background(), conn, netip.MustParseAddr("10.2.0.1"), 9443, nil, func(string) bool { return allowed })
+	peers := newAppPeers(context.Background(), conn, netip.MustParseAddr("10.2.0.1"), netip.MustParseAddr("fd12::1"), 9443, nil, func(string) bool { return allowed })
 	defer peers.close()
 	id := [32]byte{1}
 	send := func(frame []byte) *appPeer {
@@ -109,7 +109,7 @@ func TestAppPeerRelayLoss(t *testing.T) {
 	conn, remote := net.Pipe()
 	defer conn.Close()
 	defer remote.Close()
-	peers := newAppPeers(context.Background(), conn, netip.MustParseAddr("10.2.0.1"), 9443, nil, func(string) bool { return true })
+	peers := newAppPeers(context.Background(), conn, netip.MustParseAddr("10.2.0.1"), netip.MustParseAddr("fd12::1"), 9443, nil, func(string) bool { return true })
 	defer peers.close()
 	packet := testPeerPacket(42)
 	if err := peers.receive(packet); err != nil {
