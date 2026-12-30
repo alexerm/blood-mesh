@@ -428,7 +428,7 @@ def run():
     for name in ("server", "alpha", "beta", "second", "other"):
         (work / name).mkdir(mode=0o700)
         cards[name] = admin("keygen", "/w/" + name)
-    admin("init", "/w/admin", "home", cards["server"], "10.77.0.0")
+    admin("init", "/w/admin", "home", cards["server"])
     for env in peers:
         admin("add", "/w/admin", env, cards[env], "gateways")
         admin("policy-segment", "/w/admin", env + "-jobs", env + ":tcp/8443")

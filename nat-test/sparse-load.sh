@@ -29,8 +29,11 @@ docker network create --internal "$tag" >/dev/null
 run() {
   local name=$1; shift
   docker run -d --name "$tag-$name" --network "$tag" --cap-add NET_ADMIN --device /dev/net/tun \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
     -v "$bin:/mesh:ro" -v "$work/$name:/d:ro" "$img" "$@" >/dev/null
 }
+# status NODE EXPRESSION: a value from `mesh status json`
+status() { docker exec "$tag-$1" /mesh status /m json | perl -MJSON::PP -0777 -e '$s=decode_json(<STDIN>); print eval $ARGV[0]' "$2" | grep .; }
 run server own /mesh server /m 51820
 server_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$tag-server")
 test -n "$server_ip"
@@ -46,9 +49,13 @@ for c in alice bob; do
   done
 done
 # Time one request from a cold peer cache, including directory and hybrid handshake.
-reply=$(docker exec "$tag-alice" ping -n -c 1 -W 5 10.77.0.3)
+B=$(status bob '$s->{address6}')
+reply=$(docker exec "$tag-alice" ping -n -c 1 -W 5 "$B")
 echo "$reply"
 awk -F'time=' '/bytes from/ && NF == 2 && $2+0 < 300 { ok=1 } END { exit !ok }' <<<"$reply"
+# Alice's IPv4 programs reach Bob at the stand-in that her machine gave him.
+B4=$(status alice '(grep { $_->{name} eq "bob" } @{$s->{peers}})[0]{address}')
+docker exec "$tag-alice" ping -n -c 1 -W 5 "$B4"
 run job sh -ec "own; /mesh join /m $server_ip:51820 /m/ticket job; exec /mesh up /m $server_ip:51820 mesh0"
 deadline=$((SECONDS + 35))
 until docker exec "$tag-job" /mesh status /m 2>/dev/null | grep -q 'version 2, server connected'; do
@@ -56,6 +63,7 @@ until docker exec "$tag-job" /mesh status /m 2>/dev/null | grep -q 'version 2, s
   if [ "$SECONDS" -ge "$deadline" ] || [ "$(docker inspect -f '{{.State.Running}}' "$tag-job")" != true ]; then exit 1; fi
   sleep 0.3
 done
-docker exec "$tag-job" ping -n -c 1 -W 5 10.77.0.2
+A=$(status alice '$s->{address6}')
+docker exec "$tag-job" ping -n -c 1 -W 5 "$A"
 echo 'Passed: two approved clients, a ticket join and a live map update with 50,000 signed records.'
 failed=0

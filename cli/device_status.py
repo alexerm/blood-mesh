@@ -92,7 +92,7 @@ def inspect(home, core):
         live = json.loads(running.stdout)
         info.update(
             name=live["name"],
-            address=live["address"],
+            address=live["address6"],
             network=live["network"],
             peer_count=len(live["peers"]),
             server_connected=live["server_connected"] is True,

@@ -15,7 +15,7 @@ as it needs them.
 
 > [!IMPORTANT]
 > **Source alpha for Linux, macOS and Android.** Use disposable test networks while the protocol and privileged helpers await independent review.
-> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.2) · [Apache 2.0](LICENSE)
+> [Security model](SECURITY.md) · [Release notes](https://github.com/alexerm/blood-mesh/releases/tag/v0.1.0-alpha.3) · [Apache 2.0](LICENSE)
 
 ## Run your AI agent in the cloud. Work with it like it’s on your laptop.
 
@@ -27,7 +27,7 @@ inside the same remote sandbox. Both stay off the public internet.
 
 **Set up the sandbox template once.** Include Mesh in the image and mount a
 ticket at boot. Every new sandbox joins with its own keys, name and private
-IP. Give the next agent a different name and you can try two fixes side by side.
+IPv6 address. Give the next agent a different name and you can try two fixes side by side.
 
 **Four sandboxes, all reachable in under a second.** In a [local Docker test](nat-test/sandbox-start.sh),
 the laptop received a TCP reply **96 to 146 ms** after each sandbox's first
@@ -80,7 +80,7 @@ release/sandbox.sh .blood/mesh-linux-amd64 "$admin/workspace-pass.ticket" \
 ```
 
 Bind the agent's authenticated dashboard and preview server to the sandbox's
-mesh IP. For a network named `home` and a sandbox named `agent`, open
+mesh address (`mesh0`, IPv6). For a network named `home` and a sandbox named `agent`, open
 `http://agent.home.mesh:8080` and `http://agent.home.mesh:3000` in a browser
 configured to use [Mesh with proxy DNS](#join-a-network). Keep the ticket private.
 Anyone with a copy can join until it expires or you run `mesh remove workspace-pass`
@@ -164,14 +164,14 @@ gateway when you want to browse from home.
 Scan an invitation on [Android](android/README.md) and tap **Exit gateway**.
 On [Linux or macOS](#join-a-network), use `mesh exit DIR NAME` with the full tunnel.
 
-## Connect two networks, even when their addresses overlap
+## Connect two networks without renumbering
 
-Your lab and office both use `10.77.0.0/16`. Keep both address ranges and
-both sets of admins. [Set up aliases on a Linux gateway](docs/OPERATIONS.md#bridge-two-networks)
-and have both owners approve the routes. Now you can reach `db.work.mesh`
-from the lab, even if a lab machine has the same IP.
+Your lab and office each have their own mesh and their own admins. Every mesh
+gets its IPv6 range from its owner's key, so the two ranges stay separate.
+[Enroll one Linux machine in both](docs/OPERATIONS.md#bridge-two-networks) and
+have both owners approve the routes. Now you can reach `db.work.mesh` from the lab.
 
-![Both databases use 10.77.0.2. In the lab, db.lab.mesh resolves to 10.77.0.2 and db.work.mesh resolves to the alias 10.99.0.2.](art/bridge.svg)
+![The lab network has the range fdaa:bbcc:ddee::/48 and the work network fd22:3344:5566::/48. From the lab, db.lab.mesh and db.work.mesh both answer.](art/bridge.svg)
 
 ## Try a local network
 
@@ -332,7 +332,9 @@ covers the owner key, invitation handling and relay trust.
 ## Limits
 
 - The coordinator needs a reachable IPv4 endpoint. It runs outside the mesh.
-- The Blood client carries IPv4. [TCP fallback](docs/fallback.md) is available on restrictive networks.
+- Devices have IPv6 addresses inside the mesh. The path between them and to the coordinator is IPv4. [TCP fallback](docs/fallback.md) is available on restrictive networks.
+- Private networks behind a gateway and exit traffic are IPv4.
+- Every device and the coordinator need the same version. Networks from alpha.2 or earlier need a new setup and new invitations.
 - Gateways and exits run on Linux and require permanent membership. Local DNS can still use the LAN with an exit enabled.
 - [SSO](docs/ENROLLMENT.md#sso-and-workload-identity) checks identity at enrollment. Remove existing devices separately when someone leaves.
 

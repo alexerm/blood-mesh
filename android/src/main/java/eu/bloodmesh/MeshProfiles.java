@@ -46,6 +46,13 @@ final class MeshProfiles {
         return server.isEmpty() ? "New mesh" : server;
     }
 
+    /** Whether this phone joined before meshes had IPv6 addresses. Those keys and tickets no longer work. */
+    static boolean outdated(SharedPreferences prefs) {
+        return outdated(prefs.getBoolean("joined", false), prefs.getString("address", ""));
+    }
+
+    static boolean outdated(boolean joined, String address) { return joined && !MeshAddresses.isMesh(address); }
+
     static MeshProfiles create(File files) throws IOException {
         MeshProfiles next = new MeshProfiles(files, UUID.randomUUID().toString().replace("-", "").substring(0, 12));
         if (!next.home.mkdir()) throw new IOException();

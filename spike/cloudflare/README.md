@@ -36,12 +36,15 @@ its assigned IPv4 address. The test supplies these bindings in memory to
 The native `up-static` command accepts a loopback adapter and a connected
 packet socket. It starts peer handshakes using the signed roster. It excludes
 ticket memberships, gateway routes and compact maps. The Durable Object
-associates the source address with the accepted socket. The shared
-[Blood relay code](../../src/relay_core.blood) checks the frame, extracts the
+associates the source address with the accepted socket. The
+[Blood relay code](frame/relay_core.blood) checks the frame, extracts the
 destination and replaces it with the authenticated source. JavaScript sends
 the resulting bytes to the socket tagged with the destination address.
 Each relayed packet crosses the object once. Peers authenticate and decrypt
 their own traffic. The object sees mesh addresses and packet metadata.
+
+**This experiment works with 0.1.0-alpha.2.** It keeps a copy of that version's
+IPv4 frame code. Later versions use IPv6 frames.
 
 **Use only disposable networks.** The relay credential table is separate
 from the signed map. This mode has no automatic membership updates or

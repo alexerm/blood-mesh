@@ -180,7 +180,7 @@ async function main(env = process.env, overrides = {}) {
       bundle = JSON.parse(ticket.toString('utf8'));
       ticket = Buffer.from(bundle.ticket, 'base64');
     }
-    if (policy && ticket.length !== 148) throw new Error('Ticket broker returned an invalid ticket');
+    if (policy && ticket.length !== 144) throw new Error('Ticket broker returned an invalid ticket');
     if (policy) {
       const secret = crypto.createHash('sha256').update(ticket).digest('hex');
       fs.writeFileSync(path.join(dir, 'release'), JSON.stringify({ origin: broker.origin, policy, pin, secret }), { mode: 0o600, flag: 'wx' });

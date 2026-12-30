@@ -183,7 +183,7 @@ print(json.dumps(dict(subject="same", jti=r["token"], expires=int(time.time())+3
         post("join", "job2", 403)
         post("leave", hashlib.sha256(ticket).hexdigest())
         post("join", "job1", 403)
-        self.assertEqual(len(post("join", "job2")), 148)
+        self.assertEqual(len(post("join", "job2")), 144)
         [policy] = json.loads(self.cli(self.owner, "enrollment", "status", "--devices", "--json"))
         self.cli(self.owner, "remove", policy["devices"][0]["name"])
         self.assertNotIn("ticket ci", self.cli(self.owner, "list", admin))

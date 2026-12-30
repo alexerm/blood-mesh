@@ -75,7 +75,8 @@ public final class MeshTile extends TileService implements SharedPreferences.OnS
         if (MeshService.running) {
             settings.edit().putBoolean("wanted", false).apply();
             startService(new Intent(this, MeshService.class).setAction("disconnect"));
-        } else if (!settings.getBoolean("joined", false) || VpnService.prepare(this) != null) {
+        } else if (!settings.getBoolean("joined", false) || MeshProfiles.outdated(settings)
+                || VpnService.prepare(this) != null) {
             Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             if (Build.VERSION.SDK_INT >= 34) {
                 startActivityAndCollapse(PendingIntent.getActivity(this, 0, open,

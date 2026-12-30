@@ -69,6 +69,17 @@ int main(void) {
   p[20]=0; p[21]=53; p[22]=0x12; p[23]=0x34; bm_dns_checksums(p,20,n-20);
   bm_android_dns_reply(p,n); assert(p[12]==1 && p[13]==1 && p[14]==1 && p[15]==1); valid_checksums(p,n);
   n=packet(p,"com",3); memcpy(original,p,n); assert(bm_android_dns_query(p,n,3)==BM_DNS_PASS && !memcmp(p,original,n));
+  /* The resolver follows the /16 that the phone picked, and an AAAA question passes like an A one. */
+  n=packet(p,"mesh",3); p[13]=193; p[n-3]=28; bm_dns_checksums(p,20,n-20);
+  assert(bm_android_dns_query(p,n,3)==BM_DNS_PASS && p[17]==193 && p[18]==255 && p[19]==253); valid_checksums(p,n);
+  n=packet(p,"com",2); p[13]=193; assert(bm_android_dns_query(p,n,2)==BM_DNS_PASS);
+  p[17]=193; assert(bm_android_dns_query(p,n,2)==BM_DNS_FORWARD);
+  /* IPv6 packets between devices stay as they are, also with a UDP port 53. */
+  memset(p,0,256); p[0]=0x60; p[5]=8; p[6]=17; p[7]=64; p[8]=p[24]=0xfd; p[9]=17; p[43]=53; p[45]=8;
+  for (int mode=2; mode<4; mode++) {
+    memcpy(original,p,48); assert(bm_android_dns_query(p,48,mode)==BM_DNS_PASS);
+    bm_android_dns_reply(p,48); assert(!memcmp(p,original,48));
+  }
   n=packet(p,"mesh",3); p[6]=0x20; assert(bm_android_dns_query(p,n,3)==BM_DNS_DROP);
   n=packet(p,"mesh",3); p[40]=0xc0; assert(bm_android_dns_query(p,n,3)==BM_DNS_DROP);
 #ifdef __linux__

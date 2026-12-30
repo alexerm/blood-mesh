@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const appTestProfile = `{"Subject":"worker","Peer":"abc","Protected":["private.example"],"Apps":[{"Host":"app.private.example","Port":443,"Gateway":"10.12.0.5","Listener":8443,"Service":"web","Grant":"g1","Expiry":4102444800}]}`
+const appTestProfile = `{"Subject":"worker","Peer":"abc","Protected":["private.example"],"Apps":[{"Host":"app.private.example","Port":443,"Gateway":"fd12::5","Listener":8443,"Service":"web","Grant":"g1","Expiry":4102444800}]}`
 
 func TestAppProxyDeniesBeforeNetworking(t *testing.T) {
 	for _, tc := range []struct {
@@ -35,7 +35,7 @@ func TestAppProxyFrame(t *testing.T) {
 		client, server := net.Pipe()
 		defer client.Close()
 		dial, err := newAppDialer([]byte(appTestProfile), func(_ context.Context, ip netip.Addr, port uint16) (net.Conn, error) {
-			if ip.String() != "10.12.0.5" || port != 8443 {
+			if ip.String() != "fd12::5" || port != 8443 {
 				t.Fatal(ip, port)
 			}
 			return client, nil
@@ -89,7 +89,7 @@ func TestAppProxyPublic(t *testing.T) {
 }
 
 func TestAppProxyInvalidProfile(t *testing.T) {
-	for _, bad := range []string{strings.Replace(appTestProfile, "g1", `g1\n`, 1), strings.Replace(appTestProfile, "web", strings.Repeat("x", 255), 1), strings.Replace(appTestProfile, "10.12.0.5", "bad", 1), `{}`, strings.Replace(appTestProfile, "private.example", "", 1)} {
+	for _, bad := range []string{strings.Replace(appTestProfile, "g1", `g1\n`, 1), strings.Replace(appTestProfile, "web", strings.Repeat("x", 255), 1), strings.Replace(appTestProfile, "fd12::5", "bad", 1), `{}`, strings.Replace(appTestProfile, "private.example", "", 1)} {
 		if _, err := appDialer([]byte(bad), nil); err == nil {
 			t.Fatal(bad)
 		}

@@ -108,14 +108,21 @@ public final class MeshService extends VpnService {
         try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
             line = in.readLine();
         }
-        if (p.waitFor()!=0 || line==null || !line.contains(" is "))
-            throw new IOException("Join failed. Check the server, device name and ticket.");
-        String ip = line.substring(line.lastIndexOf(' ')+1);
-        if (!android.util.Patterns.IP_ADDRESS.matcher(ip).matches()) throw new IOException("Invalid mesh address");
+        String ip = MeshAddresses.joined(p.waitFor()==0 ? line : null);
         if (!prefs.edit().putString("address",ip).putBoolean("joined",true).commit())
             throw new IOException("Could not save the device");
         ticket.delete();
         return ip;
+    }
+
+    /** Asks the engine which addresses the next `mesh up` will use. The VPN needs them before that starts. */
+    private MeshAddresses addresses() throws Exception {
+        Process p = launch("addresses",dir.getPath());
+        String line;
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            line = in.readLine();
+        }
+        return MeshAddresses.parse(p.waitFor()==0 ? line : null);
     }
 
     private JSONObject readStatus() throws Exception {
@@ -131,6 +138,11 @@ public final class MeshService extends VpnService {
     private void connect() {
         int delay = 1;
         try {
+            if (MeshProfiles.outdated(prefs)) {
+                prefs.edit().putBoolean("wanted",false).apply();
+                state("error","Enroll again with a new invitation.");
+                return;
+            }
             while (!stopping) {
                 long generation = revision.get();
                 String mode = prefs.getString("transport","auto");
@@ -139,7 +151,7 @@ public final class MeshService extends VpnService {
                         TcpFallback.start(this,server,"tcp".equals(mode))) {
                     String endpoint = proxy == null ? server : proxy.endpoint();
                     String ip = join(endpoint);
-                    startTunnel(ip,endpoint);
+                    startTunnel(addresses(),endpoint);
                     monitor(ip,generation,proxy);
                     delay = 1;
                 } catch (Exception e) {
@@ -168,17 +180,17 @@ public final class MeshService extends VpnService {
         }
     }
 
-    private void startTunnel(String ip,String endpoint) throws Exception {
-        String prefix = ip.substring(0,ip.indexOf('.',ip.indexOf('.')+1));
+    private void startTunnel(MeshAddresses own,String endpoint) throws Exception {
         String channel = UUID.randomUUID().toString();
         String exit = prefs.getString("exit","");
         boolean full = !exit.isEmpty(), dns = prefs.getBoolean("dns",true);
         Builder builder = new Builder().setSession("Blood Mesh").setMtu(1280)
-                .addAddress(ip,32).addRoute(prefix+".0.0",16)
+                .addAddress(own.mesh,128).addRoute(own.meshNet,48)
+                .addAddress(own.standIn,32).addRoute(own.standInNet,16)
                 .addDisallowedApplication(getPackageName());
-        if (full) builder.addRoute("0.0.0.0",0);
-        else builder.allowFamily(android.system.OsConstants.AF_INET6);
-        if (dns || full) builder.addDnsServer(full ? "1.1.1.1" : prefix+".255.253");
+        // An exit carries IPv4 only. The engine drops other IPv6 traffic, so none of it goes around the exit.
+        if (full) builder.addRoute("0.0.0.0",0).addRoute("::",0);
+        if (dns || full) builder.addDnsServer(full ? "1.1.1.1" : own.resolver());
         for (String app : prefs.getStringSet("excludedApps",java.util.Collections.emptySet())) {
             try { builder.addDisallowedApplication(app); }
             catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Compare actual Alice process RSS with ten active peers in two directory sizes.
+# MESH_LINUX_PATH is the Linux mesh. MESH_MAC_PATH, a mesh for this machine, makes the keys and lists;
+# without it the Linux mesh does that in a container.
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,32 +34,40 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 fail() { echo "FAIL: $*"; exit 1; }
-cp "${MESH_MAC_PATH:-$root/.blood/native/mesh}" "$work/mesh-mac"
 cp "${MESH_LINUX_PATH:-$root/.blood/native/mesh-linux-arm64}" "$work/mesh-linux"
-chmod +x "$work/mesh-mac" "$work/mesh-linux"
+chmod +x "$work/mesh-linux"
+if [ -n "${MESH_MAC_PATH:-}" ]; then
+  cp "$MESH_MAC_PATH" "$work/mesh-mac"; chmod +x "$work/mesh-mac"
+  admin() { "$work/mesh-mac" "$@"; }
+else
+  admin() { docker run --rm --label "$label" --network none -v "$work:$work" "$img" "$work/mesh-linux" "$@"; }
+fi
 echo "Isolated binaries:"
-shasum -a 256 "$work/mesh-mac" "$work/mesh-linux"
+shasum -a 256 "$work"/mesh-*
 docker network create --internal --label "$label" "$tag" >/dev/null
 run() {
   local dir=$1 node=$2; shift 2
   docker run -d --label "$label" --name "$tag-$node" --network "$tag" --cap-add NET_ADMIN --device /dev/net/tun \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
     -v "$work/mesh-linux:/mesh:ro" -v "$dir/$node:/d" "$img" "$@" >/dev/null
 }
 status() { docker exec "$tag-alice" /mesh status /m json; }
+# address NODE: its mesh address
+address() { docker exec "$tag-$1" /mesh status /m json | perl -MJSON::PP -0777 -e 'print decode_json(<STDIN>)->{address6}'; }
 count_peers() { perl -MJSON::PP -0777 -e '$j=decode_json(<>); print scalar @{$j->{peers}}'; }
 rss() { docker exec "$tag-alice" sh -c 'awk "/^VmRSS:/ {print \$2}" /proc/1/status'; }
 case_run() {
-  local base=$1 total=$2 dir="$work/$2" node ip end reply latency peers sample median
+  local base=$1 total=$2 dir="$work/$2" node ip end reply latency peers sample median bob4
   mkdir "$dir"
   echo "Generating $base records for final directory of $total"
-  "$work/mesh-mac" sparse-bench "$dir" "$base"
+  admin sparse-bench "$dir" "$base"
   for i in {1..9}; do
     node="peer$i"
-    "$work/mesh-mac" keygen "$dir/$node" > "$dir/$node.card"
-    "$work/mesh-mac" add "$dir/admin" "$node" "$(cat "$dir/$node.card")" all >/dev/null
+    admin keygen "$dir/$node" > "$dir/$node.card"
+    admin add "$dir/admin" "$node" "$(cat "$dir/$node.card")" all >/dev/null
   done
   for node in alice bob peer{1..9}; do
-    "$work/mesh-mac" export "$dir/admin" "$node"
+    admin export "$dir/admin" "$node"
     cp "$dir/admin/admin.pub" "$dir/$node/admin.pub"
     cp "$dir/admin/$node.map" "$dir/$node/network.map"
   done
@@ -82,8 +92,9 @@ case_run() {
   echo "$total cold peers: $peers"
   [ "$peers" = 0 ] || fail "expected no cold peers, got $peers"
   for i in {0..9}; do
-    if [ "$i" = 0 ]; then node=bob; ip=10.77.0.3
-    else node="peer$i"; ip="10.77.$(((base + i) / 256)).$(((base + i) % 256))"; fi
+    if [ "$i" = 0 ]; then node=bob; else node="peer$i"; fi
+    ip=$(address "$node")
+    [ -n "$ip" ] || fail "$node has no mesh address"
     reply=$(docker exec "$tag-alice" ping -n -c 1 -W 5 "$ip") || fail "first ping to $node ($ip) failed"
     latency=$(awk -F'time=' '/bytes from/ && NF == 2 {split($2,a," "); print a[1]}' <<< "$reply")
     echo "$total $node $ip first packet: ${latency:-missing} ms"
@@ -93,6 +104,9 @@ case_run() {
   echo "$total active peers: $peers"
   [ "$peers" = 10 ] || fail "expected ten active peers, got $peers"
   status | perl -MJSON::PP -0777 -e '$j=decode_json(<>); @got=sort map { $_->{name} } @{$j->{peers}}; @want=sort ("bob", map { "peer$_" } 1..9); die "unexpected peers: @got\n" unless "@got" eq "@want"' || fail 'active peer identities differ'
+  bob4=$(status | perl -MJSON::PP -0777 -e 'print map { $_->{address} } grep { $_->{name} eq "bob" } @{decode_json(<>)->{peers}}')
+  docker exec "$tag-alice" ping -n -c 1 -W 5 "$bob4" >/dev/null || fail "bob does not answer at his IPv4 stand-in ($bob4)"
+  echo "$total bob answers at his IPv4 stand-in $bob4"
   echo "$total RSS samples (KiB):"
   for i in {1..7}; do sample=$(rss); [ -n "$sample" ] || fail 'missing mesh RSS'; echo "$sample" | tee -a "$dir/rss"; sleep 1; done
   median=$(sort -n "$dir/rss" | sed -n '4p')

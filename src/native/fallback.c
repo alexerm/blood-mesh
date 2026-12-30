@@ -73,7 +73,7 @@ static int mesh_packet(const unsigned char *p, size_t n) {
     case 2: return n == 92;
     case 3: return n == 64;
     case 4: return n >= 32 && n <= MAX_PACKET;
-    case 16: return n >= 12 && n <= MAX_PACKET && mesh_packet(p + 8, n - 8);
+    case 16: return n >= 24 && n <= MAX_PACKET && mesh_packet(p + 20, n - 20); /* RELAY_HEADER in node.blood */
     case 17: return n == 4;
     default: return 0;
     }

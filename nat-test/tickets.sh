@@ -30,10 +30,12 @@ reach() { r=0; t=$(wait_ping "$1" "$2" up "${4:-15}") || r=1; check $r "$3 (${t}
 # apart FROM IP TEXT: no ping of 10 gets through. Only meaningful once FROM reaches something else.
 apart() { local got; got=$(docker exec $p-"$1" ping -n -c 10 -i 0.2 -W 1 "$2" 2>/dev/null | sed -n 's/.* \([0-9]*\) received.*/\1/p' || true); [ "$got" = 0 ] && r=0 || r=1; check $r "$3 (${got:-?} of 10 pings)"; }
 publish() { cp "$work/admin/network.map" "$work/server/network.map.new"; mv "$work/server/network.map.new" "$work/server/network.map"; }
-run() { docker run -d --label $p --cap-add NET_ADMIN --device /dev/net/tun --name $p-"$1" --network $p -v "$bin":/mesh:ro -v "$work/$1":/d "${@:2}" >/dev/null; }
+run() { docker run -d --label $p --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --name $p-"$1" --network $p -v "$bin":/mesh:ro -v "$work/$1":/d "${@:2}" >/dev/null; }
 up="own; exec /mesh up /m $net.10:51820 mesh0"
 device() { run "$1" $img sh -ec "$up"; }
 job() { mkdir -p "$work/$1"; cp "$work/admin/$2.ticket" "$work/$1/ticket"; run "$1" $img sh -ec "ip=\$(/mesh join /d $net.10:51820 /d/ticket $1 | awk '{print \$3}'); echo \$ip > /d/ip; $up"; }
+# address NAME: from the first line of `mesh up`
+address() { for _ in $(seq 150); do docker logs $p-"$1" 2>&1 | sed -n "s/^$1 is \(fd[0-9a-f:]*\),.*/\1/p" | tail -1 | grep . && return; sleep 0.1; done; echo none; }
 ip_of() { for _ in $(seq 150); do [ -s "$work/$1/ip" ] && { cat "$work/$1/ip"; return; }; sleep 0.1; done; echo none; }
 logged() { # logged CONTAINER TEXT SECONDS
   local s=$SECONDS; while [ $((SECONDS - s)) -le "$3" ]; do docker logs $p-"$1" 2>&1 | grep -x "$2" >/dev/null && return 0; sleep 0.2; done; return 1; }
@@ -41,20 +43,20 @@ logged() { # logged CONTAINER TEXT SECONDS
 docker network create --label $p --subnet $net.0/24 $p >/dev/null
 mkdir "$work"/{server,laptop,web,db}
 for d in server laptop web db; do mesh keygen /w/$d > "$work/$d.card"; done
-mesh init /w/admin home "$(cat "$work/server.card")" 10.77.0.0 >/dev/null
+mesh init /w/admin home "$(cat "$work/server.card")" >/dev/null
 mesh add /w/admin laptop "$(cat "$work/laptop.card")" all >/dev/null
 mesh add /w/admin web "$(cat "$work/web.card")" web >/dev/null
 mesh add /w/admin db "$(cat "$work/db.card")" db >/dev/null
 mesh ticket /w/admin ci 1h 30s web >/dev/null
 for d in server laptop web db; do cp "$work"/admin/{admin.pub,network.map} "$work/$d/"; done
-W=10.77.0.3 D=10.77.0.4
 run server --ip $net.10 $img own /mesh server /m 51820
 device laptop; device web; device db
+W=$(address web) D=$(address db)
 reach laptop $W "laptop reaches web"; reach laptop $D "laptop reaches db"
 
 t=$(now); for j in j1 j2 j3 j4; do job $j ci & done; wait
 for j in j1 j2 j3 j4; do ip_of $j > "$work/$j.addr" & done; wait
-ips=$(cat "$work"/j?.addr | sort -u | grep -c '^10\.77\.' || true)
+ips=$(cat "$work"/j?.addr | sort -u | grep -c '^fd[0-9a-f:]*$' || true)
 [ "$ips" = 4 ] && r=0 || r=1; check $r "4 jobs join at once with one ticket, $ips addresses ($(since "$t")s)"
 J1=$(cat "$work/j1.addr") J2=$(cat "$work/j2.addr")
 reach j1 $W "a job reaches web"; reach laptop "$J1" "laptop reaches a job"; reach j1 "$J2" "jobs in one segment reach each other"

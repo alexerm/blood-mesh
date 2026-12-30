@@ -10,7 +10,7 @@ enum { AT, LEN, IP, PORT, WORDS };
 
 /* A packet from the tunnel device has this much free space around it, enough to encrypt it where it
    lies and to put a relay header in front. No other packet of the batch uses that space. */
-#define HEAD 24
+#define HEAD 40
 #define TAIL 32
 /* The largest datagram or packet this program handles. */
 #define PACKET 2048

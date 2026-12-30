@@ -7,21 +7,24 @@ test "signed directory proofs bind devices and policy" {
         let admin = Sig.Ed25519.public(ed)?
         admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
         let devices: Vec<Device> = []
-        for i in 0..257 {
-            devices.push(Device { name: "node", ip: i.to_u32() + 1, wg: [1u8; 32], id: [2u8; 32], segments: 1 })
+        let net = mesh_net(admin.view_of())?
+        for _ in 0..257 {
+            let (wg, id) = (random_key()?, random_key()?)
+            devices.push(Device { name: "node", ip: device_ip(net, wg, id)?, wg, id, segments: 1 })
         }
-        let m = NetMap { version: 7, next_ip: 258, name: "home", devices, tickets: [], segments: ["main"], routes: [Route { name: "lan", kind: ROUTE_LAN, via: 10, range: Range.of(0x0a000000, 8) }], isolated: 0, rules: [], root: [0u8; 32], count: 0, compact: false }
+        let (gateway, last_ip) = (devices[9].ip, devices[256].ip)
+        let m = NetMap { version: 7, net, name: "home", devices, tickets: [], segments: ["main"], routes: [Route { name: "lan", kind: ROUTE_LAN, via: gateway, range: Range.of(Ip.four(0x0a000000), 104) }], isolated: 0, rules: [], root: [0u8; 32], count: 0, compact: false }
         let full = m.sign(ed, dsa)?
         let opened = NetMap.open(admin.view_of(), full.view_of())?
         assert opened.count == 257 && !opened.compact && opened.devices.len() == 257
         let tree = Directory.build(opened)?
         let proof = tree.proof(opened, 256)?
         assert proof.len() < 1100 && opened.proven(proof.view_of())? == opened.devices[256]
-        let subset = tree.compact(opened, full.view_of(), 257)?
+        let subset = tree.compact(opened, full.view_of(), last_ip)?
         let node = NetMap.open(admin.view_of(), subset.view_of())?
-        assert node.compact && node.devices.len() == 3 && node.devices[1].ip == 257 && node.devices[2].ip == 10
+        assert node.compact && node.devices.len() == 3 && node.devices[1].ip == last_ip && node.devices[2].ip == gateway
         assert (try node.sign(ed, dsa)).is_err()
-        let welcome = tree.compact(opened, full.view_of(), 0)?
+        let welcome = tree.compact(opened, full.view_of(), NO_IP)?
         assert NetMap.open(admin.view_of(), welcome.view_of())?.devices.len() == 2
         for at in [0u64, 12, 20, 52, full.len() - 1] {
             let bad = std.bytes.Bytes.new()
@@ -46,8 +49,9 @@ test "small sparse directory remains sparse after removing devices" {
         let dsa = random_key()?
         let admin = Sig.Ed25519.public(ed)?
         admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
-        let d = Device { name: "server", ip: 1, wg: [1u8; 32], id: [2u8; 32], segments: 1 }
-        let m = NetMap { version: 8, next_ip: 2, name: "home", devices: [d.clone()], tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 1, compact: false }
+        let net = mesh_net(admin.view_of())?
+        let d = Device { name: "server", ip: device_ip(net, [1u8; 32], [2u8; 32])?, wg: [1u8; 32], id: [2u8; 32], segments: 1 }
+        let m = NetMap { version: 8, net, name: "home", devices: [d.clone()], tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 1, compact: false }
         let full = m.sign(ed, dsa)?
         let opened = NetMap.open(admin.view_of(), full.view_of())?
         assert opened.count == 1 && opened.devices[0] == d
@@ -59,7 +63,7 @@ test "small sparse directory remains sparse after removing devices" {
         extra.push_bytes(proof.view_of())
         extra.push_byte(0)
         assert (try opened.proven(extra.view_of())).is_err()
-        let subset = tree.compact(opened, full.view_of(), 1)?
+        let subset = tree.compact(opened, full.view_of(), d.ip)?
         assert NetMap.open(admin.view_of(), subset.view_of())?.devices.len() == 1
     }
 }

@@ -70,7 +70,7 @@ func newAppDialer(data []byte, mesh func(context.Context, netip.Addr, uint16) (n
 		ip, err := netip.ParseAddr(r.Gateway)
 		key := endpoint{host, r.Port}
 		_, duplicate := routes[key]
-		if duplicate || host == "" || err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || r.Port == 0 || r.Listener == 0 || r.Expiry <= 0 || !gatewayID(r.Grant) || !gatewayID(r.Service) || len(r.Grant)+len(r.Service)+6 > 256 {
+		if duplicate || host == "" || err != nil || !ip.Is6() || ip.As16()[0] != 0xfd || ip.Zone() != "" || r.Port == 0 || r.Listener == 0 || r.Expiry <= 0 || !gatewayID(r.Grant) || !gatewayID(r.Service) || len(r.Grant)+len(r.Service)+6 > 256 {
 			return nil, errAppDenied
 		}
 		routes[key] = r

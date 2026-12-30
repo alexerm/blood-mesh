@@ -1,15 +1,15 @@
 /// Native sparse-directory acceptance benchmark. Only three records have private keys.
 namespace mesh
 
-priv fn sparse_device(dir: str, name: str, ip: u32) -> Device needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn sparse_device(dir: str, name: str, net: Ip) -> Device needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     create_key(dir)?
     let key = load_key(dir)?
-    Device { name: name.clone(), ip, wg: public_key(key.wg)?, id: device_id(Sig.MlDsa87.public(key.sign)?.view_of())?, segments: ALL_SEGMENTS }
+    let (wg, id) = (public_key(key.wg)?, device_id(Sig.MlDsa87.public(key.sign)?.view_of())?)
+    Device { name: name.clone(), ip: device_ip(net, wg, id)?, wg, id, segments: ALL_SEGMENTS }
 }
 
 priv fn sparse_bench(dir: str, count: u64) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
     if count < 10 || count > 50000 { fail Error.Usage }
-    let net: u32 = 0x0a4d0000
     std.sys.Fs.make_dir_all("${dir}/admin")?
     let ed = random_key()?
     let dsa = random_key()?
@@ -20,16 +20,18 @@ priv fn sparse_bench(dir: str, count: u64) needs { Native, std.sys.Fs, std.sys.S
     let admin = Sig.Ed25519.public(ed)?
     admin.push_bytes(Sig.MlDsa87.public(dsa)?.view_of())
     replace_file("${dir}/admin/admin.pub", admin.view_of())?
+    let net = mesh_net(admin.view_of())?
     let devices: Vec<Device> = []
-    devices.push(sparse_device("${dir}/server", "server", net + 1)?)
-    devices.push(sparse_device("${dir}/alice", "alice", net + 2)?)
-    devices.push(sparse_device("${dir}/bob", "bob", net + 3)?)
+    devices.push(sparse_device("${dir}/server", "server", net)?)
+    devices.push(sparse_device("${dir}/alice", "alice", net)?)
+    devices.push(sparse_device("${dir}/bob", "bob", net)?)
     for i in 3..count {
         let n = std.bytes.Bytes.new()
         n.push_u64_le(i)
-        devices.push(Device { name: "member${i}", ip: net + i.to_u32() + 1, wg: hash2(b"benchmark wg", n.view_of())?, id: hash2(b"benchmark id", n.view_of())?, segments: ALL_SEGMENTS })
+        let (wg, id) = (hash2(b"benchmark wg", n.view_of())?, hash2(b"benchmark id", n.view_of())?)
+        devices.push(Device { name: "member${i}", ip: device_ip(net, wg, id)?, wg, id, segments: ALL_SEGMENTS })
     }
-    let m = NetMap { version: 1, next_ip: net + count.to_u32() + 1, name: "sparse", devices, tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 1, compact: false }
+    let m = NetMap { version: 1, net, name: "sparse", devices, tickets: [], segments: ["main"], routes: [], isolated: 0, rules: [], root: [0u8; 32], count: 1, compact: false }
     let signed = m.sign(ed, dsa)?
     replace_file("${dir}/admin/network.map", signed.view_of())?
     replace_file("${dir}/server/admin.pub", admin.view_of())?
@@ -42,7 +44,7 @@ priv fn sparse_bench(dir: str, count: u64) needs { Native, std.sys.Fs, std.sys.S
     let start = std.sys.Clock.now()
     let proof_ns: u64 = 0
     for i in 0..count {
-        let ip = net + i.to_u32() + 1
+        let ip = opened.devices[i].ip
         let found = match tree.ips.lookup(ip) { .Some(index) => index, .None => fail Error.BadPacket }
         if found != i { fail Error.BadPacket }
         let requested = std.sys.Clock.now()
@@ -55,7 +57,7 @@ priv fn sparse_bench(dir: str, count: u64) needs { Native, std.sys.Fs, std.sys.S
     let elapsed = std.sys.Clock.now() - start
     std.sys.Stdio.write_out("${count} directory lookups and proofs verified in ${elapsed} ns; proof request mean ${proof_ns / count} ns\n")?
     for name in ["alice", "bob"] {
-        let ip = if name == "alice" { net + 2 } else { net + 3 }
+        let ip = opened.devices[if name == "alice" { 1u64 } else { 2u64 }].ip
         let compact = tree.compact(opened, full.view_of(), ip)?
         let small = NetMap.open(admin.view_of(), compact.view_of())?
         if !small.compact || small.count != count || small.devices.len() != 2 || compact.len() >= full.len() { fail Error.BadPacket }

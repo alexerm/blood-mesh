@@ -36,8 +36,8 @@ priv fn load_message(mut sender: Tunnel, mut receiver: Tunnel, now: u64) needs {
     let m = std.bytes.Bytes.new()
     m.push_bytes(out[0].view_of())
     let n = receiver.receive(now, mut m.slice_mut(0, m.len()))?
-    if n != 28 + body.len || udp_port(m.view_of()[16..16 + n]) != SERVICE_PORT { fail Error.BadPacket }
-    if m.view_of()[44..44 + body.len] != body { fail Error.BadPacket }
+    if n != MESSAGE_AT + body.len || udp_port(m.view_of()[16..16 + n]) != SERVICE_PORT { fail Error.BadPacket }
+    if m.view_of()[16 + MESSAGE_AT..16 + MESSAGE_AT + body.len] != body { fail Error.BadPacket }
 }
 
 /// All pairs coexist in one process. One virtual millisecond separates joins; final verification
@@ -57,9 +57,9 @@ priv fn live_load(count: u64) needs { Native, std.sys.Stdio, std.sys.Clock } fai
         let sign = random_key()?
         let id = device_id(Sig.MlDsa87.public(sign)?.view_of())?
         let psk = random_key()?
-        let ip = 0x0a4d0002u32 + i.to_u32()
-        let client = Config { private: key, peer: server_public, psk, local_ip: ip, peer_ip: 0x0a4d0001, dial: true, quantum: true, sign_seed: sign, peer_id: server_id, timers }
-        let server = Config { private: server_key, peer: public_key(key)?, psk, local_ip: 0x0a4d0001, peer_ip: ip, dial: false, quantum: true, sign_seed: server_sign, peer_id: id, timers }
+        let ip = mesh_ip(2 + i)
+        let client = Config { private: key, peer: server_public, psk, local_ip: ip, peer_ip: mesh_ip(1), dial: true, quantum: true, sign_seed: sign, peer_id: server_id, timers }
+        let server = Config { private: server_key, peer: public_key(key)?, psk, local_ip: mesh_ip(1), peer_ip: ip, dial: false, quantum: true, sign_seed: server_sign, peer_id: id, timers }
         let l = LoadLink { client: Tunnel.new(client)?, server: Tunnel.new(server)? }
         let now = LOAD_SEC + i * (LOAD_SEC / 1000)
         load_settle(mut l, now)?

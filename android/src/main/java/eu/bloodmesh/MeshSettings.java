@@ -140,7 +140,7 @@ public final class MeshSettings {
         if (gateways.isEmpty()) {
             sheet.note("Gateways appear here when a mesh administrator shares one.");
         } else {
-            sheet.note("An exit routes public IPv4 and DNS (1.1.1.1) through the gateway and blocks IPv6. Excluded apps bypass the VPN.");
+            sheet.note("An exit routes public IPv4 and DNS (1.1.1.1) through the gateway and blocks public IPv6. Excluded apps bypass the VPN.");
         }
         sheet.replace(settings);
     }

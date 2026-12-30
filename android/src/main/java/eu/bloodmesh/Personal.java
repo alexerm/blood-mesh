@@ -99,7 +99,7 @@ final class Personal {
                 Files.write(new File(pending,"admin.pub").toPath(),admin);
                 Files.write(new File(pending,"network.map").toPath(),map);
                 String[] identity = run(mesh,home,"identity",pending.getPath()).split(" ",-1);
-                if (identity.length!=2 || !validIp(identity[0]) || !identity[1].matches("[a-zA-Z0-9-]{1,63}"))
+                if (identity.length!=2 || !MeshAddresses.isMesh(identity[0]) || !identity[1].matches("[a-zA-Z0-9-]{1,63}"))
                     throw new IOException();
                 return verified = new Approval(identity[0],identity[1],server,fingerprint(raw));
             }

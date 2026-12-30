@@ -26,7 +26,7 @@ priv fn outcome(dir: str) -> str needs { Native, std.sys.Fs } {
 /// An admin folder with a server and a ticket that ended long ago, and a phone with keys only.
 priv fn test_folders(root: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     for name in ["server", "phone", "other"] { create_key("${root}/${name}")? }
-    admin_init("${root}/admin", "home", own_card(load_key("${root}/server")?)?, "10.77.0.0")?
+    admin_init("${root}/admin", "home", own_card(load_key("${root}/server")?)?)?
     let m = admin_map("${root}/admin")?
     m.tickets.push(Ticket { name: "old", wg: random_key()?, id: random_key()?, ed: random_key()?, expires: 1, idle: 0, segments: 1 })
     save_map("${root}/admin", m)?
@@ -52,7 +52,7 @@ test "the card comes from the existing key, which stays as it is" {
         show_card(dir)?
         assert card.len() == 128 && own_card(load_key(dir)?)? == card
         assert load("${dir}/device.key")?.view_of().eq(before.view_of())
-        let d = parse_card("phone", 1, card)?
+        let d = parse_card(mesh_ip(0), "phone", card)?
         assert d.wg == public_key(key.wg)? && d.id == device_id(Sig.MlDsa87.public(key.sign)?.view_of())?
     }
 }
@@ -70,7 +70,7 @@ test "an approved device is itself in full and compact lists, whatever became of
         admin_add(admin, "phone", own_card(load_key(phone)?)?, "main")?
         give(root, "phone", "network.map")?
         let d = identity(phone)?
-        assert d.name == "phone" && d.ip == 0x0a4d0002
+        assert d.name == "phone" && d.ip == device_ip(admin_map(admin)?.net, d.wg, d.id)?
         show_identity(phone)?
         // The same device in a signed directory, whole and with only its own proof.
         enable_sparse(admin)?
@@ -133,8 +133,8 @@ test "both keys must be in one entry that is not the coordination server's" {
         let net = test_net()?
         let a = DeviceKey { wg: random_key()?, sign: random_key()? }
         let b = DeviceKey { wg: random_key()?, sign: random_key()? }
-        net.m.devices.push(parse_card("a", 0x0a4d0004, own_card(a)?)?)
-        net.m.devices.push(parse_card("b", 0x0a4d0005, own_card(b)?)?)
+        net.m.devices.push(parse_card(net.m.net, "a", own_card(a)?)?)
+        net.m.devices.push(parse_card(net.m.net, "b", own_card(b)?)?)
         assert net.m.approved(a)?.name == "a" && net.m.approved(b)?.name == "b"
         for mixed in [DeviceKey { wg: a.wg, sign: b.sign }, DeviceKey { wg: a.wg, sign: random_key()? }, DeviceKey { wg: random_key()?, sign: a.sign }] {
             assert (try net.m.approved(mixed)).err() == .Some(Error.Auth)
@@ -146,7 +146,7 @@ test "a ticket never gives a permanent identity" {
     provide { std.sys.Host, Native } {
         let net = test_net()?
         let key = DeviceKey { wg: random_key()?, sign: random_key()? }
-        let d = parse_card("job", 0x0a4d8001, own_card(key)?)?
+        let d = parse_card(net.m.net, "job", own_card(key)?)?
         // The record is valid, and the device is still not in the admin's list.
         assert Member.open(net.m, Member.sign(net.k, d)?.view_of(), 1, 0)?.device.same(d)
         assert (try net.m.approved(key)).err() == .Some(Error.UnknownPeer)
@@ -159,7 +159,7 @@ test "an ended ticket stops only the device that joined with it" {
     provide { std.sys.Host, Native } {
         for joined in [false, true] {
             let net = test_net()?
-            let own = test_device("phone", 0x0a4d0004)?
+            let own = test_device("phone")?
             let ticket = net.m.tickets[0].wg
             net.m.devices.push(own.clone())
             let n = test_node("/nonexistent", net.m, own, -1)?

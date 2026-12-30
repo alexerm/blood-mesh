@@ -8,7 +8,7 @@ import (
 	"errors"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"net"
 	"net/netip"
 	"os"
@@ -104,7 +104,7 @@ type appPeer struct {
 }
 
 func (p *appPeer) close() { p.cancel(); p.listener.Close(); p.packets.Close(); p.network.Close() }
-func attachPeer(parent context.Context, conn net.Conn, id [32]byte, generation uint64, ip netip.Addr, port uint16, g *Gateway) (*appPeer, error) {
+func attachPeer(parent context.Context, conn net.Conn, id [32]byte, generation uint64, ip, ip6 netip.Addr, port uint16, g *Gateway) (*appPeer, error) {
 	local, file, e := socketPair()
 	if e != nil {
 		return nil, e
@@ -115,13 +115,13 @@ func attachPeer(parent context.Context, conn net.Conn, id [32]byte, generation u
 		local.Close()
 		return nil, e
 	}
-	n, e := newNetwork(ip, local)
+	n, e := newNetwork(ip, ip6, local)
 	if e != nil {
 		local.Close()
 		packets.Close()
 		return nil, e
 	}
-	l, e := gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(ip.As4()), Port: port}, ipv4.ProtocolNumber)
+	l, e := gonet.ListenTCP(n.stack, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom16(ip6.As16()), Port: port}, ipv6.ProtocolNumber)
 	if e != nil {
 		n.Close()
 		packets.Close()
@@ -164,7 +164,7 @@ func attachPeer(parent context.Context, conn net.Conn, id [32]byte, generation u
 	}()
 	return &appPeer{network: n, ctx: ctx, generation: generation, packets: packets, listener: l, cancel: cancel}, nil
 }
-func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, ip netip.Addr, exited chan error) error {
+func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, ip, ip6 netip.Addr, exited chan error) error {
 	own, e := ownID(mesh, dir)
 	if e != nil {
 		return e
@@ -197,7 +197,7 @@ func runGateway(mesh, dir, path, local, key string, port uint16, conn net.Conn, 
 	g := NewGateway(connector, a.authorize, checkAnswers(mesh))
 	g.observe = a.observer(mesh, dir)
 	defer g.Close()
-	peers := newAppPeers(ctx, conn, ip, port, g, func(id string) bool { return hasGrant(a, id) })
+	peers := newAppPeers(ctx, conn, ip, ip6, port, g, func(id string) bool { return hasGrant(a, id) })
 	defer peers.close()
 	var b [65535 + appHeader]byte
 	next := time.Now().Add(time.Second)

@@ -20,7 +20,7 @@ admin() {
   "${base[@]}" --rm --user "$(id -u):$(id -g)" -v "$work:/w" "$image" /mesh "$@"
 }
 mkdir "$work/server" "$work/laptop"
-admin init /w/admin home "$(admin keygen /w/server)" 10.77.0.0
+admin init /w/admin home "$(admin keygen /w/server)"
 admin add /w/admin laptop "$(admin keygen /w/laptop)" workspace
 admin ticket /w/admin workspace-pass 1h 0 workspace
 for peer in server laptop; do
@@ -28,7 +28,8 @@ for peer in server laptop; do
 done
 "${base[@]}" -d --name "$net-server" -v "$work/server:/d:ro" "$image" own /mesh server /m 51820 >/dev/null
 server=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$net-server"):51820
-client=("${base[@]}" -d --cap-add NET_ADMIN --device /dev/net/tun)
+client=("${base[@]}" -d --cap-add NET_ADMIN --device /dev/net/tun
+  --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0)
 "${client[@]}" --name "$net-laptop" -v "$work/laptop:/d:ro" "$image" own /mesh up /m "$server" mesh0 >/dev/null
 timeout_at=$((SECONDS + 15))
 until docker exec "$net-laptop" /mesh status /m 2>/dev/null | grep -q 'server connected'; do
@@ -44,13 +45,13 @@ chown 1000:1000 /state
 ip=$(/mesh join /state "$1" /ticket "$2" | awk "{print \$3}")
 chown -R 1000:1000 /state
 /mesh up /state "$1" mesh0 >/tmp/mesh.log 2>&1 &
-until ip -4 addr show mesh0 2>/dev/null | grep -Fq "inet $ip/"; do
+until ip -6 addr show mesh0 2>/dev/null | grep -Fq "inet6 $ip/"; do
   if (( SECONDS >= 10 )); then cat /tmp/mesh.log; exit 1; fi
   sleep 0.01
 done
 echo "$ip $start"
-exec perl -MIO::Socket::INET -e "
-  my \$s = IO::Socket::INET->new(LocalAddr => q($ip), LocalPort => 8080, Listen => 1) or die;
+exec perl -MIO::Socket::IP -e "
+  my \$s = IO::Socket::IP->new(LocalAddr => q($ip), LocalPort => 8080, Listen => 1) or die;
   while(my \$c = \$s->accept){ print \$c qq($2\\n); close \$c; }"
 '
 measure() {
@@ -58,7 +59,7 @@ measure() {
   "${client[@]}" --name "$net-$name" -v "$work/admin/workspace-pass.ticket:/ticket:ro" \
     "$image" bash -euo pipefail -c "$boot" boot "$server" "$name" >/dev/null
   read -r -t 15 ip start < <(docker logs -f "$net-$name")
-  [[ $ip == 10.77.* && $start =~ ^[0-9]+$ ]]
+  [[ $ip == fd* && $start =~ ^[0-9]+$ ]]
   end=$(docker exec "$net-laptop" timeout 10 bash -ec '
     until reply=$(cat < /dev/tcp/"$1"/8080 2>/dev/null); do sleep 0.01; done
     [[ $reply == "$2" ]]

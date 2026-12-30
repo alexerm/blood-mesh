@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="424" viewBox="0 0 1200 424" role="img" aria-labelledby="title desc">
-  <title id="title">Two databases share an IP</title>
-  <desc id="desc">Both databases use 10.77.0.2. In the lab, the gateway alias gives db.work.mesh the address 10.99.0.2.</desc>
+  <title id="title">Two networks keep their own ranges</title>
+  <desc id="desc">The lab network has the range fdaa:bbcc:ddee::/48 and the work network fd22:3344:5566::/48. Both databases are reachable from the lab by name.</desc>
   <defs>
     <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
       <circle cx="2" cy="2" r="1.25" fill="#141522"/>
@@ -25,22 +25,20 @@
   <g font-family="Helvetica Neue,Arial,sans-serif" font-weight="700" text-anchor="middle">
 
   <path d="M0 0h620l-33 74H0Z" fill="#ffe2b8"/><path d="M627 0h573v74H594Z" fill="#ff5036"/>
-  <text x="300" y="51" font-size="40" fill="#121421">On each network</text><text x="900" y="51" font-size="40" fill="#121421">From the lab</text>
+  <text x="300" y="51" font-size="40" fill="#121421">Separate ranges</text><text x="900" y="51" font-size="40" fill="#121421">From the lab</text>
   <g transform="translate(0 166)">
   <use xlink:href="#server" transform="translate(107 0) scale(0.84)"/>
-  <text x="357" y="13" font-size="43" fill="#ffe2b8">10.77.0.2</text>
+  <text x="350" y="11" font-size="32" fill="#ffe2b8">fdaa:bbcc:ddee::</text>
   <path d="M492 0h186" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M492 0h186" stroke="#ffac76" stroke-width="2" fill="none"/>
   <path fill="#ff5036" d="M664-17l29 17-29 17z"/>
-  <text x="931" y="-12" font-size="37" fill="#c3c6d6">db.lab.mesh</text>
-  <text x="931" y="43" font-size="45" fill="#ffe2b8">10.77.0.2</text>
+  <text x="931" y="14" font-size="45" fill="#ffe2b8">db.lab.mesh</text>
   </g>
 <g transform="translate(0 335)">
   <use xlink:href="#server" transform="translate(107 0) scale(0.84)"/>
-  <text x="357" y="13" font-size="43" fill="#ffe2b8">10.77.0.2</text>
+  <text x="350" y="11" font-size="32" fill="#ffe2b8">fd22:3344:5566::</text>
   <path d="M492 0h47l12-24 13 47 15-54 13 31h86" stroke="#ff5036" stroke-width="10" stroke-linejoin="round" fill="none"/><path d="M492 0h47l12-24 13 47 15-54 13 31h86" stroke="#ffac76" stroke-width="2" fill="none"/>
   <path fill="#ff5036" d="M664-17l29 17-29 17z"/>
-  <text x="931" y="-12" font-size="37" fill="#c3c6d6">db.work.mesh</text>
-  <text x="931" y="43" font-size="45" fill="#ffe2b8">10.<tspan fill="#ff6447">99</tspan>.0.2</text>
+  <text x="931" y="14" font-size="45" fill="#ffe2b8">db.work.mesh</text>
   </g>
   <path d="M24 247h1152" stroke="#525469" stroke-width="2"/>
   </g>

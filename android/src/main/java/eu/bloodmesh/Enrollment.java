@@ -20,13 +20,17 @@ import com.journeyapps.barcodescanner.BarcodeView;
 import com.journeyapps.barcodescanner.CameraPreview;
 import com.journeyapps.barcodescanner.DefaultDecoderFactory;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Map;
 
 public final class Enrollment {
+    /** The size of the file that `mesh ticket` writes. */
+    static final int TICKET_BYTES = 144;
     private static final int REQUEST = 0x424d;
     private static final String TEXT = "eu.bloodmesh.enrollment.TEXT";
     public final String server;
@@ -57,6 +61,15 @@ public final class Enrollment {
         return parse(data.getStringExtra(TEXT));
     }
 
+    /** Reads a whole ticket file and refuses any other size. */
+    static byte[] readTicket(InputStream in) throws IOException {
+        byte[] bytes = new byte[TICKET_BYTES + 1];
+        int n = 0, got;
+        while (n < bytes.length && (got = in.read(bytes, n, bytes.length-n)) > 0) n += got;
+        if (n != TICKET_BYTES) throw new IOException("Invalid ticket size");
+        return Arrays.copyOf(bytes, n);
+    }
+
     static Enrollment parse(String text) {
         if (text == null) throw new IllegalArgumentException("Invalid enrollment QR code");
         if (text.startsWith(Policy.PREFIX)) return new Enrollment(null,null,Policy.parse(text));
@@ -76,14 +89,14 @@ public final class Enrollment {
                 || Integer.parseInt(parts[3]) > 65535) {
             throw new IllegalArgumentException("Invalid port");
         }
-        if (parts[4].length() != 198) throw new IllegalArgumentException("Invalid enrollment ticket");
+        if (parts[4].length() != TICKET_BYTES / 3 * 4) throw new IllegalArgumentException("Invalid enrollment ticket");
         byte[] ticket;
         try {
             ticket = Base64.getUrlDecoder().decode(parts[4]);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid enrollment ticket");
         }
-        if (ticket.length != 148 || !Base64.getUrlEncoder().withoutPadding()
+        if (ticket.length != TICKET_BYTES || !Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(ticket).equals(parts[4])) {
             throw new IllegalArgumentException("Invalid enrollment ticket");
         }

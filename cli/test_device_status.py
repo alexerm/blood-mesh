@@ -37,6 +37,7 @@ class StatusTest(unittest.TestCase):
         data = dict(
             name="laptop",
             address="10.77.0.2",
+            address6="fd12::2",
             network="home",
             peers=[],
             server_connected=connected,
@@ -59,7 +60,7 @@ class StatusTest(unittest.TestCase):
         self.running(False)
         fake = [
             subprocess.CompletedProcess([], 1, "", "secret"),
-            subprocess.CompletedProcess([], 0, "10.77.0.2 laptop\n", ""),
+            subprocess.CompletedProcess([], 0, "fd12::2 laptop\n", ""),
         ]
         with patch.object(device_status.sp, "run", side_effect=fake):
             text = self.show("doctor", expected=1)

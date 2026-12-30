@@ -29,7 +29,7 @@ public final class PersonalTest {
         assertArrayEquals(card,phone.card());
         assertEquals(129, card.length);
         String server = Personal.run(mesh, home, "keygen","server");
-        Personal.run(mesh,home,"init","admin","home",server,"10.77.0.0");
+        Personal.run(mesh,home,"init","admin","home",server);
         Personal.run(mesh,home,"add","admin","phone",new String(card,StandardCharsets.US_ASCII).trim());
         JSONObject profile = new JSONObject().put("version",1).put("server","127.0.0.1:51820")
                 .put("admin",encode(home,"admin/admin.pub")).put("map",encode(home,"admin/network.map"));
@@ -37,7 +37,7 @@ public final class PersonalTest {
         other.card();
         assertThrows(IOException.class, () -> other.verify(bytes(profile)));
         Personal.Approval approved = phone.verify(bytes(profile));
-        assertEquals("10.77.0.2",approved.ip);
+        assertTrue(MeshAddresses.isMesh(approved.ip));
         assertEquals("phone",approved.name);
         profile.put("server","256.1.1.1:51820");
         assertThrows(IOException.class, () -> phone.verify(bytes(profile)));
@@ -53,7 +53,7 @@ public final class PersonalTest {
         Personal.Approval current = phone.verify(bytes(profile));
         phone.accept(current);
         assertThrows(IOException.class, () -> phone.accept(current));
-        assertEquals("10.77.0.2 phone",Personal.run(mesh,home,"identity","personal"));
+        assertEquals(approved.ip + " phone",Personal.run(mesh,home,"identity","personal"));
         assertFalse(new File(home,"personal/member").exists());
         Personal restarted = new Personal(home,mesh);
         restarted.resumePending();

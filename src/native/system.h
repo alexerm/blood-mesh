@@ -15,17 +15,20 @@ int bm_system_start(int tun);
 
 /* Makes the system match `text`, the complete wanted state, and waits until that is done. Lines:
      address IP                  this device's address; also sets MTU 1280 and brings the device up
+     address6 IP                 this device's IPv6 address under fd00::/8, with the /48 around it as
+                                 a route into the device
      route RANGE                 traffic to RANGE goes into the device
+     route6 RANGE                the same for the IPv6 /48 of another mesh
      exit                        public traffic goes into the device, and public IPv6 is refused;
                                  sockets marked with bm_bypass keep using the normal network.
                                  Without an address, public IPv4 is refused too
      dns IP DOMAIN...            names under these domains are asked at IP. The first is this
                                  mesh; another one is left out while a running mesh has it
-     forward FROM TO nat|plain   this system passes packets between the device and TO, for sources in
-                                 FROM; nat hides them behind this system's address. plain leads
-                                 only to another mesh on this system that has a route to TO, and
-                                 waits until there is one; nat never leads to a mesh
-     forward FROM exit           the same with nat for public addresses
+     forward FROM TO             this system passes packets between the device and TO, for sources in
+                                 FROM, and hides them behind its own address. Never leads to a mesh
+     forward FROM exit           the same for public addresses
+     forward6 FROM TO            passes packets both ways between the /48 of this mesh and that of
+                                 another one on this system, and waits until that one runs. Linux only
    Returns 0, or -1 when a line was refused or a step failed. It then still tries the other lines,
    except that a failed `exit` leaves public traffic blocked, not outside the tunnel. More than 1024
    lines or 64 KB change nothing. */

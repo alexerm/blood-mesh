@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -43,20 +44,23 @@ type network struct {
 	failed chan error
 }
 
-func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
-	if !ip.Is4() {
-		return nil, errors.New("mesh address must be IPv4")
+// newNetwork joins the mesh as ip6. ip is this device's IPv4 stand-in, which also names the resolver.
+func newNetwork(ip, ip6 netip.Addr, conn net.Conn) (*network, error) {
+	if !ip.Is4() || !ip6.Is6() || ip6.Is4In6() {
+		return nil, errors.New("a mesh device needs an IPv4 and an IPv6 address")
 	}
-	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
 	link := channel.New(1024, 1280, "")
 	if err := s.CreateNIC(nic, link); err != nil {
 		return nil, fmt.Errorf("create NIC: %s", err)
 	}
-	addr := tcpip.AddrFrom4(ip.As4())
-	if err := s.AddProtocolAddress(nic, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 32}}, stack.AddressProperties{}); err != nil {
-		return nil, fmt.Errorf("add address: %s", err)
+	for _, own := range []netip.Addr{ip, ip6} {
+		addr, protocol := endpoint(own, 0)
+		if err := s.AddProtocolAddress(nic, tcpip.ProtocolAddress{Protocol: protocol, AddressWithPrefix: addr.Addr.WithPrefix()}, stack.AddressProperties{}); err != nil {
+			return nil, fmt.Errorf("add address: %s", err)
+		}
 	}
-	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nic}})
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nic}, {Destination: header.IPv6EmptySubnet, NIC: nic}})
 	d := ip.As4()
 	d[2] = 255
 	d[3] = 253
@@ -81,11 +85,17 @@ func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
 				fail(fmt.Errorf("mesh packet read: %w", err))
 				return
 			}
-			if size < 20 || b[0]>>4 != 4 {
+			var protocol tcpip.NetworkProtocolNumber
+			switch {
+			case size >= header.IPv4MinimumSize && b[0]>>4 == 4:
+				protocol = ipv4.ProtocolNumber
+			case size >= header.IPv6MinimumSize && b[0]>>4 == 6:
+				protocol = ipv6.ProtocolNumber
+			default:
 				continue
 			}
 			p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b[:size])})
-			link.InjectInbound(ipv4.ProtocolNumber, p)
+			link.InjectInbound(protocol, p)
 			p.DecRef()
 		}
 	}()
@@ -115,33 +125,49 @@ func newNetwork(ip netip.Addr, conn net.Conn) (*network, error) {
 	return n, nil
 }
 func (n *network) Close() { n.cancel(); n.conn.Close(); n.link.Close(); n.stack.Close() }
-func (n *network) dialIP(ctx context.Context, ip netip.Addr, port uint16) (net.Conn, error) {
-	if !ip.Is4() {
-		return nil, errors.New("only IPv4 destinations are supported")
+func endpoint(ip netip.Addr, port uint16) (tcpip.FullAddress, tcpip.NetworkProtocolNumber) {
+	ip = ip.Unmap()
+	if ip.Is4() {
+		return tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(ip.As4()), Port: port}, ipv4.ProtocolNumber
 	}
-	return gonet.DialContextTCP(ctx, n.stack, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(ip.As4()), Port: port}, ipv4.ProtocolNumber)
+	return tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom16(ip.As16()), Port: port}, ipv6.ProtocolNumber
 }
+func (n *network) dialIP(ctx context.Context, ip netip.Addr, port uint16) (net.Conn, error) {
+	addr, protocol := endpoint(ip, port)
+	return gonet.DialContextTCP(ctx, n.stack, addr, protocol)
+}
+
+// resolve asks the mesh resolver. Devices have an IPv6 address. Hosts reached through an exit or a gateway
+// have only IPv4, so any IPv6 address outside the mesh is skipped.
 func (n *network) resolve(ctx context.Context, host string) (netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if !ip.Is4() {
-			return netip.Addr{}, errors.New("IPv6 is not supported")
+		if ip.Zone() != "" {
+			return netip.Addr{}, errors.New("an address with a zone is not in the mesh")
 		}
-		return ip, nil
+		return ip.Unmap(), nil
 	}
 	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		if strings.HasPrefix(network, "tcp") {
 			return n.dialIP(ctx, n.dns, 53)
 		}
-		return gonet.DialUDP(n.stack, nil, &tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4(n.dns.As4()), Port: 53}, ipv4.ProtocolNumber)
+		addr, protocol := endpoint(n.dns, 53)
+		return gonet.DialUDP(n.stack, nil, &addr, protocol)
 	}}
-	ips, err := resolver.LookupNetIP(ctx, "ip4", host)
+	ips, err := resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	if len(ips) == 0 {
-		return netip.Addr{}, errors.New("no IPv4 address")
+	for _, ip := range ips {
+		if ip.Is6() && ip.As16()[0] == 0xfd {
+			return ip, nil
+		}
 	}
-	return ips[0], nil
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			return ip.Unmap(), nil
+		}
+	}
+	return netip.Addr{}, errors.New("no usable address")
 }
 func (n *network) dial(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	ip, err := n.resolve(ctx, host)
@@ -207,8 +233,11 @@ func socks(c net.Conn, dial dialFunc) {
 		}
 		host = string(a)
 	case 4:
-		reply(c, 8)
-		return
+		a := make([]byte, 16)
+		if _, err := io.ReadFull(c, a); err != nil {
+			return
+		}
+		host = netip.AddrFrom16([16]byte(a)).String()
 	default:
 		reply(c, 8)
 		return
@@ -285,7 +314,7 @@ func socketPair() (net.Conn, *os.File, error) {
 	}
 	return conn, b, nil
 }
-func waitAddress(ctx context.Context, mesh, dir string, exited chan error) (netip.Addr, error) {
+func waitAddress(ctx context.Context, mesh, dir string, exited chan error) (ip, ip6 netip.Addr, err error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -293,20 +322,23 @@ func waitAddress(ctx context.Context, mesh, dir string, exited chan error) (neti
 		out, err := cmd.Output()
 		if err == nil {
 			var status struct {
-				Address string `json:"address"`
+				Address  string `json:"address"`
+				Address6 string `json:"address6"`
 			}
 			if json.Unmarshal(out, &status) == nil {
-				if ip, e := netip.ParseAddr(status.Address); e == nil && ip.Is4() {
-					return ip, nil
+				ip, e := netip.ParseAddr(status.Address)
+				ip6, e6 := netip.ParseAddr(status.Address6)
+				if e == nil && e6 == nil {
+					return ip, ip6, nil
 				}
 			}
 		}
 		select {
 		case err := <-exited:
 			exited <- err
-			return netip.Addr{}, fmt.Errorf("mesh exited: %v", err)
+			return ip, ip6, fmt.Errorf("mesh exited: %v", err)
 		case <-ctx.Done():
-			return netip.Addr{}, fmt.Errorf("waiting for mesh status: %w", ctx.Err())
+			return ip, ip6, fmt.Errorf("waiting for mesh status: %w", ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -407,15 +439,15 @@ func run() error {
 	go func() { exited <- cmd.Wait() }()
 	defer func() { cmd.Process.Kill(); <-exited }()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	ip, err := waitAddress(ctx, *mesh, *dir, exited)
+	ip, ip6, err := waitAddress(ctx, *mesh, *dir, exited)
 	cancel()
 	if err != nil {
 		return err
 	}
 	if *gateway != "" {
-		return runGateway(*mesh, *dir, *gateway, *consent, *key, uint16(*port), conn, ip, exited)
+		return runGateway(*mesh, *dir, *gateway, *consent, *key, uint16(*port), conn, ip, ip6, exited)
 	}
-	n, err := newNetwork(ip, conn)
+	n, err := newNetwork(ip, ip6, conn)
 	if err != nil {
 		return err
 	}
@@ -429,7 +461,7 @@ func run() error {
 			return err
 		}
 	}
-	log.Printf("SOCKS5 listening on %s (mesh %s)", listener.Addr(), ip)
+	log.Printf("SOCKS5 listening on %s (mesh %s)", listener.Addr(), ip6)
 	for _, f := range fs {
 		go func(f forward) {
 			for {

@@ -16,7 +16,7 @@ const appHeader = 32 + 8
 type appPeers struct {
 	ctx     context.Context
 	conn    net.Conn
-	ip      netip.Addr
+	ip, ip6 netip.Addr
 	port    uint16
 	gateway *Gateway
 	granted func(string) bool
@@ -24,8 +24,8 @@ type appPeers struct {
 	retired map[[32]byte]uint64
 }
 
-func newAppPeers(ctx context.Context, conn net.Conn, ip netip.Addr, port uint16, g *Gateway, granted func(string) bool) *appPeers {
-	return &appPeers{ctx, conn, ip, port, g, granted, make(map[[32]byte]*appPeer), make(map[[32]byte]uint64)}
+func newAppPeers(ctx context.Context, conn net.Conn, ip, ip6 netip.Addr, port uint16, g *Gateway, granted func(string) bool) *appPeers {
+	return &appPeers{ctx, conn, ip, ip6, port, g, granted, make(map[[32]byte]*appPeer), make(map[[32]byte]uint64)}
 }
 
 func (p *appPeers) close() {
@@ -48,7 +48,7 @@ func (p *appPeers) prune() {
 }
 
 func (p *appPeers) receive(frame []byte) error {
-	if len(frame) != appHeader && len(frame) < appHeader+20 {
+	if len(frame) != appHeader && len(frame) < appHeader+40 {
 		return nil
 	}
 	id := [32]byte(frame[:32])
@@ -89,7 +89,7 @@ func (p *appPeers) receive(frame []byte) error {
 			}
 		}
 		var err error
-		peer, err = attachPeer(p.ctx, p.conn, id, generation, p.ip, p.port, p.gateway)
+		peer, err = attachPeer(p.ctx, p.conn, id, generation, p.ip, p.ip6, p.port, p.gateway)
 		if err != nil {
 			return err
 		}

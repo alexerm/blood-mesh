@@ -11,55 +11,69 @@ priv const ROUTE_MESH: u8 = 0
 priv const ROUTE_LAN: u8 = 1
 /// Public addresses. Each device chooses whether it uses an exit, see `mesh exit`.
 priv const ROUTE_EXIT: u8 = 2
-priv const ROUTE_LEN: u64 = 13
+priv const ROUTE_LEN: u64 = 37
 
-/// The addresses that share their first `bits` bits with `net`.
+/// The addresses that share their first `bits` bits with `net`. An IPv4 range has 96 bits more than people write.
 @derive(Eq, Copy)
-pub struct Range { pub net: u32, pub bits: u32 }
+pub struct Range { pub net: Ip, pub bits: u32 }
+
+/// Every address, for an exit.
+priv const ANYWHERE: Range = Range { net: NO_IP, bits: 0 }
 
 /// `via` is the gateway's address. A mesh route has the name of the other mesh.
 @derive(Eq)
-pub struct Route { pub name: str, pub kind: u8, pub via: u32, pub range: Range }
+pub struct Route { pub name: str, pub kind: u8, pub via: Ip, pub range: Range }
 
-/// The first `bits` bits, at most 32.
-priv fn mask(bits: u32) -> u32 { (0xffffffffu64 ^ ((1u64 << (32 - bits)) - 1)).to_u32() }
+/// The first `bits` bits of 64, at most 64.
+priv fn mask(bits: u32) -> u64 { if bits == 0 { 0u64 } else { 0xffffffffffffffffu64 ^ ((1u64 << (64 - bits)) - 1) } }
 
-pub fn Range.of(ip: u32, bits: u32) -> Range { Range { net: ip & mask(bits), bits } }
-pub fn Range.has(r: Range, ip: u32) -> bool { ip & mask(r.bits) == r.net }
+priv fn first_bits(ip: Ip, bits: u32) -> Ip {
+    if bits <= 64 { Ip { hi: ip.hi & mask(bits), lo: 0 } } else { Ip { hi: ip.hi, lo: ip.lo & mask(bits - 64) } }
+}
+
+pub fn Range.of(ip: Ip, bits: u32) -> Range { Range { net: first_bits(ip, bits), bits } }
+/// The IPv4 range `net`/`bits`.
+pub fn Range.four(net: u32, bits: u32) -> Range { Range.of(Ip.four(net), 96 + bits) }
+pub fn Range.has(r: Range, ip: Ip) -> bool { first_bits(ip, r.bits) == r.net }
 pub fn Range.overlaps(a: Range, b: Range) -> bool { a.has(b.net) || b.has(a.net) }
-pub fn Range.text(r: Range) -> str { "${std.sys.Ipv4Addr.from_bits(r.net).text()}/${r.bits}" }
+pub fn Range.is_four(r: Range) -> bool { r.bits >= 96 && r.net.is_four() }
+pub fn Range.text(r: Range) -> str { "${r.net.text()}/${if r.is_four() { r.bits - 96 } else { r.bits }}" }
 
-/// Private ranges, except that a mesh may not take part of a link-local or loopback network.
+/// Private ranges, except that a mesh may not take part of a link-local or loopback network. The last one
+/// holds the other meshes.
 priv fn private_ranges() -> Vec<Range> {
     [
-        Range { net: 0x0a000000, bits: 8 }, Range { net: 0xac100000, bits: 12 },
-        Range { net: 0xc0a80000, bits: 16 }, Range { net: 0x64400000, bits: 10 },
+        Range.four(0x0a000000, 8), Range.four(0xac100000, 12), Range.four(0xc0a80000, 16), Range.four(0x64400000, 10),
+        Range { net: Ip { hi: 0xfd00000000000000, lo: 0 }, bits: 8 },
     ]
 }
 
-/// Whether an exit may carry traffic for `ip`. The gateway's own private networks stay closed.
-pub fn is_public(ip: u32) -> bool {
+/// Whether an exit may carry traffic for `to`. The gateway's own private networks stay closed, and exits
+/// carry IPv4 only.
+pub fn is_public(to: Ip) -> bool {
+    if !to.is_four() { return false }
+    let ip = to.v4()
     let first = ip >> 24
     if first == 0 || first == 10 || first == 127 || first >= 224 { return false }
     !(ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 22 == 0x191 || ip >> 16 == 0xa9fe)
 }
 
-/// Reads a private range such as 192.168.1.0/24.
+/// Reads a private range such as 192.168.1.0/24 or fd12:3456:789a::/48.
 priv fn parse_range(s: str) -> Range fails { Error } {
     let parts: Vec<str> = []
     for p in s.split("/") { parts.push(p.clone()) }
     if parts.len() != 2 { fail .Usage }
-    let ip = std.sys.Ipv4Addr.parse(parts[0]) catch { std.Malformed { .. } => fail .Usage }
+    let ip = Ip.parse(parts[0])?
     let bits = std.num.parse_u64(parts[1]) catch { _ => fail .Usage }
-    if bits < 8 || bits > 32 { fail .Usage }
-    let r = Range.of(ip.bits(), bits.to_u32())
-    if r.net != ip.bits() { fail .Usage }
+    if bits < 8 || bits > (if ip.is_four() { 32u64 } else { 128 }) { fail .Usage }
+    let r = Range.of(ip, bits.to_u32() + (if ip.is_four() { 96u32 } else { 0 }))
+    if r.net != ip { fail .Usage }
     for p in private_ranges() { if p.has(r.net) && r.bits >= p.bits { return r } }
     fail .Usage
 }
 
 /// Whether this route leads to `ip`.
-pub fn Route.covers(r: Route, ip: u32) -> bool { if r.kind == ROUTE_EXIT { is_public(ip) } else { r.range.has(ip) } }
+pub fn Route.covers(r: Route, ip: Ip) -> bool { if r.kind == ROUTE_EXIT { is_public(ip) } else { r.range.has(ip) } }
 
 /// What the owner of this device lets it carry as a gateway, kept in DIR/allow. The admin's signature is
 /// not enough for that: a gateway in two meshes would let the admin of one open the other, and the
@@ -87,34 +101,23 @@ pub fn Consent.permits(c: Consent, r: Route) -> bool {
     false
 }
 
-/// A random /16 for a new network. It avoids the first ranges of 10.0.0.0/8, which many networks use,
-/// and the defaults of Podman and Kubernetes.
-priv fn random_net() -> u32 needs { Native } fails { Error } {
-    while true {
-        let r = random_key()?
-        let n = 64 + r[0].to_u32() % 192
-        if n != 88 && n != 96 && n != 244 { return 0x0a000000 | (n << 16) }
-    }
-    fail .Crypto
-}
-
 /// Approves a gateway: `mesh NAME RANGE`, `lan NAME RANGE` or `exit`.
 priv fn admin_route(dir: str, gateway: str, kind: str, name: str, range: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let m = admin_map(dir)?
-    let via = 0u32
+    let via = NO_IP
     for i in 1..m.devices.len() { if m.devices[i].name == gateway { via = m.devices[i].ip } }
-    if via == 0 {
+    if via == NO_IP {
         std.sys.Stdio.eprintln("${gateway} is not an approved device. A device that joined with a ticket cannot be a gateway.")
         fail Error.Usage
     }
-    let r = Route { name: name.clone(), kind: ROUTE_EXIT, via, range: Range { net: 0, bits: 0 } }
+    let r = Route { name: name.clone(), kind: ROUTE_EXIT, via, range: ANYWHERE }
     if kind != "exit" {
         if kind != "mesh" && kind != "lan" || !valid_name(name) || name == m.name { fail Error.Usage }
         r.kind = if kind == "mesh" { ROUTE_MESH } else { ROUTE_LAN }
         r.range = parse_range(range)?
-        if kind == "mesh" && r.range.bits != 16 { fail Error.Usage }
-        if r.range.overlaps(Range.of(via, 16)) {
-            std.sys.Stdio.eprintln("${r.range.text()} overlaps this mesh. Give the other mesh another range on the gateway with mesh alias, and approve that one.")
+        if (kind == "mesh") == r.range.is_four() || kind == "mesh" && r.range.bits != 48 { fail Error.Usage }
+        if r.range.overlaps(Range.of(via, 48)) {
+            std.sys.Stdio.eprintln("${r.range.text()} is this mesh. A bridge leads to the range of the other one.")
             fail Error.Usage
         }
     }
@@ -147,18 +150,21 @@ priv fn admin_unroute(dir: str, gateway: str, name: str) needs { Native, std.sys
 
 test "ranges" {
     let r = parse_range("192.168.4.0/22")?
-    assert r.has(0xc0a80701) && !r.has(0xc0a80801) && r.text() == "192.168.4.0/22"
+    assert r.has(Ip.four(0xc0a80701)) && !r.has(Ip.four(0xc0a80801)) && r.text() == "192.168.4.0/22"
     assert r.overlaps(parse_range("192.168.0.0/16")?) && !r.overlaps(parse_range("192.168.8.0/24")?)
-    assert parse_range("10.1.2.3/32")?.has(0x0a010203) && Range { net: 0, bits: 0 }.has(0xffffffff)
-    for bad in ["192.168.4.1/22", "8.8.8.0/24", "10.0.0.0/7", "10.0.0.0/33", "172.0.0.0/8", "10.0.0.0", "/8", ""] { assert (try parse_range(bad)).is_err() }
+    assert parse_range("10.1.2.3/32")?.has(Ip.four(0x0a010203)) && ANYWHERE.has(Ip.four(0xffffffff))
+    let six = parse_range("fd12:3456:789a::/48")?
+    assert six.has(Ip.parse("fd12:3456:789a:1::2")?) && !six.has(Ip.parse("fd12:3456:789b::")?) && six.text() == "fd12:3456:789a::/48"
+    assert parse_range("fd12::1/128")?.has(Ip.parse("fd12::1")?) && !parse_range("fd12::1/128")?.has(Ip.parse("fd12::2")?)
+    for bad in ["192.168.4.1/22", "8.8.8.0/24", "10.0.0.0/7", "10.0.0.0/33", "172.0.0.0/8", "10.0.0.0", "/8", "", "fd12::1/64", "2001:db8::/32", "fe80::/64", "fd12::/129", "::/8"] { assert (try parse_range(bad)).is_err() }
 }
 
-priv fn test_route(kind: u8, range: str) -> Route fails { Error } { Route { name: "x", kind, via: 1, range: parse_range(range)? } }
+priv fn test_route(kind: u8, range: str) -> Route fails { Error } { Route { name: "x", kind, via: Ip.four(1), range: parse_range(range)? } }
 
 test "a gateway carries only what its owner allows" {
-    let exit = Route { name: "exit", kind: ROUTE_EXIT, via: 1, range: Range { net: 0, bits: 0 } }
+    let exit = Route { name: "exit", kind: ROUTE_EXIT, via: Ip.four(1), range: ANYWHERE }
     let none = Consent.parse("")?
-    assert none.permits(test_route(ROUTE_MESH, "10.88.0.0/16")?) && !none.permits(test_route(ROUTE_LAN, "10.88.0.0/16")?) && !none.permits(exit)
+    assert none.permits(test_route(ROUTE_MESH, "fd12:3456:789a::/48")?) && !none.permits(test_route(ROUTE_LAN, "10.88.0.0/16")?) && !none.permits(exit)
     let c = Consent.parse("192.168.4.0/22\nexit\n")?
     assert c.text() == "exit\n192.168.4.0/22\n" && c.permits(exit)
     for good in ["192.168.4.0/22", "192.168.6.0/24", "192.168.7.9/32"] { assert c.permits(test_route(ROUTE_LAN, good)?) }
@@ -167,6 +173,7 @@ test "a gateway carries only what its owner allows" {
 }
 
 test "an exit carries public addresses only" {
-    for ip in [0x08080808u32, 0xac200001, 0x64800001, 0xc0a90001] { assert is_public(ip) }
-    for ip in [0x0a000001u32, 0xac1f0001, 0x64400001, 0xc0a80001, 0xa9fe0001, 0x7f000001, 0xe0000001, 0xffffffff, 0] { assert !is_public(ip) }
+    for ip in [0x08080808u32, 0xac200001, 0x64800001, 0xc0a90001] { assert is_public(Ip.four(ip)) }
+    for ip in [0x0a000001u32, 0xac1f0001, 0x64400001, 0xc0a80001, 0xa9fe0001, 0x7f000001, 0xe0000001, 0xffffffff, 0] { assert !is_public(Ip.four(ip)) }
+    assert !is_public(Ip.parse("2001:4860:4860::8888")?)
 }
