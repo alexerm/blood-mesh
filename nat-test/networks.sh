@@ -8,6 +8,7 @@
 #   ipv6    addresses under fd00::/8 between devices, direct and through the relay
 #   exit    internet traffic through another device; 203.0.113.0/24 plays the internet
 # Set SPARSE=1 to run these tests with sparse network maps.
+# On a Linux host run it as root: the containers create the network files as root.
 # Everything runs in local containers named bmt-net-PART-*, removed at the end. Parts can run at the same time.
 # shellcheck disable=SC2015,SC2016  # `test && r=0 || r=1`, and Perl in single quotes
 set -euo pipefail   # so no `cmd | grep -q`: it stops cmd early, which counts as a failure
